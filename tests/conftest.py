@@ -18,6 +18,31 @@ from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport
 
 
+@pytest.fixture(autouse=True)
+def license_unlocked():
+    """Default every test to an enterprise license so gated features stay on.
+
+    Gate-specific tests (tests/test_licensing_gate.py) flip the singleton state
+    to community per-test to assert the locked behaviour.
+    """
+    from llm_gateway.licensing.client import get_licencia_client
+    from llm_gateway.licensing.models import LicenseState, LicenseTier
+
+    client = get_licencia_client()
+    prev = client.state
+    client.state = LicenseState(
+        tier=LicenseTier.ENTERPRISE,
+        is_valid=True,
+        is_community=False,
+        key_masked="LIC-TEST...TEST",
+        hardware_id="test",
+        features={},
+        limits={},
+    )
+    yield
+    client.state = prev
+
+
 @pytest.fixture
 def mock_session():
     """Create a mock async database session."""

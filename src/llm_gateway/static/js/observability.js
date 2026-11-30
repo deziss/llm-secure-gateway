@@ -2071,7 +2071,7 @@
   }
 
   // ── Integrations tab ────────────────────────────────────────────────
-  const intState = { list: null, loadedAt: 0, loading: false, open: null, results: {} };
+  const intState = { list: null, loadedAt: 0, loading: false, open: null, results: {}, gated: false };
 
   async function loadIntegrations(force) {
     if (intState.loading || (!force && Date.now() - intState.loadedAt < 6000)) return;
@@ -2079,7 +2079,9 @@
     try {
       const res = await fetch("/admin/observability/integrations", { credentials: "include", cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
-      intState.list = (await res.json()).integrations || [];
+      const body = (await res.json()) || {};
+      intState.list = body.integrations || [];
+      intState.gated = !!body.gated;
       intState.loadedAt = Date.now();
     } catch (e) {
       intState.list = intState.list || [];
@@ -2121,6 +2123,8 @@
 
   function renderIntegrations() {
     if (!intState.list) { loadIntegrations(true); return; }
+    const gatedNote = $("obsIntegrationsGated");
+    if (gatedNote) gatedNote.classList.toggle("hidden", !intState.gated);
     const q = norm(val("fIntQ")), want = val("fIntState");
     const items = intState.list.filter((it) => {
       const st = integrationState(it);

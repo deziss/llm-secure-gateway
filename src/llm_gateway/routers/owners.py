@@ -11,6 +11,7 @@ from ..services import AuthService, OwnerService, get_auth_service, get_owner_se
 from ..database import get_session
 from ..pagination import pagination_params
 from .admin import current_active_user, is_admin_or_manager, require_admin
+from ..licensing.gate import require_gate
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,13 @@ def require_writer(user=Depends(current_active_user)):
     if not user.is_superuser and str(role_val).upper() == "VIEWER":
         raise HTTPException(status_code=403, detail="Viewers have read-only access")
     return user
+
+
+# Projects (owners) management is the Licencia "projects" capability. Only the
+# writes are gated: reads back the dashboard/proxy flows and every /keys route
+# (API key management) stay open regardless of tier. Declared once and reused by
+# each affected route so the owners->projects alias loop can copy it verbatim.
+_projects_gate = [Depends(require_gate("projects"))]
 
 class APIKeyResponse(BaseModel):
     api_key: str
@@ -214,7 +222,7 @@ class OwnerUpdate(BaseModel):
     description: Optional[str] = None
     max_keys: Optional[int] = None
 
-@router.post("/owners", response_model=Owner)
+@router.post("/owners", response_model=Owner, dependencies=_projects_gate)
 async def create_owner(
     owner: Owner,
     service: OwnerService = Depends(get_owner_service),
@@ -254,7 +262,7 @@ async def create_owner(
         logger.error("Error creating owner: %s", e)
         raise HTTPException(status_code=500, detail="Internal server error while creating owner")
 
-@router.patch("/owners/{owner_id}", response_model=Owner)
+@router.patch("/owners/{owner_id}", response_model=Owner, dependencies=_projects_gate)
 async def update_owner(
     owner_id: str,
     update: OwnerUpdate,
@@ -311,7 +319,7 @@ async def list_owners(
     )
     return list(result.scalars().all())
 
-@router.delete("/owners/{owner_id}")
+@router.delete("/owners/{owner_id}", dependencies=_projects_gate)
 async def delete_owner(
     owner_id: str,
     service: OwnerService = Depends(get_owner_service),
@@ -333,7 +341,11 @@ class OwnerPermissionCreate(BaseModel):
     allowed_models: List[str] = ["*"]
     allowed_endpoints: List[str] = ["*"]
 
-@router.post("/owners/{owner_id}/permissions", response_model=OwnerPermission)
+@router.post(
+    "/owners/{owner_id}/permissions",
+    response_model=OwnerPermission,
+    dependencies=_projects_gate,
+)
 async def create_owner_permission(
     owner_id: str,
     perm_data: OwnerPermissionCreate,
@@ -381,7 +393,10 @@ async def list_owner_permissions(
     )
     return result.scalars().all()
 
-@router.delete("/owners/{owner_id}/permissions/{permission_id}")
+@router.delete(
+    "/owners/{owner_id}/permissions/{permission_id}",
+    dependencies=_projects_gate,
+)
 async def delete_owner_permission(
     owner_id: str,
     permission_id: int,
@@ -415,6 +430,9 @@ for _route in list(router.routes):
             methods=sorted(_route.methods),
             response_model=_route.response_model,
             status_code=_route.status_code,
+            # Copy the guard stack too, otherwise /admin/projects would dodge the
+            # license gate (and require_writer/require_admin) that /admin/owners enforces.
+            dependencies=list(_route.dependencies),
             name=f"{_route.name}__project",
             tags=["admin-projects"],
         )

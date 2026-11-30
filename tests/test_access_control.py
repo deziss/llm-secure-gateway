@@ -1,5 +1,6 @@
 """Role-based access: the user-edit privilege escalation, read-only viewers,
 and which guard each admin route uses."""
+import contextlib
 import re
 import uuid
 from types import SimpleNamespace
@@ -186,6 +187,82 @@ def test_servers_api_mirrors_backends_with_same_guards():
         alias = (m, p.replace("/admin/backends", "/admin/servers", 1))
         assert alias in g, f"missing alias {alias}"
         assert g[alias] == g[(m, p)], f"guards differ for {alias}"
+
+
+# ── License gating (Licencia capabilities) ────────────────────────────────
+
+CSRF = {"x-csrf-token": "test-csrf-token"}
+
+
+@contextlib.contextmanager
+def _community_license():
+    """Lock the licensing singleton to the community tier for a `with` block."""
+    from llm_gateway.licensing.client import get_licencia_client
+    from llm_gateway.licensing.models import LicenseState
+
+    lic = get_licencia_client()
+    prev = lic.state
+    lic.state = LicenseState()  # defaults: community tier, no features
+    try:
+        yield
+    finally:
+        lic.state = prev
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("POST", "/admin/invites", None),
+    ("POST", "/admin/owners", {"id": "project:locked", "name": "Locked", "type": "project"}),
+    ("PATCH", "/admin/owners/project:locked", {"name": "Renamed"}),
+    ("DELETE", "/admin/owners/project:locked", None),
+    ("POST", "/admin/projects", {"id": "project:alias", "name": "Alias", "type": "project"}),
+])
+async def test_gated_writes_answer_403_on_community(client, method, path, body):
+    """Capability gate answers before body validation, so even an invalid or
+    missing body on a locked tier is a 403 upgrade notice, never 422/404."""
+    with _community_license():
+        res = await client.request(method, path, json=body, headers=CSRF)
+    assert res.status_code == 403, f"{method} {path}: {res.status_code} {res.text}"
+    assert "Licencia license upgrade" in res.json()["detail"]
+
+
+async def test_gated_writes_still_work_on_enterprise(client):
+    """The autouse enterprise license keeps the same routes open."""
+    res = await client.post(
+        "/admin/owners",
+        json={"id": "project:open", "name": "Open", "type": "project"},
+        headers=CSRF,
+    )
+    assert res.status_code == 200, res.text
+    assert (await client.post("/admin/invites", headers=CSRF)).status_code == 200
+
+
+async def test_key_and_read_routes_never_gated(client):
+    """API key management and every read stay open on the community tier."""
+    with _community_license():
+        assert (await client.get("/admin/owners", headers=CSRF)).status_code == 200
+        assert (await client.get("/admin/keys", headers=CSRF)).status_code == 200
+        assert (await client.get("/admin/invites", headers=CSRF)).status_code == 200
+
+
+@pytest.mark.parametrize("prefix", ["/admin/owners", "/admin/projects"])
+def test_projects_gate_declared_on_owners_writes(prefix):
+    """The gate lives in the route `dependencies`, which FastAPI resolves before
+    body validation; the /admin/projects alias must carry the same guard stack.
+    Reads and everything under .../keys stay ungated on purpose."""
+    g = _guards()
+    routes = [(m, p) for (m, p) in g if p.startswith(prefix)]
+    assert routes
+    for m, p in routes:
+        gated = "_dep" in g[(m, p)]  # require_gate() closure
+        should_gate = m != "GET" and "/keys" not in p
+        assert gated == should_gate, f"{m} {p}: gated={gated} {sorted(g[(m, p)])}"
+
+
+def test_invite_writes_gated_reads_open():
+    g = _guards()
+    assert "_dep" in g[("POST", "/admin/invites")]
+    assert "_dep" in g[("DELETE", "/admin/invites/{code}")]
+    assert "_dep" not in g[("GET", "/admin/invites")]
 
 
 def test_model_server_accepts_and_emits_server_type():

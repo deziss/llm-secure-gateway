@@ -3,7 +3,7 @@ import os
 import pathlib
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Response
+from fastapi import Depends, FastAPI, Response
 from fastapi.staticfiles import StaticFiles
 from .middleware import AuthMiddleware, CSRFMiddleware, PolicyMiddleware, SecurityHeadersMiddleware, LoginRateLimitMiddleware, BackpressureMiddleware, RequestBodyLimitMiddleware
 from .tracking import IPTrackingMiddleware
@@ -192,10 +192,16 @@ app.include_router(
     prefix="/auth/cookie-remember",
     tags=["auth"],
 )
+# Self-service registration is license-gated (Licencia capability "registration").
+# Existing users keep signing in normally; admins can still create users from
+# Settings > Users regardless of tier.
+from .licensing.gate import require_gate as _require_gate  # noqa: E402
+
 app.include_router(
     fastapi_users.get_register_router(UserRead, UserCreate),
     prefix="/auth",
     tags=["auth"],
+    dependencies=[Depends(_require_gate("registration"))],
 )
 
 app.include_router(
@@ -240,8 +246,10 @@ app.include_router(dashboard_router)
 app.include_router(bots_router)
 app.include_router(aliases_router)
 app.include_router(spend_router)
-app.include_router(alerts_router)
-app.include_router(notifications_router)
+# Alert center (rules, incidents, notification providers) is license-gated.
+_alert_center_gate = [Depends(_require_gate("alert_center"))]
+app.include_router(alerts_router, dependencies=_alert_center_gate)
+app.include_router(notifications_router, dependencies=_alert_center_gate)
 
 app.mount("/static", StaticFiles(directory=str(pathlib.Path(__file__).resolve().parent / "static")), name="static")
 
@@ -281,11 +289,18 @@ async def favicon_ico() -> Response:
 
 # Observability: /metrics (Prometheus pull) and the admin live/GPU API. Both optional at import
 # so a missing optional package never stops the gateway from booting.
-from .observability.export.prometheus import router as metrics_router
+# Prometheus pull scraping is intentionally NEVER license-gated: /metrics above,
+# plus the gateway-metrics card in the integrations UI (see observability/api.py).
+from .licensing.gate import require_gate as _require_gate_obs  # noqa: E402
+from .observability.export.prometheus import router as metrics_router  # noqa: E402
+
 app.include_router(metrics_router)
 try:
     from .observability.api import router as observability_router
-    app.include_router(observability_router)
+    app.include_router(
+        observability_router,
+        dependencies=[Depends(_require_gate_obs("observability"))],
+    )
 except ImportError as exc:
     logging.getLogger(__name__).warning("observability admin API unavailable: %s", exc)
 

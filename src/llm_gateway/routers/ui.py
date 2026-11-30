@@ -56,9 +56,32 @@ BASE_URL = os.getenv("BASE_URL", "")
 
 from ..auth.users import fastapi_users
 from ..auth.models import Role
+from ..licensing.gate import capability, capabilities
 
 # Dependency for UI (does not raise 401, returns None)
 optional_current_user = fastapi_users.current_user(active=True, optional=True)
+
+def _template_caps() -> dict:
+    """License capabilities for template context.
+
+    Templates treat a missing/empty value as OPEN, so an unresponsive licensing
+    layer only costs the lock states -- pages still render.
+    """
+    try:
+        return capabilities()
+    except Exception:
+        return {}
+
+
+def _tier_name() -> str:
+    """Active plan name for the upgrade page; never raises."""
+    try:
+        from ..licensing.client import get_licencia_client
+
+        return get_licencia_client().state.tier.value
+    except Exception:
+        return "community"
+
 
 def get_template_context(user=None) -> dict:
     """Common context for all templates (excluding request — Starlette 1.0 handles it)."""
@@ -71,6 +94,7 @@ def get_template_context(user=None) -> dict:
         "user_role": user_role,
         "base_url": BASE_URL,
         "asset_v": _asset_version(),
+        "caps": _template_caps(),
     }
 
 @router.get("/auth/login")
@@ -85,6 +109,11 @@ async def login_page(request: Request, user=Depends(optional_current_user)):
 async def register_page(request: Request, user=Depends(optional_current_user)):
     if user:
          return RedirectResponse("/admin/dashboard")
+    # Self-service sign-up is a paid capability. With a community license the
+    # page is not offered at all; the API route POST /auth/register answers 403
+    # too, so sending visitors back to sign-in keeps the two answers consistent.
+    if not capability("registration"):
+        return RedirectResponse("/auth/login")
     return templates.TemplateResponse(request, "register.html", context=get_template_context())
 
 @router.get("/auth/forgot-password")
@@ -136,6 +165,23 @@ async def observability_page(request: Request, user=Depends(optional_current_use
     role_val = user.role.value if hasattr(user.role, "value") else user.role
     if role_val not in [Role.ADMIN.value, Role.MANAGER.value]:
          return RedirectResponse("/admin/dashboard")
+    # Without the license the observability API answers 403, so instead of a
+    # dashboard of empty panels we say why. 200 (not a redirect) so operators
+    # land on an explanation they can act on from Settings > License.
+    if not capability("observability"):
+         return templates.TemplateResponse(
+             request,
+             "license_locked.html",
+             context={
+                 **get_template_context(user),
+                 "feature_name": "Observability & live metrics",
+                 "feature_description": (
+                     "Live model traffic, GPU utilisation, gateway health, traces "
+                     "and the Alert Center are part of the paid plans."
+                 ),
+                 "tier": _tier_name(),
+             },
+         )
     return templates.TemplateResponse(request, "observability.html", context=get_template_context(user))
 
 @router.get("/admin/view/users")

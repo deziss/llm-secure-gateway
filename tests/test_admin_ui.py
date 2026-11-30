@@ -37,10 +37,13 @@ class _User:
     email = "admin@example.com"
 
 
-def _render(name, role="admin", authed=True):
-    return _env.get_template(f"{name}.html").render(
-        user=_User() if authed else None, user_role=role if authed else "", base_url=""
-    )
+def _render(name, role="admin", authed=True, caps=None):
+    ctx = dict(user=_User() if authed else None, user_role=role if authed else "", base_url="")
+    # `caps` is deliberately absent unless a test asks for it: templates must
+    # render open when the licensing context is missing.
+    if caps is not None:
+        ctx["caps"] = caps
+    return _env.get_template(f"{name}.html").render(**ctx)
 
 
 def _nav_links(html):
@@ -67,6 +70,26 @@ def test_sidebar_role_gating(role, expected_count, must_have, must_lack):
         assert href in links
     for href in must_lack:
         assert href not in links, f"{role} must not see {href}"
+
+
+def test_sidebar_hides_license_gated_links():
+    """A community license (every capability off) drops gated nav entries."""
+    locked = {
+        "observability": False, "alert_center": False, "integrations": False,
+        "registration": False, "invites": False, "projects": False,
+    }
+    links = _nav_links(_render("dashboard", "admin", caps=locked))
+    # Only Observability and Projects are nav entries: 13 -> 11.
+    assert len(links) == 11, links
+    assert "/admin/observability" not in links
+    assert "/admin/view/projects" not in links
+    assert "/admin/view/settings" in links and "/admin/view/users" in links
+
+
+def test_sidebar_stays_open_when_caps_empty_or_missing():
+    """An empty/absent capabilities dict means open, never everything-locked."""
+    assert len(_nav_links(_render("dashboard", "admin", caps={}))) == 13
+    assert len(_nav_links(_render("dashboard", "admin"))) == 13
 
 
 # ── One shell for every page ───────────────────────────────────────────────

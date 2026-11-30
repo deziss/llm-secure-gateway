@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from ..database import get_session
+from ..licensing.gate import capability, require_gate
 from ..models import GpuHost, ModelServer, ModelTelemetryRollup, NodeHost, SystemSetting, _utcnow
 from ..routers.admin import require_admin, require_manager
 from ..services.config_service import _backends_cache, _settings_cache
@@ -1079,6 +1080,12 @@ def _catalog(rows: dict) -> list[dict]:
 
 @router.get("/integrations")
 async def list_integrations(session: AsyncSession = Depends(get_session), user=Depends(require_manager)) -> dict:
+    # Without the "integrations" license only the Prometheus card stays visible: it documents the
+    # env-configured pull scraping (/metrics is never gated), so community users can still set it up.
+    if not capability("integrations"):
+        await session.close()
+        return {"integrations": [_prom_card()], "gated": True}
+
     rows = await _load_rows(session)
     await session.close()
     return {"integrations": [_prom_card()] + _catalog(rows)}
@@ -1131,7 +1138,7 @@ def _merged_env(name: str, row, body: IntegrationIn) -> dict:
     return env
 
 
-@router.put("/integrations/{name}")
+@router.put("/integrations/{name}", dependencies=[Depends(require_gate("integrations"))])
 async def save_integration(name: str, body: IntegrationIn, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     from .export import manager
@@ -1167,7 +1174,7 @@ class IntegrationToggle(BaseModel):
     enabled: bool
 
 
-@router.post("/integrations/{name}/enabled")
+@router.post("/integrations/{name}/enabled", dependencies=[Depends(require_gate("integrations"))])
 async def toggle_integration(name: str, body: IntegrationToggle, session: AsyncSession = Depends(get_session),
                              user=Depends(require_admin)) -> dict:
     from .export import manager
@@ -1185,7 +1192,7 @@ async def toggle_integration(name: str, body: IntegrationToggle, session: AsyncS
     return {"name": name, "enabled": body.enabled}
 
 
-@router.delete("/integrations/{name}")
+@router.delete("/integrations/{name}", dependencies=[Depends(require_gate("integrations"))])
 async def delete_integration(name: str, session: AsyncSession = Depends(get_session),
                              user=Depends(require_admin)) -> dict:
     from .export import manager
@@ -1227,7 +1234,7 @@ def _test_span_bytes() -> bytes:
     return encode_spans([span]).SerializePartialToString()
 
 
-@router.post("/integrations/{name}/test")
+@router.post("/integrations/{name}/test", dependencies=[Depends(require_gate("integrations"))])
 async def test_integration(name: str, body: IntegrationIn | None = None, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     """Send one real span to the integration's traces endpoint and report what the backend said.

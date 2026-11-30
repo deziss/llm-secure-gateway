@@ -97,10 +97,17 @@
       </div>
 
       <div class="pt-3 border-t border-hairline text-center">
+        {# Self-service sign-up is a paid capability; without the license the
+           POST /auth/register answers 403, so the link is not offered.
+           Missing `caps` (plain renders) = open. #}
+        {% if caps is not defined or caps.get('registration', True) %}
         <p class="text-caption text-ink-muted">
           Need an account?
           <a href="/auth/register" class="text-accent font-medium hover:underline ml-0.5">Register</a>
         </p>
+        {% else %}
+        <p class="text-caption text-ink-muted">Contact an administrator for access.</p>
+        {% endif %}
       </div>
     </form>
   </div>

@@ -25,16 +25,18 @@
 <div class="mb-6 overflow-x-auto custom-scrollbar">
   <div id="settingsTabs" role="tablist" aria-label="Settings sections"
        class="inline-flex min-w-full gap-1 border-b border-hairline">
-    {% for key, label, icon, admin_only in [
-         ('general', 'General', 'sliders-horizontal', False),
-         ('access', 'Access', 'fingerprint', False),
-         ('routing', 'Routing', 'route', True),
-         ('performance', 'Caching', 'database', True),
-         ('compliance', 'Compliance', 'clipboard-check', True),
-         ('scope', 'Scope policy', 'network', True),
-         ('license', 'License', 'shield-check', True),
-         ('bots', 'Bots', 'bot', False),
-       ] if is_admin or not admin_only %}
+    {# cap names map to Licencia capabilities: the tab disappears together with
+       the panels it owns, so no empty tab is left behind. Missing `caps` = open. #}
+    {% for key, label, icon, admin_only, cap in [
+         ('general', 'General', 'sliders-horizontal', False, ''),
+         ('access', 'Access', 'fingerprint', False, 'invites'),
+         ('routing', 'Routing', 'route', True, ''),
+         ('performance', 'Caching', 'database', True, ''),
+         ('compliance', 'Compliance', 'clipboard-check', True, ''),
+         ('scope', 'Scope policy', 'network', True, ''),
+         ('license', 'License', 'shield-check', True, ''),
+         ('bots', 'Bots', 'bot', False, ''),
+       ] if (is_admin or not admin_only) and (not cap or caps is not defined or caps.get(cap, True)) %}
     <button type="button" role="tab" id="tab-{{ key }}" data-tab="{{ key }}"
             aria-selected="false" tabindex="-1"
             class="-mb-px inline-flex min-h-touch shrink-0 items-center gap-2 whitespace-nowrap border-b-2 border-transparent px-4 text-sm font-medium text-ink-muted transition-colors hover:text-ink aria-selected:border-accent aria-selected:text-accent">
@@ -74,6 +76,8 @@
 
 {% if user and user_role == 'admin' %}
 <div class="grid grid-cols-1 gap-8 mb-8">
+  {# Identity Gates only holds the invite protocol, so it goes with the invites capability. #}
+  {% if caps is not defined or caps.get('invites', True) %}
   <!-- Access Control Card -->
   <div id="settingsIdentity" data-settings-tab="access" role="tabpanel" aria-labelledby="tab-access"
     class="rounded-panel border border-hairline bg-surface-raised shadow-rest p-5 sm:p-8"
@@ -111,6 +115,7 @@
       </label>
     </div>
   </div>
+  {% endif %}
 
   <!-- Gateway Intelligence Card -->
   <div id="settingsRouting" data-settings-tab="routing" role="tabpanel" aria-labelledby="tab-routing"
@@ -480,6 +485,8 @@
       </div>
     </div>
 
+    {# Alerting destination: hidden with the alert_center capability. #}
+    {% if caps is not defined or caps.get('alert_center', True) %}
     <!-- Webhook URL -->
     <div class="bg-surface-inset p-4 sm:p-5 rounded-panel border border-hairline gap-4">
       <div class="flex items-center justify-between mb-3">
@@ -494,6 +501,7 @@
         class="w-full bg-surface-base border border-hairline rounded-control px-4 py-3 min-h-touch text-ink text-sm font-mono focus:ring-2 focus:ring-accent/50 outline-none transition placeholder:text-ink-muted"
       />
     </div>
+    {% endif %}
   </div>
 </div>
 
@@ -735,6 +743,9 @@
 </div>
 {% endif %}
 
+{# Generation Tokens are invite tokens: no invites capability, no panel (the
+   invite APIs answer 403 anyway). Tab is hidden by the loop condition above. #}
+{% if caps is not defined or caps.get('invites', True) %}
 <!-- Tokens Management Section -->
 <div id="settingsInvites" data-settings-tab="access" role="tabpanel" aria-labelledby="tab-access"
   class="rounded-panel border border-hairline bg-surface-raised shadow-rest overflow-hidden mb-8"
@@ -775,6 +786,7 @@
     </table>
   </div>
 </div>
+{% endif %}
 
 {% if user and user_role in ['admin', 'manager'] %}
 <div id="settingsBots" data-settings-tab="bots" role="tabpanel" aria-labelledby="tab-bots" class="mb-8">

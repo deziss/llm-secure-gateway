@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}{{ feature_name | default('This feature') }} - LLM Gateway{% endblock %}
+{% block content %}
+{#
+  Calm upgrade state shown (HTTP 200, not a redirect) when a licensed page is
+  reached without the matching Licencia capability. Reuse for other gated pages
+  by passing feature_name / feature_description / tier from the route.
+  `locked` may also arrive as a plain dict {"name": ..., "message": ...}.
+#}
+{% set name = feature_name or (locked.get('name') if locked is defined and locked else None) or 'This feature' %}
+{% set blurb = feature_description or (locked.get('message') if locked is defined and locked else None) %}
+{% set plan = tier | default('community') %}
+
+<div class="mx-auto max-w-xl py-10 sm:py-16">
+  <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest p-6 sm:p-8">
+    <div class="flex items-start gap-4">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-control border border-hairline bg-surface-inset text-ink-muted">
+        <i data-lucide="lock" class="h-5 w-5" aria-hidden="true"></i>
+      </div>
+      <div class="min-w-0">
+        <h1 class="text-lg font-bold text-ink">{{ name }}</h1>
+        <p class="mt-1 text-sm text-ink-muted">
+          {{ blurb or "is part of the paid plans." }}
+        </p>
+      </div>
+    </div>
+
+    <div class="mt-6 flex items-center justify-between gap-4 rounded-panel border border-hairline bg-surface-inset p-4">
+      <div>
+        <span class="block text-caption font-medium text-ink-muted">Current plan</span>
+        <span class="mt-1 inline-flex items-center rounded-control border border-hairline bg-surface-base px-2.5 py-1 text-xs font-semibold capitalize text-ink">{{ plan }}</span>
+      </div>
+      <a href="/admin/view/settings#license"
+         class="inline-flex min-h-touch items-center gap-2 rounded-control bg-accent px-4 py-2 text-xs font-semibold text-accent-ink transition-colors hover:bg-accent-hover">
+        <i data-lucide="key-round" class="h-4 w-4" aria-hidden="true"></i>
+        Manage license
+      </a>
+    </div>
+
+    <p class="mt-6 text-caption text-ink-muted">
+      Activate a key or upgrade from <a href="/admin/view/settings#license" class="text-accent hover:underline">Settings &rarr; License &amp; Subscription</a>.
+      Prometheus pull scraping of <code class="font-mono">/metrics</code> stays available on every plan.
+    </p>
+  </div>
+</div>
+{% endblock %}

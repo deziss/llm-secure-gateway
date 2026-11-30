@@ -51,6 +51,7 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 - [Configuration Reference](#configuration-reference)
 - [Documentation Directory](#documentation-directory)
 - [Contributing](#contributing)
+- [Plans & Feature Gating](#plans--feature-gating-licencia)
 - [License](#license)
 
 ---
@@ -389,6 +390,7 @@ The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUI
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | In-depth architectural designs, sequence diagrams, and security models |
 | [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) | Observability: admin page, `/metrics`, GPU agent, export presets and metric reference |
 | [docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md) | Request size limits: `413` handling, nginx `client_max_body_size`, opt-in context recovery |
+| [docs/LICENSING.md](docs/LICENSING.md) | Licencia feature gating: gated capabilities, what is never gated, keys, offline lease |
 | [TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md) | Configuration guide for Arize Phoenix, OpenTelemetry, and Prometheus |
 | [docs/GATEWAY_COMPARISON.md](docs/GATEWAY_COMPARISON.md) | Side-by-side comparison with Respan, Bifrost, LiteLLM, Portkey, TrueFoundry, Kong and other LLM gateways |
 | [UPGRADE.md](UPGRADE.md) | Migration guidelines, version upgrade procedures, and breaking changes |
@@ -406,6 +408,27 @@ Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) for lo
 - **Found a bug?** [Open a bug report](https://github.com/deziss/llm-secure-gateway/issues/new?template=bug_report.yml)
 - **Want a feature?** [Open a feature request](https://github.com/deziss/llm-secure-gateway/issues/new?template=feature_request.yml)
 - **Found a vulnerability?** Please follow the disclosure process in [SECURITY.md](.github/SECURITY.md) rather than opening a public issue.
+
+---
+
+## Plans & Feature Gating (Licencia)
+
+The gateway licenses itself through [Licencia](docs/LICENSING.md): it validates a key plus its
+hardware fingerprint with the licensing server and caches an offline lease. Without a key it runs
+as **Community**, which is a supported deployment, not a broken one.
+
+| | Community | Pro / Enterprise |
+| :--- | :--- | :--- |
+| Proxying, virtual API keys, model servers, dashboard, audit, guardrails, `GET /metrics` | ✅ (seat quotas `max_backends` 2 / `max_keys` 5) | ✅ |
+| Sign-in, admin-created users, Settings > License | ✅ | ✅ |
+| Observability API, alert center, export integrations, self-registration, invite minting, project writes | 🔒 `403` upgrade message | ✅ |
+
+- Gated capabilities: `observability` and `alert_center` (whole admin API, reads included) plus write-only gates on `integrations`, `registration`, `invites` and `projects` — the invite list, existing projects and the Prometheus integration card stay readable. Locking any of them answers `403` naming the capability and the plan.
+- Never gated: proxy traffic, Prometheus scraping of `/metrics` (env-configured), API keys, the dashboard, the license endpoints themselves, sign-in.
+- Per capability: `enterprise` → on; an explicit `features` entry in the entitlements blob wins; `pro` → on; `community` → off. Unknown names and a broken licensing layer fail closed, so provisioning a customer's exact feature set never needs a gateway release.
+- `LICENCIA_URL` / `LICENCIA_API_KEY` / `LICENCIA_LICENSE_KEY` / `LICENCIA_LEASE_FILE`, or paste a key in **Settings > License & Subscription > Upgrade plan** (persisted in the DB). Check-ins follow the server's `checkInInterval`; `4xx` revokes and deletes the cached lease, while `429`/`5xx`/network errors ride the lease until grace expiry.
+
+Full gate matrix, resolution rules, lease semantics and seat quotas: **[docs/LICENSING.md](docs/LICENSING.md)**.
 
 ---
 

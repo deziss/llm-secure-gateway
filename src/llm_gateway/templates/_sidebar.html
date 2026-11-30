@@ -51,7 +51,8 @@
     {% if user and user_role in ['admin', 'manager'] %}
     {{ nav_link('/admin/view/servers', 'server', 'Model servers') }}
     {% endif %}
-    {% if user and user_role in ['admin', 'manager', 'developer'] %}
+    {% if (user and user_role in ['admin', 'manager', 'developer'])
+          and (caps is not defined or caps.get('projects', True)) %}
     {{ nav_link('/admin/view/projects', 'folder-kanban', 'Projects') }}
     {% endif %}
     {% if user and user_role in ['admin', 'manager'] %}
@@ -72,7 +73,11 @@
     <div class="my-3 border-t border-hairline" role="presentation"></div>
     <p class="px-3 pb-1 text-caption font-medium text-ink-muted md:max-lg:hidden" id="navSystem">System</p>
     <div role="group" aria-labelledby="navSystem" class="space-y-1">
+      {# Gated features disappear from the nav; the pages themselves explain the
+         upgrade when reached by bookmark. Missing `caps` = open. #}
+      {% if caps is not defined or caps.get('observability', True) %}
       {{ nav_link('/admin/observability', 'activity', 'Observability') }}
+      {% endif %}
       {{ nav_link('/admin/view/users', 'user-check', 'Users') }}
       {{ nav_link('/admin/view/audit', 'history', 'Audit history') }}
       {{ nav_link('/admin/view/settings', 'settings', 'Settings') }}

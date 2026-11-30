@@ -34,6 +34,12 @@ from . import hosts as hosts_mod
 from .groups import group_key, load_overrides
 from .servers import scrape_server
 
+try:  # licensing is optional; without it the poller behaves as before
+    from ...licensing.gate import capability as _capability
+except ImportError:  # pragma: no cover - packaging without the licensing module
+    def _capability(name: str) -> bool:
+        return True
+
 logger = logging.getLogger(__name__)
 
 MAX_CONCURRENCY = 8
@@ -665,9 +671,11 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     except Exception as e:
         logger.debug("observability: rollup flush skipped: %s", e)
     try:
-        from ...alerts.incidents import alert_tick
+        # License-gated separately from collection: alert_center alone can be off.
+        if _capability("alert_center"):
+            from ...alerts.incidents import alert_tick
 
-        await alert_tick()
+            await alert_tick()
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -706,6 +714,11 @@ async def poller_loop() -> None:
     fast_gpu = gpu_iv < interval - 0.001
     try:
         while True:
+            # License gate, re-checked every tick so a key upgrade activates collection
+            # (and a downgrade stops it) without a restart. The task itself keeps running.
+            if not _capability("observability"):
+                await asyncio.sleep(interval)
+                continue
             started = _clock()
             server_due = started          # first tick runs immediately
             gpu_due = started

@@ -59,6 +59,10 @@ class LicenciaClient:
             self.state = LicenseState(is_community=False, hardware_id=generate_hardware_id())
         else:
             self.state = LicenseState(is_community=True, hardware_id=generate_hardware_id())
+        # Hours between check-ins as last reported by the licensing server
+        # (Licencia default 24h when the response omits it). The manager loop
+        # re-reads this after every validation so server-side changes apply live.
+        self.check_in_interval_hours: Optional[int] = None
 
     def _mask_key(self, key: str) -> str:
         if not key or len(key) < 12:
@@ -157,6 +161,7 @@ class LicenciaClient:
                             limits=validated.entitlements.limits,
                             last_validated_at=_utcnow_iso(),
                         )
+                        self.check_in_interval_hours = max(1, int(validated.checkInInterval or 6))
                         self._save_lease_cache(data)
                         logger.info("Licencia validated successfully. Tier: %s", tier_val.value)
                         return self.state
@@ -167,9 +172,22 @@ class LicenciaClient:
                             f"Licensing server {self.url} rejected this key (valid=false). "
                             "Check the key, its seat activation, and the hardware fingerprint on the provider side."
                         )
+                elif res.status_code == 429:
+                    # Rate limiting is transient, not a revocation: keep the lease
+                    # and ride it out like a server-side error.
+                    logger.warning("Licencia rate limited (429), attempting offline lease fallback")
+                    cached = self._load_lease_cache() if lease_fallback else None
+                    if cached:
+                        return cached
+                    return self._apply_community_defaults(
+                        f"Licensing server {self.url} rate limited the request (HTTP 429)."
+                    )
                 elif 400 <= res.status_code < 500:
+                    # Contract: any other 4xx denies immediately — the cache is
+                    # dropped so a revoked/invalid key can never be resurrected offline.
                     logger.warning("Licencia rejected key with status %d", res.status_code)
                     self._remove_lease_file()
+                    self.check_in_interval_hours = None
                     return self._apply_community_defaults(
                         f"Licensing server {self.url} refused the request with HTTP {res.status_code} "
                         "(invalid key or bad/expired API credentials)."

@@ -36,10 +36,15 @@
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Gateway</button>
     <button type="button" role="tab" id="tab-traces" aria-controls="panel-traces" aria-selected="false" data-action="tab" data-tab="traces"
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Live Traces</button>
+    {# Gated tabs: the tab disappears, the panel is unreachable. Missing `caps` = open. #}
+    {% if caps is not defined or caps.get('integrations', True) %}
     <button type="button" role="tab" id="tab-integrations" aria-controls="panel-integrations" aria-selected="false" data-action="tab" data-tab="integrations"
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Integrations</button>
+    {% endif %}
+    {% if caps is not defined or caps.get('alert_center', True) %}
     <button type="button" role="tab" id="tab-alerts" aria-controls="panel-alerts" aria-selected="false" data-action="tab" data-tab="alerts"
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Alert Center</button>
+    {% endif %}
     <button type="button" role="tab" id="tab-agents" aria-controls="panel-agents" aria-selected="false" data-action="tab" data-tab="agents"
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Agent Intelligence</button>
   </div>
@@ -376,6 +381,7 @@
       </select>
       <span id="fIntCount" class="ml-auto text-caption text-ink-muted" aria-live="polite"></span>
     </div>
+    <p id="obsIntegrationsGated" class="hidden text-caption text-ink-muted">Export integrations require a paid plan. Metrics scraping via Prometheus is included.</p>
     <div id="obsIntegrations" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"></div>
     <p id="obsIntegrationsEmpty" class="p-4 text-center text-sm text-ink-muted hidden">No integrations match the filters.</p>
 

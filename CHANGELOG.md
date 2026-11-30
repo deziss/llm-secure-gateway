@@ -1,5 +1,50 @@
 ## [Unreleased]
 
+### 🪪 Added: Licencia feature gating
+
+Licensing used to decide only seat quotas. It now also decides which product areas are on, from
+one primitive (`licensing/gate.py`), so an operator can hand a customer a smaller gateway without
+a code change — and Community is a deployment, not a broken install.
+
+- Six capabilities: `observability`, `alert_center`, `integrations`, `registration`, `invites`,
+  `projects`. Resolution per capability: `enterprise` → on; an explicit `features` entry in the
+  entitlements blob wins; `pro` → on; `community` → off. Unknown gate names and a raising
+  licensing layer both fail **closed**, so a typo cannot open a gate and licensing can never take
+  proxying down.
+- Locked surfaces answer `403` naming the capability, the current plan and
+  **Settings > License & Subscription**. The poller re-reads its two gates every tick, so an
+  upgrade (or a downgrade) takes effect without a restart.
+- Never gated: proxy traffic, `GET /metrics` and the Prometheus card (pull scraping is `OBS_*`
+  env config, not a license), virtual API keys, dashboard, audit, the license endpoints
+  themselves (`/admin/license/*` — a gateway can always be activated), sign-in, password reset and
+  admin-created users. `integrations`, `invites` and `projects` are **write** gates, so a community
+  gateway still explains what it has: `GET /admin/invites` lists codes, existing projects keep
+  serving traffic, and `GET /integrations` (with `observability` on) degrades to the Prometheus
+  card marked `"gated": true`.
+- `GET /auth/register` redirects to sign-in on Community so the page and `POST /auth/register`
+  give the same answer.
+- Docs: **[docs/LICENSING.md](docs/LICENSING.md)** holds the gate matrix, resolution rules and
+  lease semantics; README links it and carries the plan summary only.
+- Tests: 14 new cases in `tests/test_licensing_gate.py` (gate resolution, the `403`s, `/metrics`
+  and Prometheus staying open) plus 10 regressions in `test_access_control.py`,
+  `test_auth_role_escalation.py`, `test_licencia_client.py` and `test_licencia_lifecycle.py`.
+  `tests/conftest.py` unlocks every gate by default (enterprise) so unrelated suites keep running
+  against a fully licensed gateway.
+
+### ⏱️ Fixed: license check-ins ignored the server and a `429` dropped the lease
+
+A licence configured for 24 h check-ins was re-validated every 6 h anyway — the loop's startup
+interval beat the `checkInInterval` the licensor returned. And a transient `429` was treated like
+a revocation, so a rate-limited gateway fell back to Community mid-shift.
+
+- `LicenciaClient.check_in_interval_hours` records what the server last said (6 h when the
+  response omits it); `licencia_checkin_loop()` re-reads it each sleep, so a server-side change
+  applies on the next check without a restart.
+- `429` now behaves like `5xx`/network failure: the cached offline lease is kept and survives
+  until `leaseExpiresAt` + `onlineGracePeriod`. Any other `4xx` still deletes
+  `LICENCIA_LEASE_FILE` (and clears the stored interval), so a revoked key can never be
+  resurrected offline.
+
 ### 📣 Com0 notifications: outbound alert channel and gateway inbox
 
 Alerts could only leave the gateway via webhook or SMTP. The alert engine now

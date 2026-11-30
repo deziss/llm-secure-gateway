@@ -9,6 +9,7 @@ from ..models import InviteCode
 from ..database import get_session
 from ..pagination import pagination_params
 from .admin import require_admin, require_manager, get_user_manager
+from ..licensing.gate import require_gate
 
 router = APIRouter(prefix="/admin", tags=["admin-users"])
 
@@ -226,7 +227,9 @@ async def list_invites(
     )
     return result.scalars().all()
 
-@router.post("/invites")
+# Listing invites stays open (the Settings page shows the count); minting and
+# revoking invite codes is the Licencia "invites" capability.
+@router.post("/invites", dependencies=[Depends(require_gate("invites"))])
 async def create_invite(
     user = Depends(require_manager),
     session: AsyncSession = Depends(get_session)
@@ -241,7 +244,7 @@ async def create_invite(
     await session.refresh(new_invite)
     return new_invite
 
-@router.delete("/invites/{code}")
+@router.delete("/invites/{code}", dependencies=[Depends(require_gate("invites"))])
 async def delete_invite(
     code: str,
     session: AsyncSession = Depends(get_session),

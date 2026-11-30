@@ -73,7 +73,9 @@ async function loadSettings() {
     document.getElementById("keyExpiryDaysInput").value = expiryVal;
 
     const webhookVal = settings.find(s => s.key === "WEBHOOK_URL")?.value || "";
-    document.getElementById("webhookUrlInput").value = webhookVal;
+    // The webhook block is hidden when the alert_center capability is off.
+    const webhookEl = document.getElementById("webhookUrlInput");
+    if (webhookEl) webhookEl.value = webhookVal;
   } catch (e) {
     console.error("IO Fault: Settings payload corrupted", e);
   }

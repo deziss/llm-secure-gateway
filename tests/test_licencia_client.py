@@ -343,3 +343,92 @@ async def test_validate_rejection_reason_is_recorded():
         state = await client.validate(lease_fallback=False)
     assert state.is_community is True
     assert state.last_error and "403" in state.last_error and "mock-licencia" in state.last_error
+
+
+def _valid_payload(check_in_interval: int = 6) -> dict:
+    return {
+        "valid": True,
+        "licenseId": "lic-interval-1",
+        "entitlements": {
+            "product": "llm-secure-gateway",
+            "tier": "enterprise",
+            "features": {"semantic_cache": True},
+            "limits": {"max_backends": 0},
+        },
+        "leaseToken": "token-interval-1",
+        "leaseExpiresAt": "2029-01-01T00:00:00Z",
+        "checkInInterval": check_in_interval,
+        "onlineGracePeriod": 168,
+    }
+
+
+@pytest.mark.asyncio
+async def test_successful_validation_stores_server_check_in_interval():
+    """The checkInInterval from the server is exposed for the check-in loop to honour."""
+    client = LicenciaClient(url="http://mock-licencia", api_key="lic_key",
+                            license_key="LIC-123", lease_file="/tmp/test_interval_lease.json")
+    assert client.check_in_interval_hours is None
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = _valid_payload(check_in_interval=24)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = mock_resp
+        state = await client.validate()
+
+    assert state.is_valid is True
+    assert client.check_in_interval_hours == 24
+    if os.path.exists("/tmp/test_interval_lease.json"):
+        os.remove("/tmp/test_interval_lease.json")
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_429_keeps_offline_lease():
+    """429 is transient throttling, not a revocation: the cached lease must survive."""
+    lease_path = "/tmp/test_429_lease.json"
+    with open(lease_path, "w") as f:
+        json.dump(_valid_payload(), f)
+
+    try:
+        client = LicenciaClient(url="http://mock-licencia", api_key="lic_key",
+                                license_key="LIC-429", lease_file=lease_path)
+        mock_resp_429 = MagicMock(status_code=429)
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+            mock_post.return_value = mock_resp_429
+            state = await client.validate()
+
+        assert state.is_valid is True
+        assert state.is_community is False
+        assert state.tier == LicenseTier.ENTERPRISE
+        assert client.is_feature_enabled("semantic_cache") is True
+        # Lease file must NOT be removed on rate limiting
+        assert os.path.exists(lease_path)
+    finally:
+        if os.path.exists(lease_path):
+            os.remove(lease_path)
+
+
+@pytest.mark.asyncio
+async def test_4xx_denial_clears_stale_check_in_interval_and_lease():
+    """After a 4xx denial the gateway is Community again: no lease, no server interval."""
+    lease_path = "/tmp/test_denial_interval_lease.json"
+    client = LicenciaClient(url="http://mock-licencia", api_key="lic_key",
+                            license_key="LIC-DENIED", lease_file=lease_path)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = _valid_payload(check_in_interval=24)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = mock_resp
+        await client.validate()
+    assert client.check_in_interval_hours == 24
+    assert os.path.exists(lease_path)
+
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = MagicMock(status_code=401)
+        state = await client.validate()
+
+    assert state.is_community is True
+    assert state.tier == LicenseTier.COMMUNITY
+    assert not os.path.exists(lease_path)
+    assert client.check_in_interval_hours is None

@@ -53,15 +53,27 @@ async def stop_licensing() -> None:
         logger.debug("Licencia shutdown deactivation error: %s", exc)
 
 async def licencia_checkin_loop(interval_hours: Optional[int] = 6) -> None:
-    """Periodic background task refreshing lease every check_in_interval hours."""
+    """Periodic background task refreshing lease every check_in_interval hours.
+
+    The server-provided ``checkInInterval`` from the latest successful validation
+    wins over the startup default, so a licence configured for e.g. 24h check-ins
+    is honoured without a gateway restart.
+    """
     client = get_licencia_client()
-    seconds = max(60, int(interval_hours or 6) * 3600)
-    logger.info("Starting Licencia check-in loop (interval: %dh)", interval_hours or 6)
+
+    def _current_hours() -> int:
+        return int(client.check_in_interval_hours or interval_hours or 6)
+
+    logger.info("Starting Licencia check-in loop (interval: %dh)", _current_hours())
     while True:
         try:
-            await asyncio.sleep(seconds)
+            await asyncio.sleep(max(60, _current_hours() * 3600))
             logger.info("Executing periodic Licencia check-in...")
+            before = _current_hours()
             await client.validate()
+            after = _current_hours()
+            if after != before:
+                logger.info("Licencia check-in interval updated to %dh by server", after)
         except asyncio.CancelledError:
             logger.info("Licencia check-in loop cancelled")
             break
