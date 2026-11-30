@@ -567,6 +567,12 @@
       const srvRun = summary.server_running_avg ?? m.server_running;
       const srvWait = summary.server_waiting_avg ?? m.server_waiting;
       const kvCache = summary.kv_cache_pct_avg ?? m.kv_cache_pct;
+      // Engine capability notes from the scraper: explains a dash instead of leaving one.
+      const notes = m.metric_notes || {};
+      const explain = (cell, field) => {
+        if (notes[field]) cell.title = notes[field];
+        return cell;
+      };
 
       if (isLive) {
         rps1Text = fmt(m.rps_10s, 2);
@@ -599,8 +605,8 @@
 
       tr.appendChild(td(rps1Text, "text-right tabular-nums"));
       tr.appendChild(td(rps2Text, "text-right tabular-nums"));
-      tr.appendChild(td(waitText, "text-right tabular-nums"));
-      tr.appendChild(td(genText, "text-right tabular-nums"));
+      tr.appendChild(explain(td(waitText, "text-right tabular-nums"), "server_waiting"));
+      tr.appendChild(explain(td(genText, "text-right tabular-nums"), "server_running"));
       tr.appendChild(td(fmt(tokDecode, 1), "text-right tabular-nums"));
       tr.appendChild(td(fmt(tokThru, 1), "text-right tabular-nums"));
       // Live tok/s: prefer the server-reported instantaneous rate, fall back to the
@@ -627,8 +633,8 @@
       tr.appendChild(deltaCell);
       tr.appendChild(td(fmtMs(ttftP50), "text-right tabular-nums"));
       tr.appendChild(td(fmt(srvRps, 2), "text-right tabular-nums"));
-      tr.appendChild(td(fmt(srvTok, 1), "text-right tabular-nums"));
-      tr.appendChild(td(fmtMs(itl), "text-right tabular-nums"));
+      tr.appendChild(explain(td(fmt(srvTok, 1), "text-right tabular-nums"), "server_tok_s"));
+      tr.appendChild(explain(td(fmtMs(itl), "text-right tabular-nums"), "itl_ms"));
 
       const run = isNum(srvRun) || isNum(srvWait)
         ? (isLive ? (fmtInt(srvRun) + " / " + fmtInt(srvWait)) : (fmt(srvRun, 1) + " / " + fmt(srvWait, 1)))
@@ -1473,16 +1479,19 @@
       if (g.processes === null || g.processes === undefined) { noProcData.push(isNum(g.index) ? "GPU" + g.index : "GPU?"); return; }
       g.processes.forEach((pr) => procRows.push({ gpuLabel: isNum(g.index) ? "GPU" + g.index : "?", pr }));
     });
-    const PROC_COLS = [["GPU", "w-[9%]", ""], ["PID", "w-[12%]", ""], ["Process", "w-[24%]", ""], ["MiB", "w-[14%]", "text-right"], ["Model", "w-[24%]", ""], ["Server", "w-[17%]", ""]];
+    const PROC_COLS = [["GPU", "w-[8%]", ""], ["PID", "w-[10%]", ""], ["Process", "w-[20%]", ""], ["Engine", "w-[10%]", ""], ["MiB", "w-[12%]", "text-right"], ["Model", "w-[22%]", ""], ["Server", "w-[18%]", ""]];
     const pt = el("table", { cls: "w-full min-w-[30rem] table-fixed text-left text-caption border-separate border-spacing-0", attrs: { "aria-label": "GPU processes on " + h.name } }, [
       el("thead", { cls: "text-ink-muted text-micro font-bold uppercase tracking-widest" }, [el("tr", null, PROC_COLS.map(([c, w, al]) =>
         el("th", { cls: `${w} px-2 py-2 border-b border-hairline bg-surface-inset sticky top-0 z-10 ${al}`, text: c, attrs: { scope: "col" } })))]),
       el("tbody", { cls: "divide-y divide-hairline" }, procRows.length
         ? procRows.map(({ gpuLabel, pr }) => el("tr", null, [
             pc(gpuLabel, "font-medium"), pc(pr.pid, "tabular-nums"), pc(pr.name),
-            pc(fmtMiB(pr.used_mib), "text-right tabular-nums"), pc(pr.model_hint), pc(pr.server),
+            pc(pr.engine || null, "text-ink-muted"),
+            pc(fmtMiB(pr.used_mib), "text-right tabular-nums"),
+            pc(pr.model_hint || (pr.engine_models && pr.engine_models.length ? pr.engine_models.join(", ") : null)),
+            pc(pr.server),
           ]))
-        : [emptyRow(6, noProcData.length && noProcData.length === gpus.length ? "n/a — exporter has no per-process data" : "No processes on any GPU")]),
+        : [emptyRow(7, noProcData.length && noProcData.length === gpus.length ? "n/a — exporter has no per-process data" : "No processes on any GPU")]),
     ]);
 
     return el("section", { cls: "rounded-panel border border-hairline bg-surface-raised shadow-rest p-4 space-y-3" }, [

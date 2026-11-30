@@ -5,7 +5,7 @@ import pathlib
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Response
 from fastapi.staticfiles import StaticFiles
-from .middleware import AuthMiddleware, CSRFMiddleware, PolicyMiddleware, SecurityHeadersMiddleware, LoginRateLimitMiddleware, BackpressureMiddleware
+from .middleware import AuthMiddleware, CSRFMiddleware, PolicyMiddleware, SecurityHeadersMiddleware, LoginRateLimitMiddleware, BackpressureMiddleware, RequestBodyLimitMiddleware
 from .tracking import IPTrackingMiddleware
 from .database import init_db
 from .telemetry import setup_telemetry
@@ -168,6 +168,10 @@ app.add_middleware(LoginRateLimitMiddleware)
 app.add_middleware(BackpressureMiddleware)
 app.add_middleware(PolicyMiddleware)
 app.add_middleware(AuthMiddleware)
+# added last => outermost: oversized bodies are answered here before auth, policy
+# or the proxy touch them (RequestBodyLimitMiddleware docstring explains why the
+# gateway, not nginx, owns this answer).
+app.add_middleware(RequestBodyLimitMiddleware)
 
 # Auth Routes
 from .auth.users import fastapi_users, auth_backend_bearer, auth_backend_cookie, auth_backend_cookie_remember

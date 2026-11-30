@@ -99,6 +99,27 @@ RETENTION_DAYS_SPEND_METRICS = _bounded_int("RETENTION_DAYS_SPEND_METRICS", 0, 0
 # How often the background retention job runs (seconds, minimum 1h).
 RETENTION_INTERVAL_SECONDS = _bounded_int("RETENTION_INTERVAL_SECONDS", 21600, 3600, 604800)
 
+# ---------------------------------------------------------------------------
+# Oversized-request handling (services/context_recovery.py)
+# ---------------------------------------------------------------------------
+#
+# Agents resend their whole running context, so a normal agent turn can be
+# several megabytes of JSON. Requests bigger than this budget are rejected with
+# an OpenAI-shaped JSON error (never an HTML page) instead of being forwarded to
+# an upstream that answers with its own opaque 413/400.
+MAX_REQUEST_BYTES = _bounded_int("MAX_REQUEST_BYTES", 8 * 1024 * 1024, 32 * 1024, 512 * 1024 * 1024)
+# Absolute memory ceiling, checked even when recovery is armed. This is the value
+# that must stay at or below nginx's client_max_body_size (see nginx.conf) --
+# otherwise nginx rejects first and the gateway never gets the chance to explain
+# or compress.
+MAX_REQUEST_HARD_BYTES = _bounded_int("MAX_REQUEST_HARD_BYTES", 32 * 1024 * 1024,
+                                     MAX_REQUEST_BYTES, 1024 * 1024 * 1024)
+# Env fallback for the 413 recovery pipeline. The admin UI can also set
+# CONTEXT_RECOVERY_ENABLED as a SystemSetting, which wins over this value; the
+# reverse-proxy-facing middleware can only see the environment, so set this one
+# when nginx must let oversized bodies through for the gateway to compress.
+CONTEXT_RECOVERY_ENABLED = os.getenv("CONTEXT_RECOVERY_ENABLED", "false").lower() == "true"
+
 # Secret encryption for backend API keys at rest (services/secret_crypto.py).
 # A Fernet key; empty = ephemeral fallback (keys won't survive restart).
 GATEWAY_SECRET_KEY = os.getenv("GATEWAY_SECRET_KEY", "")
