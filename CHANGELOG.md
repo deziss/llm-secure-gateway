@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### 🧰 Added: `LICENCIA_COMMUNITY_UNLIMITED` for self-hosted boxes
+
+Community deployments running many local engines (e.g. a homelab with several vLLM/Ollama servers)
+were capped at 2 model servers by the seat quota with no way out short of buying a seat. Setting
+`LICENCIA_COMMUNITY_UNLIMITED=true` lifts just the community *seat quotas* (`max_backends`,
+`max_keys`) on an unlicensed gateway. It has no effect while a license key is configured — paid,
+expired and revoked states stay fully enforced — and it does not unlock any gated feature.
+
 ### 🪪 Added: Licencia feature gating
 
 Licensing used to decide only seat quotas. It now also decides which product areas are on, from

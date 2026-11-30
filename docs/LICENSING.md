@@ -106,6 +106,12 @@ answer from a gate: `max_backends` (default 2 on community) when adding a model 
 `0` means unlimited. So API keys are never *capability*-gated, but on Community the global key
 count is still capped.
 
+Self-hosted operators running many local engines on an **unlicensed** box can lift just these two
+seat quotas with `LICENCIA_COMMUNITY_UNLIMITED=true` (env, needs a container recreate). The flag
+applies only while no license key is configured — a paid, expired or revoked state (including a
+community *fallback* after a server rejection) stays fully enforced — and it never unlocks gated
+features.
+
 ## Tests
 
 `tests/test_licensing_gate.py` (resolution rules, `403`s, `/metrics` never gated, Prometheus-only

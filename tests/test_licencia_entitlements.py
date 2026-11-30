@@ -58,3 +58,62 @@ def test_require_feature_guard():
 
     enterprise_state = LicenseState(tier=LicenseTier.ENTERPRISE)
     require_feature("semantic_cache", state=enterprise_state)
+
+
+# --- LICENCIA_COMMUNITY_UNLIMITED (self-hosted quota override) --------------
+# The flag is consulted only when the caller passes no explicit state (the
+# real enforcement path); a license key being set disables the override so a
+# paid/expired/revoked seat can never be widened by an env var.
+
+def _set_env_state(monkeypatch, *, community=True, license_key="", flag="true"):
+    from llm_gateway.licensing.client import get_licencia_client
+
+    client = get_licencia_client()
+    prev_state, prev_key = client.state, client.license_key
+    client.state = (
+        LicenseState() if community else
+        LicenseState(tier=LicenseTier.PRO, is_valid=True, is_community=False,
+                     limits={"max_backends": 5})
+    )
+    client.license_key = license_key
+    monkeypatch.setenv("LICENCIA_COMMUNITY_UNLIMITED", flag)
+    return prev_state, prev_key, client
+
+
+def test_community_unlimited_flag_lifts_quotas(monkeypatch):
+    prev_state, prev_key, client = _set_env_state(monkeypatch)
+    try:
+        check_backend_quota(current_count=99)   # was blocked at 2
+        check_key_quota(current_count=99)       # was blocked at 5
+    finally:
+        client.state, client.license_key = prev_state, prev_key
+
+
+def test_community_unlimited_flag_never_applies_with_license_key(monkeypatch):
+    prev_state, prev_key, client = _set_env_state(
+        monkeypatch, community=True, license_key="LIC-XXXX-SEAT-KEY"
+    )
+    try:
+        with pytest.raises(HTTPException):
+            check_backend_quota(current_count=2)
+    finally:
+        client.state, client.license_key = prev_state, prev_key
+
+
+def test_community_unlimited_flag_never_applies_to_paid_tier(monkeypatch):
+    prev_state, prev_key, client = _set_env_state(monkeypatch, community=False)
+    try:
+        with pytest.raises(HTTPException):
+            check_backend_quota(current_count=5)
+    finally:
+        client.state, client.license_key = prev_state, prev_key
+
+
+def test_community_unlimited_flag_off_blocks(monkeypatch):
+    prev_state, prev_key, client = _set_env_state(monkeypatch, flag="false")
+    try:
+        with pytest.raises(HTTPException) as exc:
+            check_backend_quota(current_count=2)
+        assert exc.value.status_code == 402
+    finally:
+        client.state, client.license_key = prev_state, prev_key
