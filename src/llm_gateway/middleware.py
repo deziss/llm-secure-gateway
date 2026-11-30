@@ -393,3 +393,132 @@ class BackpressureMiddleware:
                 await response(scope, receive, send)
             return
         await self.app(scope, receive, send)
+
+
+class RequestBodyLimitMiddleware:
+    """Reject oversized request bodies with a JSON error agents can read.
+
+    Why this is not just an nginx directive: nginx answers 413 with an HTML page
+    (``<center>413 Request Entity Too Large</center>``), which an LLM client
+    surfaces as "Failed to get response from the AI model: 502 ... 413 <html>";
+    the agent retries five times and gives up. Only the gateway knows the limit,
+    whether context recovery is armed, and what the client should change, so the
+    gateway must be the component that answers.
+
+    Memory behaviour matters more here than anywhere else in the stack: an
+    8 MB-per-request guard that buffers would turn 50 concurrent agent calls into
+    400 MB of Python bytes. So:
+
+    * Content-Length present (every OpenAI/Anthropic-compatible SDK, curl, httpx):
+      decide from the header, read nothing, buffer nothing. This is the common case.
+    * Chunked transfer without Content-Length: the size is unknowable up front, so
+      the body is buffered only up to the ceiling, and an aggregate counter caps
+      total in-flight buffering across requests. Past that counter a request is
+      rejected instead of allowed to grow the heap.
+    * A client that understates Content-Length is cut off with ``http.disconnect``
+      rather than trusted.
+
+    Above ``MAX_REQUEST_BYTES`` a body is refused unless context recovery is
+    enabled, in which case up to ``MAX_REQUEST_HARD_BYTES`` may reach the router
+    so it can compress the context instead of failing (services/context_recovery).
+    """
+
+    _METHODS = ("POST", "PUT", "PATCH")
+    # Aggregate cap on chunked-body buffering across all in-flight requests.
+    _PENDING_CAP = 128 * 1024 * 1024
+
+    def __init__(self, app):
+        self.app = app
+        self._buffered = 0
+
+    async def _reject(self, scope, receive, send, limit: int, actual: int):
+        from fastapi.responses import JSONResponse
+        from .services.context_recovery import build_messages_too_large_error, recovery_view_from_env
+
+        recovery = recovery_view_from_env()
+        reason = ("body is over the absolute ceiling, so it was not compressed"
+                  if recovery.enabled and actual > config.MAX_REQUEST_BYTES else "")
+        response = JSONResponse(
+            status_code=413,
+            content=build_messages_too_large_error(limit, actual, recovery, reason=reason),
+            headers={"X-Gateway-Request-Limit-Bytes": str(limit)},
+        )
+        # This middleware sits outside SecurityHeadersMiddleware, so the guard
+        # has to set those headers itself or error responses ship bare.
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        await response(scope, receive, send)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") not in self._METHODS:
+            await self.app(scope, receive, send)
+            return
+
+        from .services.backpressure_service import is_inference_path
+
+        # Inference endpoints only: knowledge/file uploads legitimately carry
+        # large bodies and must keep their own (multipart) limits untouched.
+        if not is_inference_path(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+
+        limit = config.MAX_REQUEST_BYTES
+        hard = max(limit, config.MAX_REQUEST_HARD_BYTES)
+        ceiling = hard if config.CONTEXT_RECOVERY_ENABLED else limit
+
+        raw_cl = dict(scope.get("headers") or []).get(b"content-length")
+        declared = None
+        if raw_cl is not None:
+            try:
+                declared = int(raw_cl)
+            except ValueError:
+                declared = None
+
+        if declared is not None:
+            if declared > ceiling:
+                await self._reject(scope, receive, send,
+                                   ceiling if ceiling == limit else hard, declared)
+                return
+            sent = [0]
+
+            async def guarded_receive():
+                message = await receive()
+                if message["type"] == "http.request":
+                    sent[0] += len(message.get("body") or b"")
+                    # A client that understates Content-Length must not be able to
+                    # stream an unbounded body behind a small header.
+                    if sent[0] > ceiling:
+                        return {"type": "http.disconnect"}
+                return message
+
+            await self.app(scope, guarded_receive, send)
+            return
+
+        # Unknown length: buffer just enough to decide, with a global cap.
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break  # client aborted; the disconnect is replayed below
+            chunk = message.get("body") or b""
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > ceiling or self._buffered + total > self._PENDING_CAP:
+                await self._reject(scope, receive, send, ceiling, total)
+                return
+            if not message.get("more_body", False):
+                break
+
+        queue = list(chunks)
+        self._buffered += total
+
+        async def replay_receive():
+            if queue:
+                return {"type": "http.request", "body": queue.pop(0), "more_body": bool(queue)}
+            return await receive()
+
+        try:
+            await self.app(scope, replay_receive, send)
+        finally:
+            self._buffered -= total

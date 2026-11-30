@@ -132,3 +132,6 @@ skills-lock.json
 .chrome-profile/
 .jujar
 *.har
+
+# Personal AI-agent instruction file (RTK tooling notes, local only)
+CLAUDE.md

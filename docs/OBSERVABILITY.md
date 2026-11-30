@@ -19,8 +19,9 @@ database.
    │  usage.py      tokens, TTFT, tok/s            │
    │  requests.py   waiting / generating, rps      │
    │  process.py    RSS, USS, threads, fds, tasks  │
-   │  poller.py     model server /metrics, GPU     │ ── every OBS_POLL_INTERVAL (5 s),
-   │                hosts (one overall deadline)   │    one deadline per tick
+   │  poller.py     model server /metrics, GPU     │ ── model servers every OBS_POLL_INTERVAL
+   │                hosts (one overall deadline)   │    (5 s), GPU hosts every
+   │                                               │    OBS_GPU_POLL_INTERVAL (2 s)
    └───────────────┬───────────────────────────────┘
                    │
                    ▼
@@ -83,7 +84,8 @@ Clicking any model row on the **Observability** page opens a multi-chart diagnos
 | `PHOENIX_PROJECT_PER_TENANT` | `true` | When true, groups traces into `gateway-<project>-<provider>` in Phoenix; when false, routes all traces to `PHOENIX_PROJECT_NAME`. |
 | `OBS_METRICS_TOKEN` | empty | If set, `/metrics` requires `Authorization: Bearer <token>` (exact `Bearer ` prefix). If unset, `/metrics` returns 403 unless `OBS_METRICS_ALLOW_ANONYMOUS=true`. |
 | `OBS_METRICS_ALLOW_ANONYMOUS` | `false` | Serves `/metrics` without a token when `OBS_METRICS_TOKEN` is unset. Logs a startup warning; keep the port on a private network. |
-| `OBS_POLL_INTERVAL` | `5` | Seconds between model-server and GPU polls (minimum 1). |
+| `OBS_POLL_INTERVAL` | `5` | Seconds between model-server polls (minimum 1). |
+| `OBS_GPU_POLL_INTERVAL` | `2` | Seconds between GPU host polls. The agent answers `/v1/gpu` from its cache in milliseconds, so GPUs refresh faster than model servers without extra load. Clamped to `OBS_POLL_INTERVAL`; set it equal to disable the fast tick. |
 | `OBS_INSTANCE_ID` | hostname | Stable name for this replica in the UI and as `service.instance.id`. |
 | `OBS_PROMETHEUS` | `true` | Serves `/metrics`. `false` makes it return 404. Independent of `ENABLE_TELEMETRY`. |
 | `OBS_METRICS_INTERVAL_S` | `60` | How often OTLP sinks export metrics (minimum 1 s). |
@@ -211,7 +213,7 @@ docker run -d --name gpu-agent --restart unless-stopped \
   --pid=host \
   -e GPU_AGENT_TOKEN=change-me \
   -p 9835:9835 \
-  <your-registry>/llm-gateway-gpu-agent:0.14.0
+  <your-registry>/llm-gateway-gpu-agent:0.22.0
 ```
 
 - `--pid=host` lets the agent map a GPU process ID to the container or server that owns it. Without
@@ -223,7 +225,7 @@ docker run -d --name gpu-agent --restart unless-stopped \
 ### Install with systemd
 
 Run the agent as a service with the same flags, using `Restart=always`, and point the gateway at
-`http://<gpu-host>:9835/metrics`. Keep port 9835 on a private network.
+`http://<gpu-host>:9835` (the agent serves `/healthz` and `/v1/gpu`). Keep port 9835 on a private network.
 
 ### Other exporters
 
@@ -370,15 +372,11 @@ The Models and Groups tabs have filters and column sorting; the Groups tab has C
 
 ## Multi-Tenant Tracing & Project Isolation
 
-The gateway routes requests from distinct API keys, users, and teams (`owner_id`). To prevent cross-tenant trace mixing in observability platforms:
+Requests carry an `owner_id` (API key / user / team), and traces must not mix tenants. The gateway
+creates every inference span with `PhoenixTraceManager.start_root_span(owner_id, provider, ...)` and
+`context=trace.Context()`, which strips any ambient parent (FastAPI middleware spans, incoming W3C
+`traceparent`). The tenant span is therefore always the trace root, so sinks that index by root span
+route the whole trace to that tenant's project. `FastAPIInstrumentor` is deliberately not enabled.
 
-1. **Root Span Context Decoupling**:
-   - Every inference request creates its span using `PhoenixTraceManager.start_root_span(owner_id, provider, ...)` with `context=trace.Context()`.
-   - This decouples the LLM span from any ambient parent context (FastAPI router middleware or incoming W3C `traceparent` headers), ensuring it acts as the trace root.
-   - Sinks that index traces by the root span (like Arize Phoenix) therefore route the entire trace to the tenant's dedicated project without contamination.
-
-2. **Per-Platform Project Separation**:
-   - **Arize Phoenix**: Each `(owner_id, provider)` gets an isolated project named `gateway-<owner_id>-<provider>` (e.g. `gateway-anshu-vllm`).
-   - **Langfuse**: Multi-tenancy is tracked via span attributes (`user.id` / `owner.id`, `provider`, `model`, `tags`). Alternatively, separate API key pairs can be configured for complete workspace separation.
-   - **OpenObserve**: Partitioned via `stream-name` header, `ZO_ORG`, or filtered using SQL queries on `owner.id`.
-   - **Grafana Tempo**: Traces carry the `owner.id` and `provider` attributes, queryable in Grafana via TraceQL (`{ .owner.id = "..." }`).
+Per-platform grouping (Phoenix projects, Langfuse key pairs, OpenObserve streams/orgs, Tempo
+TraceQL) and ready-made query examples: **[TELEMETRY_GUIDE.md §2a](../TELEMETRY_GUIDE.md#2a-multi-tenant-tracing-across-observability-platforms)**.

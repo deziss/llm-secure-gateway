@@ -56,6 +56,14 @@ async def get_settings(
         "PROMPT_VALIDATION_THRESHOLD": os.getenv("PROMPT_VALIDATION_THRESHOLD", "0.60"),
         "PROMPT_VALIDATION_ACTION": os.getenv("PROMPT_VALIDATION_ACTION", "flag"),
         "PROMPT_VALIDATION_MODE": os.getenv("PROMPT_VALIDATION_MODE", "denylist"),
+        # Oversized-request recovery (services/context_recovery.py). The
+        # reverse-proxy-facing middleware can only read env, so enabling here
+        # takes effect for router-side compression; set the env var too if nginx
+        # must stop rejecting the body first (docs/REQUEST_SIZE_LIMITS.md).
+        "CONTEXT_RECOVERY_ENABLED": os.getenv("CONTEXT_RECOVERY_ENABLED", "false"),
+        "CONTEXT_RECOVERY_MODEL": os.getenv("CONTEXT_RECOVERY_MODEL", ""),
+        "CONTEXT_RECOVERY_MAX_CHUNKS": os.getenv("CONTEXT_RECOVERY_MAX_CHUNKS", "12"),
+        "CONTEXT_RECOVERY_SUMMARY_TOKENS": os.getenv("CONTEXT_RECOVERY_SUMMARY_TOKENS", "512"),
     }
     existing_keys = {s.key for s in settings}
     for key, default in _defaults.items():

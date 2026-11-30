@@ -144,11 +144,17 @@ def test_amd_parser_uses_name_map_and_vendor():
 def test_agent_json_parses_with_nested_processes():
     doc = {"gpus": [{"index": 0, "uuid": "GPU-1", "name": "A", "vendor": "nvidia", "util_pct": 10,
                      "mem_used_mib": 100, "mem_total_mib": 1000,
-                     "processes": [{"pid": 7, "name": "w", "used_mib": 90, "model_hint": "m", "container_id": "abc"}]}]}
+                     "processes": [{"pid": 7, "name": "w", "used_mib": 90, "model_hint": "m",
+                                    "container_id": "abc", "engine": "ollama",
+                                    "model_hints": ["m", "other"]}]}],
+           "engines": [{"kind": "ollama", "pids": [7], "models": ["llama3"]}],
+           "engines_error": None}
     g = gpu.parse_agent(doc, "h")[0]
     assert g["host"] == "h" and g["mem_util_pct"] == pytest.approx(10.0)
     assert g["processes"] == [{"pid": 7, "name": "w", "used_mib": 90.0, "model_hint": "m",
-                               "container_id": "abc", "server": None}]
+                               "container_id": "abc", "engine": "ollama",
+                               "model_hints": ["m", "other"], "engine_models": None,
+                               "engine_url": None, "server": None}]
 
 
 def _host(name, gpus):
@@ -177,3 +183,30 @@ def test_attribution_pinned_process_host_and_none():
 
     assert gpu.server_gpus({"name": "x", "gpu_host": None}, hosts) == ([], "none")
     assert gpu.server_gpus({"name": "x", "gpu_host": "missing"}, hosts) == ([], "none")
+
+
+def test_attribution_uses_engine_models_when_cmdline_is_opaque():
+    """Ollama/Ray/llama.cpp runners have no model name in argv: the engine block supplies it,
+    which is what stops the Models tab's GPU and VRAM columns from being blank."""
+    procs = [{"pid": 41, "name": "ollama_llama_server", "used_mib": 5120.0, "model_hint": None,
+              "model_hints": [], "engine_models": None, "engine_url": None, "server": None}]
+    gpus = [gpu._gpu("gpu-a", 0, vendor="nvidia", mem_used_mib=5200, processes=procs)]
+    hosts = [{"name": "gpu-a", "gpus": gpus,
+              "engines": [{"kind": "ollama", "pids": [41], "models": ["Qwen2.5:7B"],
+                           "urls": ["http://127.0.0.1:11434"]}]}]
+    targets = [{"name": "ollama-a", "models": ["qwen2.5:7b"], "gpu_host": "gpu-a"}]
+    gpu.attribute_processes(targets, hosts)
+    p = procs[0]
+    assert p["server"] == "ollama-a" and p["engine"] == "ollama"
+    assert p["engine_url"] == "http://127.0.0.1:11434"
+
+    server = {"name": "ollama-a", "gpu_host": "gpu-a", "gpu_indices": None}
+    picked, how = gpu.server_gpus(server, hosts)
+    assert how == "process" and [g["index"] for g in picked] == [0]
+    assert gpu.model_gpus(server, "qwen2.5:7b", hosts)[1] == "process"
+    assert gpu.model_vram_mib(server, "qwen2.5:7b", hosts) == 5120.0
+    assert gpu.model_vram_mib(server, "other-model", hosts) is None
+    # a model the engine does not list must be reported as absent, not as the whole host
+    gpus2, how2 = gpu.model_gpus(server, "other-model", hosts)
+    assert how2 == "none" and gpus2 == []
+    assert "No process for this model" in gpu.gpu_note(server, "other-model", hosts, "none")

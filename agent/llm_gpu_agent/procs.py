@@ -8,12 +8,57 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 from typing import Callable, Optional
 
 import psutil
 
 _CONTAINER_RE = re.compile(r"[0-9a-f]{64}")
 MAX_PARENT_DEPTH = 4  # vLLM v1 keeps VRAM in an EngineCore child; the API pid is one or two levels up
+
+ENRICH_TTL_SECONDS = 10.0  # how long per-process info may be reused across polls
+ENRICH_CACHE_MAX = 2048  # a GPU host has a few dozen GPU pids; this only caps abuse
+
+_ENRICH_LOCK = threading.Lock()
+_ENRICH_CACHE: dict[tuple[int, float], tuple[float, dict]] = {}
+
+
+def _start_ticks(pid: int, proc_root: str) -> Optional[int]:
+    """starttime from /proc/<pid>/stat (clock ticks since boot), one small read.
+
+    Unique per process instance, so it is exactly what a memo needs to notice pid reuse —
+    and cheaper than psutil's create_time(), which converts to wall time and re-reads
+    /proc/stat for the boot time on every call.
+    """
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat"), encoding="utf-8", errors="replace") as fh:
+            text = fh.read(2048)
+    except OSError:
+        return None
+    state_end = text.rfind(")")  # field 2 (comm) may contain spaces and parentheses
+    fields = text[state_end + 1:].split() if state_end >= 0 else []
+    try:
+        return int(fields[19])  # field 22 of /proc/<pid>/stat
+    except (IndexError, ValueError):
+        return None
+
+
+def _proc_instance_key(pid: int, lookup: Callable, proc_root: str) -> Optional[tuple]:
+    """Identity of this pid's current process instance, or None if unknowable."""
+    ticks = _start_ticks(pid, proc_root)
+    if ticks is not None:
+        return "ticks", ticks
+    try:
+        return "ctime", float(lookup(pid).create_time())
+    except (psutil.Error, OSError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def clear_enrich_cache() -> None:
+    """Drop the memo. Mainly for tests and for a collector rebuild."""
+    with _ENRICH_LOCK:
+        _ENRICH_CACHE.clear()
 
 
 def _tail(model: str) -> Optional[str]:
@@ -110,10 +155,148 @@ def container_id(pid: int, proc_root: str = "/proc") -> Optional[str]:
     return m.group(0)[:12] if m else None
 
 
-def enrich(pid: int, lookup: Callable = psutil.Process, proc_root: str = "/proc") -> dict:
-    """name, model_hint, container_id for one GPU process. Never raises."""
+def _enrich_uncached(pid: int, lookup: Callable, proc_root: str) -> dict:
     return {
         "name": proc_name(pid, lookup),
         "model_hint": resolve_hint(pid, lookup),
         "container_id": container_id(pid, proc_root),
     }
+
+
+def enrich(pid: int, lookup: Callable = psutil.Process, proc_root: str = "/proc",
+           ttl: float = ENRICH_TTL_SECONDS) -> dict:
+    """name, model_hint, container_id for one GPU process. Never raises.
+
+    Name, command line and cgroup barely change over a poll interval, but computing them
+    costs ~7 /proc reads per pid (and up to 4 more per parent walked). The agent polls
+    every 2s, so the same reads are repeated forever; a short memo keyed on
+    (pid, start time) keeps the numbers honest while collapsing that storm. Processes
+    whose start time cannot be read (fakes, dead pids) simply bypass the memo.
+    """
+    instance = _proc_instance_key(pid, lookup, proc_root)
+    if instance is None:
+        return _enrich_uncached(pid, lookup, proc_root)
+
+    key = (proc_root, pid, instance)
+    now = time.monotonic()
+    with _ENRICH_LOCK:
+        hit = _ENRICH_CACHE.get(key)
+        if hit is not None and now - hit[0] < ttl:
+            return dict(hit[1])
+
+    info = _enrich_uncached(pid, lookup, proc_root)
+
+    with _ENRICH_LOCK:
+        if len(_ENRICH_CACHE) >= ENRICH_CACHE_MAX:  # drop entries whose process is gone or stale
+            for k in [k for k, (t, _) in _ENRICH_CACHE.items() if now - t >= ttl]:
+                del _ENRICH_CACHE[k]
+            if len(_ENRICH_CACHE) >= ENRICH_CACHE_MAX:
+                _ENRICH_CACHE.clear()
+        _ENRICH_CACHE[key] = (now, dict(info))
+    return info
+
+
+class Memo:
+    """Small TTL memo with a hard size cap, for anything polled every few seconds.
+
+    Extracted from the same idea that makes ``enrich`` cheap: key on process identity, reuse
+    while fresh, and never let a long-lived cache grow without bound. Thread-safe because the
+    poller, the HTTP handler and the engine refresher can all touch it.
+    """
+
+    def __init__(
+        self,
+        clock: Optional[Callable[[], float]] = None,
+        ttl: float = 10.0,
+        max_size: int = ENRICH_CACHE_MAX,
+    ) -> None:
+        self._clock = clock or time.monotonic
+        self._ttl = float(ttl)
+        self._max_size = max(1, int(max_size))
+        self._lock = threading.Lock()
+        self._entries: dict[Any, tuple[float, Any]] = {}  # key -> (expires_at, value)
+
+    def get(self, key: Any) -> Any:
+        """Cached value while fresh, else None. Expired entries are dropped on read."""
+        now = self._clock()
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is None:
+                return None
+            expires_at, value = hit
+            if now >= expires_at:
+                del self._entries[key]
+                return None
+            return value
+
+    def put(self, key: Any, value: Any, ttl: Optional[float] = None) -> None:
+        """Store a value; pass a ttl to override the default for this entry only."""
+        stamp = self._clock()
+        window = self._ttl if ttl is None else float(ttl)
+        with self._lock:
+            self._entries[key] = (stamp + window, value)  # per-entry expiry: hits and misses differ
+            if len(self._entries) > self._max_size:
+                self._drop_expired(stamp)
+            while len(self._entries) > self._max_size:  # still full: evict what expires first
+                oldest = min(self._entries.items(), key=lambda kv: kv[1][0])[0]
+                del self._entries[oldest]
+
+    def _drop_expired(self, now: float) -> None:
+        for key in [k for k, (expires_at, _) in self._entries.items() if now >= expires_at]:
+            del self._entries[key]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def process_identity(
+    pid: int, lookup: Callable = psutil.Process, proc_root: str = "/proc"
+) -> Optional[tuple]:
+    """Public form of the pid-instance key used by the enrich memo.
+
+    Callers that memoise per-process facts (engine listen ports, for example) need the same
+    identity check ``enrich`` uses, or their cache would happily serve a dead pid's ports to
+    the unrelated process that later reused that pid.
+    """
+    return _proc_instance_key(pid, lookup, proc_root)
+
+
+def model_hints(argv: list[str]) -> list[str]:
+    """Every model name a command line advertises, best-known first, de-duplicated.
+
+    ``model_hint`` returns exactly one name because that is all per-process attribution can
+    use. Engine discovery wants them all: ``vllm serve --served-model-name a,b,c`` serves
+    three models and reporting only ``a`` would hide two of them. The existing single-value
+    contract of ``model_hint`` is untouched.
+    """
+    if not argv:
+        return []
+
+    def values_of(*flags: str) -> list[str]:
+        found: list[str] = []
+        for i, entry in enumerate(argv):
+            for flag in flags:
+                if entry == flag and i + 1 < len(argv):
+                    found.append(argv[i + 1])
+                elif entry.startswith(flag + "="):
+                    found.append(entry.split("=", 1)[1])
+        return found
+
+    names: list[str] = []
+    for served in values_of("--served-model-name"):
+        names.extend(part.strip() for part in served.split(","))
+    names.extend(values_of("--alias"))
+    names.extend(_tail(m) or "" for m in values_of("--model"))
+    if not _is_python_module_launch(argv):  # -m names a module there, not a model
+        names.extend(_tail(m) or "" for m in values_of("-m"))
+    single = model_hint(argv)  # keeps `vllm serve <model>` covered by one agreed rule
+    if single:
+        names.append(single)
+
+    out: list[str] = []
+    for name in names:
+        name = (name or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out

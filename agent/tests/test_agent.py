@@ -1,10 +1,13 @@
 """Agent tests with fake NVML / amdsmi modules and fake process table. No GPU needed."""
 import json
 import os
+import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -12,6 +15,13 @@ from llm_gpu_agent import app, procs
 from llm_gpu_agent.collect import MIB, AmdCollector, NvidiaCollector
 
 MIB_B = MIB
+
+
+@pytest.fixture(autouse=True)
+def _clean_enrich_cache():
+    procs.clear_enrich_cache()
+    yield
+    procs.clear_enrich_cache()
 
 
 # ----- fakes ---------------------------------------------------------------- #
@@ -265,3 +275,198 @@ def test_python_module_launch_is_not_a_model_hint():
     assert model_hint(["/usr/bin/python3.12", "-m", "vllm.entrypoints.openai.api_server",
                        "--model", "/models/Qwen2.5-7B"]) == "Qwen2.5-7B"
     assert model_hint(["llama-server", "-m", "/models/phi-3.gguf"]) == "phi-3"
+
+
+# ----- Regression: collector lifecycle / degraded hosts ---------------------- #
+def test_nvidia_collector_shuts_down_nvml_when_device_count_fails():
+    """nvmlInit() took a driver reference; a failed count must not leave it held."""
+    class BadCount(FakeNVML):
+        def nvmlDeviceGetCount(self):
+            raise RuntimeError("NVML_ERROR_DRIVER_NOT_LOADED")
+
+    fake = BadCount()
+    with pytest.raises(RuntimeError):
+        NvidiaCollector(nvml=fake)
+    assert fake.shutdown_called
+
+
+def test_amd_collector_falls_back_to_rocm_when_handles_unavailable(tmp_path):
+    """AmdCollector.sample() must never raise, even when amdsmi init half-fails."""
+    class HalfBrokenAmdsmi(FakeAmdsmi):
+        def __init__(self):
+            self.shutdown_called = False
+
+        def amdsmi_get_processor_handles(self):
+            raise RuntimeError("amdsmi not ready")
+
+        def amdsmi_shutdown(self):
+            self.shutdown_called = True
+
+    script = tmp_path / "rocm-smi"
+    payload = {"card2": {"GPU use (%)": "50", "VRAM Total Memory (B)": str(8 * MIB_B),
+                         "VRAM Total Used Memory (B)": str(4 * MIB_B)}}
+    script.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(payload) + "\nEOF\n")
+    script.chmod(0o755)
+
+    broken = HalfBrokenAmdsmi()
+    c = AmdCollector(amdsmi=broken, rocm_smi_path=str(script))
+    assert c.available and c._amdsmi is None
+    assert c.sample()[0]["index"] == 2 and c.sample()[0]["util_pct"] == 50.0
+    c.close()  # no amdsmi backend attached, so nothing to release and nothing raised
+    assert not broken.shutdown_called
+
+
+def test_amd_collector_close_releases_amdsmi():
+    class ShutdownTracking(FakeAmdsmi):
+        def __init__(self):
+            self.shutdown_called = False
+
+        def amdsmi_shutdown(self):
+            self.shutdown_called = True
+
+    fake = ShutdownTracking()
+    c = AmdCollector(amdsmi=fake)
+    assert c.available
+    c.close()
+    assert fake.shutdown_called
+
+
+# ----- enrich(): cross-poll memo --------------------------------------------- #
+class StatProc:
+    """Fake psutil.Process living under a fake proc_root with a real stat file."""
+
+    def __init__(self, root, pid, argv, ppid=1, name="w", start=1000):
+        self._argv, self._ppid, self._name = argv, ppid, name
+        d = os.path.join(root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        self.stat = os.path.join(d, "stat")
+        self.set_start(start)
+
+    def set_start(self, start: int) -> None:
+        # /proc/<pid>/stat: field 22 is starttime; the fields we care about start at
+        # index 0 = state (field 3), so starttime is the 20th value after ") ".
+        fillers = " ".join("0" for _ in range(13))
+        with open(self.stat, "w", encoding="utf-8") as fh:
+            fh.write(f"{os.path.basename(os.path.dirname(self.stat))} (vllm) S 1 1 1 0 0 {fillers} {start}\n")
+
+    def cmdline(self):
+        return self._argv
+
+    def ppid(self):
+        return self._ppid
+
+    def name(self):
+        return self._name
+
+
+def _counting_lookup(table, counter):
+    def lookup(pid):
+        if pid not in table:
+            raise procs.psutil.NoSuchProcess(pid)
+        counter["lookups"] += 1
+        return table[pid]
+    return lookup
+
+
+def test_enrich_reuses_result_across_polls(tmp_path):
+    root = str(tmp_path)
+    proc = StatProc(root, 321, ["vllm", "serve", "Qwen/Qwen2.5-7B"])
+    with open(os.path.join(root, "321", "cgroup"), "w", encoding="utf-8") as fh:
+        fh.write(f"0::/kubepods/docker-{'b' * 64}.scope\n")
+    counter = {"lookups": 0}
+    lookup = _counting_lookup({321: proc}, counter)
+
+    first = procs.enrich(321, lookup=lookup, proc_root=root)
+    used_after_first = counter["lookups"]
+    assert first == {"name": "w", "model_hint": "Qwen/Qwen2.5-7B", "container_id": "b" * 12}
+
+    second = procs.enrich(321, lookup=lookup, proc_root=root)
+    assert second == first
+    assert counter["lookups"] == used_after_first  # second poll did no extra process lookups
+
+
+def test_enrich_memo_keyed_on_process_instance(tmp_path):
+    """Pid reuse must not serve the previous process's identity."""
+    root = str(tmp_path)
+    proc = StatProc(root, 7, ["vllm", "serve", "old-model"])
+    lookup = fake_table({7: proc})
+    assert procs.enrich(7, lookup=lookup, proc_root=root)["model_hint"] == "old-model"
+
+    proc._argv = ["llama-server", "-m", "/models/new.gguf"]
+    assert procs.enrich(7, lookup=lookup, proc_root=root)["model_hint"] == "old-model"  # still memoized
+
+    proc.set_start(2000)  # a different process now owns pid 7
+    assert procs.enrich(7, lookup=lookup, proc_root=root)["model_hint"] == "new"
+
+
+def test_enrich_bypasses_memo_when_start_time_unavailable(tmp_path):
+    """Fake/odd processes without create_time() must stay correct, not crash or go stale."""
+    table = {5: FakeProc(5, ["vllm", "serve", "a"], ppid=1)}
+    lookup = fake_table(table)
+    assert procs.enrich(5, lookup=lookup, proc_root="/nonexistent")["model_hint"] == "a"
+    table[5] = FakeProc(5, ["vllm", "serve", "b"], ppid=1)
+    assert procs.enrich(5, lookup=lookup, proc_root="/nonexistent")["model_hint"] == "b"
+
+
+def test_enrich_memo_expires(tmp_path, monkeypatch):
+    root = str(tmp_path)
+    proc = StatProc(root, 9, ["vllm", "serve", "one"])
+    lookup = fake_table({9: proc})
+    assert procs.enrich(9, lookup=lookup, proc_root=root)["model_hint"] == "one"
+    proc._argv = ["vllm", "serve", "two"]
+    real = time.monotonic
+    monkeypatch.setattr(procs.time, "monotonic", lambda: real() + procs.ENRICH_TTL_SECONDS + 1)
+    assert procs.enrich(9, lookup=lookup, proc_root=root)["model_hint"] == "two"
+
+
+# ----- HTTP: keep-alive + idle socket expiry --------------------------------- #
+def test_agent_serves_http11_and_reuses_connection(running_server):
+    host, port = urlsplit(running_server).hostname, urlsplit(running_server).port
+    sock = socket.create_connection((host, port), timeout=3)
+    req = (f"GET /healthz HTTP/1.1\r\nHost: {host}\r\n"
+           f"Authorization: Bearer s3cret-token\r\n\r\n").encode()
+
+    def read_response(f):
+        """One complete HTTP/1.1 response; the body length comes from Content-Length."""
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = f.readline()
+            if not chunk:
+                break
+            head += chunk
+        length = 0
+        for line in head.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1])
+        return head, f.read(length)
+
+    try:
+        sock.sendall(req)
+        with sock.makefile("rb") as f:
+            head, _ = read_response(f)
+            assert head.startswith(b"HTTP/1.1 200"), head[:64]
+            assert b"Content-Length:" in head
+            sock.sendall(req)  # same connection, second scrape
+            again, _ = read_response(f)
+            assert again.startswith(b"HTTP/1.1 200"), again[:64]
+    finally:
+        sock.close()
+
+
+def test_idle_connection_expires_and_releases_handler(monkeypatch):
+    monkeypatch.setattr(app._Handler, "timeout", 0.2)
+    state = app.AgentState("tok", "gpu-test")
+    srv = app.make_server("127.0.0.1", 0, state)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    sock = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+    try:
+        assert sock.recv(10) == b""  # server closed the silent connection
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and threading.active_count() > 3:
+            time.sleep(0.05)
+        assert threading.active_count() <= 3
+    finally:
+        sock.close()
+        srv.shutdown()
+        srv.server_close()

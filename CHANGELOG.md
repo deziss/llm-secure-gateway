@@ -1,4 +1,27 @@
-## [Unreleased]
+## [0.22.0] - 2026-11-30
+
+### 📦 Request size limits: JSON `413` and opt-in context recovery
+
+Coding agents send very large prompts, and they used to fail with `502 … 413 <html>` — nginx's `client_max_body_size` still had its 1 MiB default, so the request was refused with an HTML page before the gateway ever saw the body, and clients blindly retried it.
+
+- `nginx.conf` now sets `client_max_body_size 20m`. The limits are coupled and documented: `nginx client_max_body_size >= MAX_REQUEST_HARD_BYTES >= MAX_REQUEST_BYTES`.
+- New `RequestBodyLimitMiddleware` guards inference paths only (`/v1/*`, `/direct/*`, Anthropic routes), decides from `Content-Length` so it never buffers, and answers with a rich JSON error (`type: request_too_large`, `limit_bytes`, `actual_bytes`, `recovery_enabled`, `recovery_model`) plus security headers. Chunked bodies are bounded by an aggregate cap instead of being read without limit.
+- New `MAX_REQUEST_BYTES` (8 MiB) and `MAX_REQUEST_HARD_BYTES` (32 MiB).
+- **Context recovery** (`CONTEXT_RECOVERY_ENABLED=false` by default): when the backend itself reports the prompt is too large (`400/413/422`), the gateway splits the conversation into byte-budgeted pieces, has a helper model digest the older ones, and retries with the verbatim live question attached. Lossy map-reduce by design, capped at `CONTEXT_RECOVERY_MAX_CHUNKS`; `CONTEXT_RECOVERY_MODEL` may point at any cheap fast model. Responses report what happened in `X-Gateway-Context-*` headers, and compressed requests are never written to the prompt cache.
+- New [`docs/REQUEST_SIZE_LIMITS.md`](docs/REQUEST_SIZE_LIMITS.md) covers the nginx↔gateway coupling, the full config table, helper-model guidance and verification commands; `README.md` and `USER_GUIDE.md` §10 link to it.
+- `services/body_budget.py`, `services/context_recovery.py` and `services/context_recovery_dispatch.py` ship with focused unit tests plus end-to-end tests that run the recovery map-reduce over a real loopback socket against a stub engine, so every digest call and the compressed retry are proven on the wire.
+
+### 🖥 GPU agent: engine attribution and a faster live path
+
+- The agent now detects which inference engine owns each process (`agent/llm_gpu_agent/engines.py`): vLLM, Ollama, llama.cpp/llama-server, Ray Serve / Ray vLLM, TGI, TensorRT-LLM and SGLang are recognised from the command line, and each model's memory and utilisation is attributed to the engine actually serving it instead of to "unknown".
+- The gateway persists and displays the result: an **Engine** column on the Observability GPUs tab, and per-metric tooltips explain why a field is empty. KV-cache, TTFT and ITL now show data when the engine exposes it and state the reason (engine does not publish it, endpoint unreachable, …) instead of rendering a blank cell — `metric_notes` travels with the sample.
+- Split-cadence polling: GPU hosts are polled every `OBS_GPU_POLL_INTERVAL` (2 s, clamped to `OBS_POLL_INTERVAL`) while model servers keep the slower interval, so the dashboard is visibly fresher without extra load. The agent answers `/v1/gpu` from cache in milliseconds.
+
+### 🧹 Docs: one home per fact
+
+- `TELEMETRY_GUIDE.md` no longer duplicates the `OBS_*` variable table and the multi-tenant matrix from `docs/OBSERVABILITY.md` (the copies had already drifted — they were missing `OBS_GPU_POLL_INTERVAL`); `docs/OBSERVABILITY.md` links back for the platform-by-platform detail instead of restating it.
+- README's telemetry and troubleshooting blocks point at the detail docs rather than repeating them; the duplicated "empty admin tables" and "upstream 500/502" prose now exists once, in `USER_GUIDE.md` §10.
+- Removed `CLAUDE.md` (agent scratch instructions, not user-facing documentation).
 
 ### 🔥 Phoenix color scheme
 

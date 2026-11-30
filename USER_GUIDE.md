@@ -273,6 +273,15 @@ Virtual model names decouple client code from specific provider infrastructure.
   - **Fix**: Perform a hard refresh (**Ctrl + Shift + R** on Windows/Linux or **Cmd + Shift + R** on macOS) or clear site cookies/cache.
   - **Verification**: Check developer console (`F12`) — ensure all static scripts resolve with status 200/304 and contain query parameter `?v={{ asset_v }}`.
 
+### `413 Request Entity Too Large` (often seen as `502 … 413 <html>` by agents)
+- **Symptom**: An agent or IDE client fails with `413` after a long prompt, sometimes wrapped as `Failed to get response … 502 … 413 <html><title>413 Request Entity Too Large</title>` and retried several times.
+- **Root Cause**: The request body is larger than a size limit. There are two, and the first one to answer wins: nginx's `client_max_body_size` (which replies with an HTML page before the gateway is ever involved) and the gateway's own `MAX_REQUEST_BYTES`.
+- **Resolution**:
+  - Raise both together and keep the order `nginx client_max_body_size >= MAX_REQUEST_HARD_BYTES >= MAX_REQUEST_BYTES`, then `docker compose up -d`. The gateway now answers oversized requests with a JSON error (never HTML), so clients surface a readable message.
+  - Optionally enable `CONTEXT_RECOVERY_ENABLED=true` with a cheap `CONTEXT_RECOVERY_MODEL`: the gateway then digests the older part of the conversation and retries the request. It is opt-in and lossy by design.
+  - Client-side, treat `413` as non-retryable-as-is: trim images/files or older turns before resending.
+  - Full details, config table and verification commands: **[docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md)**.
+
 ### Circuit Breaker Tripping Prematurely
 - **Symptom**: Requests return `502 Bad Gateway: Circuit breaker OPEN for backend...` or `Model is quarantined for XX seconds`.
 - **Resolution**:

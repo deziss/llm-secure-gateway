@@ -111,7 +111,12 @@ def _gpu(host: str, index: Any, *, uuid: str | None = None, name: str | None = N
 
 
 def parse_agent(obj: dict, host: str) -> list[dict]:
-    """llm-gpu-agent /v1/gpu JSON. Processes are nested under each GPU."""
+    """llm-gpu-agent /v1/gpu JSON. Processes are nested under each GPU.
+
+    The agent stamps each process with the engine it belongs to (name from the process table,
+    e.g. "ollama" or "vllm") and the model names visible on its command line. Both are
+    advisory until attribute_processes() confirms them against the host's `engines` block.
+    """
     out = []
     for g in (obj or {}).get("gpus") or []:
         procs = []
@@ -122,6 +127,10 @@ def parse_agent(obj: dict, host: str) -> list[dict]:
                 "used_mib": _num(p.get("used_mib")),
                 "model_hint": p.get("model_hint") or None,
                 "container_id": p.get("container_id") or None,
+                "engine": p.get("engine") or None,
+                "model_hints": [m for m in (p.get("model_hints") or []) if m][:16],
+                "engine_models": None,
+                "engine_url": None,
                 "server": None,
             })
         out.append(_gpu(
@@ -217,9 +226,40 @@ def effective_host(server: dict, hosts: list[dict]) -> str | None:
     return None
 
 
+def _engines_by_pid(host: dict) -> dict[Any, dict]:
+    """pid -> engine record, from the agent's `engines` block (empty for non-agent sources)."""
+    idx: dict[Any, dict] = {}
+    for engine in host.get("engines") or []:
+        for pid in engine.get("pids") or []:
+            idx.setdefault(pid, engine)
+    return idx
+
+
+def _proc_models(p: dict) -> list[str]:
+    """Every model name this process may be serving: its command-line hints plus whatever the
+    engine that owns the pid advertises. Ollama runners, Ray actors and containerised servers
+    have opaque command lines, so only the engine's own model list can name them."""
+    out: list[str] = []
+    for candidate in [p.get("model_hint"), *(p.get("model_hints") or [])]:
+        if candidate and candidate not in out:
+            out.append(str(candidate))
+    for m in p.get("engine_models") or []:
+        if m and m not in out:
+            out.append(str(m))
+    return out
+
+
+def _serves(p: dict, model: str) -> bool:
+    return any(_same_model(candidate, model) for candidate in _proc_models(p))
+
+
 def attribute_processes(targets: list[dict], hosts: list[dict]) -> None:
-    """Set process["server"] in place: a process belongs to a server when its model_hint
-    normalises to one of that server's models and the server is bound to the same host."""
+    """Set process["server"] (and the engine facts behind it) in place.
+
+    A process belongs to a server when a model it serves normalises to one of that server's
+    models and the server is bound to the same host. Models come from the command line, or
+    from the engine that owns the pid when the command line does not name the model.
+    """
     by_host: dict[str, list[dict]] = {}
     for t in targets:
         name = effective_host(t, hosts)
@@ -227,15 +267,22 @@ def attribute_processes(targets: list[dict], hosts: list[dict]) -> None:
             by_host.setdefault(name, []).append(t)
     for host in hosts:
         servers = by_host.get(host.get("name"), [])
+        by_pid = _engines_by_pid(host)
         for gpu_row in host.get("gpus") or []:
             for p in gpu_row.get("processes") or []:
                 p["server"] = None
-                hint = p.get("model_hint") or ""
-                if not hint:
-                    continue
-                for t in servers:
-                    if any(_same_model(hint, m) for m in t.get("models") or []):
-                        p["server"] = t["name"]
+                p["engine_models"] = None
+                engine = by_pid.get(p.get("pid"))
+                if engine is not None:
+                    p["engine"] = engine.get("kind") or p.get("engine")
+                    p["engine_models"] = list(engine.get("models") or [])
+                    p["engine_url"] = (engine.get("urls") or [None])[0]
+                for name in _proc_models(p):
+                    match = next(
+                        (t["name"] for t in servers
+                         if any(_same_model(name, m) for m in t.get("models") or [])), None)
+                    if match:
+                        p["server"] = match
                         break
 
 
@@ -277,7 +324,7 @@ def model_gpus(server: dict, model: str, hosts: list[dict]) -> tuple[list[dict],
     if host is not None and server.get("gpu_indices") is None:
         picked = [
             g for g in host.get("gpus") or []
-            if any(p.get("server") == server.get("name") and _same_model(p.get("model_hint") or "", model)
+            if any(p.get("server") == server.get("name") and _serves(p, model)
                    for p in (g.get("processes") or []))
         ]
         if picked:
@@ -300,7 +347,7 @@ def model_vram_mib(server: dict, model: str, hosts: list[dict]) -> float | None:
     used, seen = 0.0, False
     for g in host.get("gpus") or []:
         for p in g.get("processes") or []:
-            if p.get("server") == server.get("name") and _same_model(p.get("model_hint") or "", model):
+            if p.get("server") == server.get("name") and _serves(p, model):
                 seen = True
                 used += float(p.get("used_mib") or 0.0)
     return used if seen else None
