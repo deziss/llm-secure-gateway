@@ -220,7 +220,10 @@ services:
     # Required so the agent can read the process list of GPU workloads (cmdline, parent pids).
     pid: host
     environment:
-      GPU_AGENT_TOKEN: ${GPU_AGENT_TOKEN:?set GPU_AGENT_TOKEN}
+      # Interpolation must not fail when the gpu profile is off (e.g. CI runs
+      # `compose config` without a token); the agent itself refuses to start
+      # when GPU_AGENT_TOKEN is empty.
+      GPU_AGENT_TOKEN: ${GPU_AGENT_TOKEN:-}
       GPU_AGENT_PORT: "9835"
     ports:
       - "9835:9835"
