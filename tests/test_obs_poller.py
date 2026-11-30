@@ -179,6 +179,52 @@ async def test_agent_host_is_read_with_token_and_processes_attributed(monkeypatc
     assert how == "process" and gpus[0]["index"] == 0
 
 
+async def test_agent_engines_block_is_stored_and_survives_backoff(monkeypatch):
+    """The engines block is what credits an opaque runner's VRAM to a model, so it must be
+    stored per host and kept while the host is backed off (else model rows go blank on any
+    transient agent hiccup)."""
+    monkeypatch.setenv("GPU_AGENT_TOKEN", "tok-123")
+    payload = {"gpus": [{"index": 0, "uuid": "GPU-0", "name": "A", "vendor": "nvidia",
+                         "util_pct": 1.0, "mem_used_mib": 10, "mem_total_mib": 100,
+                         "processes": [{"pid": 41, "name": "ollama_llama_server",
+                                        "used_mib": 9, "engine": "ollama",
+                                        "model_hints": []}]}],
+               "engines": [{"kind": "ollama", "name": "ollama-11434", "pids": [41],
+                            "ports": [11434], "urls": ["http://127.0.0.1:11434"],
+                            "models": ["qwen2.5:7b"], "model_source": "api",
+                            "runtime": None, "metrics_path": None}],
+               "engines_error": None}
+    state = {"fail": False}
+
+    async def handler(request):
+        if state["fail"]:
+            raise httpx.ConnectError("down")
+        return httpx.Response(200, json=payload)
+
+    hosts = [{"name": "gpu-eng", "url": "http://gpu-eng.invalid:9835", "source": "agent",
+              "enabled": True}]
+    monkeypatch.setattr(poller, "_read_config", _config([], hosts))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    await poller.poll_once(interval=1.0, client=client, kinds={"gpu"}, reuse_config=False)
+    host = poller.get_snapshot()["gpu_hosts"][0]
+    assert host["status"] == "ok"
+    assert [e["kind"] for e in host["engines"]] == ["ollama"]
+    assert host["engines"][0]["models"] == ["qwen2.5:7b"]
+
+    state["fail"] = True
+    await poller.poll_once(interval=1.0, client=client, kinds={"gpu"}, reuse_config=False)
+    host = poller.get_snapshot()["gpu_hosts"][0]
+    assert host["status"] != "ok"
+    assert [e["kind"] for e in host.get("engines") or []] == ["ollama"]
+    # the carried engines block still attributes the process to the model's server
+    gpu.attribute_processes([{"name": "ollama-a", "models": ["Qwen2.5:7B"],
+                              "gpu_host": "gpu-eng"}], [host])
+    proc = host["gpus"][0]["processes"][0]
+    assert proc["engine"] == "ollama" and proc["server"] == "ollama-a"
+    await client.aclose()
+
+
 async def test_agent_without_token_is_unsupported_not_a_crash(monkeypatch):
     hosts = [{"name": "gpu-b", "url": "http://gpu-b.invalid:9400", "source": "agent", "enabled": True}]
     monkeypatch.setattr(poller, "_read_config", _config([], hosts))
@@ -232,4 +278,83 @@ async def test_gpu_host_preserves_previous_gpus_on_failure(monkeypatch):
     assert snap2["error"] == "timeout"
     assert len(snap2["gpus"]) == 1  # GPUs are preserved!
     assert snap2["fetched_at"] == orig_fetched_at  # Last successful fetched_at is preserved!
+    await client.aclose()
+
+
+async def test_gpu_fast_tick_does_not_touch_model_servers(monkeypatch):
+    """poll_once(kinds={"gpu"}) refreshes hosts only. The agent answers from its
+    cache, so the fast cadence must never cost a request to a model server."""
+    monkeypatch.setenv("GPU_AGENT_TOKEN", "tok-123")
+    seen = []
+
+    async def handler(request):
+        seen.append(str(request.url))
+        if str(request.url).endswith("/v1/gpu"):
+            return httpx.Response(200, json={"gpus": []})
+        return httpx.Response(200, text=VLLM_TEXT)
+
+    targets = [_server("busy", "http://busy.invalid:8000")]
+    hosts = [{"name": "wardha-test", "url": "http://wardha-test.invalid:9835", "source": "agent", "enabled": True}]
+    monkeypatch.setattr(poller, "_read_config", _config(targets, hosts))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    await poller.poll_once(interval=5.0, client=client)          # full tick: both probed
+    seen.clear()
+    await poller.poll_once(interval=2.0, client=client, kinds=frozenset({"gpu"}))
+    assert seen == ["http://wardha-test.invalid:9835/v1/gpu"]
+    await client.aclose()
+
+
+async def test_gpu_fast_tick_reuses_config_without_a_db_read(monkeypatch):
+    monkeypatch.setenv("GPU_AGENT_TOKEN", "tok-123")
+    calls = {"n": 0}
+    real = _config([], [{"name": "h", "url": "http://h.invalid:9835", "source": "agent", "enabled": True}])
+
+    async def counting_read():
+        calls["n"] += 1
+        return await real()
+
+    monkeypatch.setattr(poller, "_read_config", counting_read)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"gpus": []})))
+
+    await poller.poll_once(interval=5.0, client=client)
+    await poller.poll_once(interval=2.0, client=client, kinds=frozenset({"gpu"}), reuse_config=True)
+    await poller.poll_once(interval=2.0, client=client, kinds=frozenset({"gpu"}), reuse_config=True)
+    assert calls["n"] == 1                       # only the full tick read the DB
+    await client.aclose()
+
+
+def test_gpu_interval_defaults_shorter_than_server_interval(monkeypatch):
+    monkeypatch.delenv("OBS_GPU_POLL_INTERVAL", raising=False)
+    monkeypatch.setenv("OBS_POLL_INTERVAL", "5")
+    assert poller._gpu_interval() == 2.0
+    monkeypatch.setenv("OBS_POLL_INTERVAL", "1")   # never longer than the full tick
+    assert poller._gpu_interval() == 1.0
+    monkeypatch.setenv("OBS_POLL_INTERVAL", "10")
+    monkeypatch.setenv("OBS_GPU_POLL_INTERVAL", "abc")
+    assert poller._gpu_interval() == 2.0
+    monkeypatch.setenv("OBS_GPU_POLL_INTERVAL", "4")
+    assert poller._gpu_interval() == 4.0
+
+
+def test_advance_never_accumulates_drift_or_busy_loops():
+    assert poller._advance(10.0, 5.0, 10.4) == 15.0      # fixed grid, drift-free
+    assert poller._advance(10.0, 5.0, 15.0) == 20.0
+    assert poller._advance(10.0, 5.0, 47.0) == 52.0      # far behind: snap, do not catch up
+
+
+async def test_revision_moves_when_new_data_is_written(monkeypatch):
+    monkeypatch.setenv("GPU_AGENT_TOKEN", "tok-123")
+    hosts = [{"name": "h", "url": "http://h.invalid:9835", "source": "agent", "enabled": True}]
+    monkeypatch.setattr(poller, "_read_config", _config([], hosts))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"gpus": []})))
+    start = poller.revision()
+    await poller.poll_once(interval=5.0, client=client)
+    after_first = poller.revision()
+    assert after_first > start
+    poller._backoff["gpu:h"] = {"failures": 1, "next_at": poller._clock() + 1e6, "error": "x"}
+    await poller.poll_once(interval=5.0, client=client)   # carried data: nothing new
+    assert poller.revision() == after_first
     await client.aclose()
