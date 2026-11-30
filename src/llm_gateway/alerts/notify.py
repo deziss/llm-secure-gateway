@@ -84,6 +84,12 @@ async def _deliver(inc: AlertIncident, channels: list[str], kind: str) -> bool:
                     f"[{inc.severity.upper()}] {inc.rule_name}", text
                 )
                 sent_any = True
+            elif ch == "com0":
+                from ..services import com0_service
+
+                # send_alert never raises; truthy ⇒ com0 accepted delivery.
+                if await com0_service.send_alert(payload):
+                    sent_any = True
             elif ch.startswith(("http://", "https://")):
                 await send_webhook_url(ch, payload["event"], payload)
                 sent_any = True

@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### 📣 Com0 notifications: outbound alert channel and gateway inbox
+
+Alerts could only leave the gateway via webhook or SMTP. The alert engine now
+speaks to [Com0](https://com0.deziss.com), which fans a notification out to
+in-app inbox, email, SMS, WhatsApp or push from one integration.
+
+- New alert channel token `com0` — tick it on any rule alongside webhook /
+  email. Delivery goes through `POST /v1/messages` (EMAIL/SMS/PUSH/WHATSAPP)
+  with the whitelisted nested-body payload and an idempotency key derived from
+  the incident, so a retry never double-pages; IN_APP uses the documented
+  inbox workflow fan-out (`/v1/projects/{id}/inbox/notifications`).
+- Com0 provider card in **Observability → Alert Center**: enable flag, delivery
+  channel, project id, inbox workflow key, recipients, sender, base URL and the
+  API key — encrypted at rest (`enc:v1:`), never returned by the API (only
+  `has_api_key`), blank-on-save keeps the stored key, and a **Send test**
+  button reports `{ok, stage, message, latency}` without exposing the key.
+- Gateway inbox panel: alert notifications addressed to the signed-in admin's
+  subscriber land in a real list with unread count, mark-read and mark-all-read.
+  The browser only ever talks to the gateway; subscriber JWTs are minted and
+  cached server-side, so the com0 API key never reaches the client.
+- Env fallbacks (`COM0_API_KEY`, `COM0_PROJECT_ID`, `COM0_ALERT_CHANNEL`, …)
+  for headless setups — see `.env.example`.
+- New APIs under `/admin/notifications`: `GET/PUT /com0`, `POST /com0/test`,
+  `GET /inbox`, `POST /inbox/{id}/op`, `POST /inbox/read-all`
+  (reads manager, writes admin). 29 tests cover payload shape, failure modes,
+  key-redaction, token caching and the admin round-trip.
+
+
 ### 🔍 Agent intelligence: baselines, anomaly surfacing, leaderboards
 
 Agent runs were shown but never interpreted — a runaway loop, a stalled poll or

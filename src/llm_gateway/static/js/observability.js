@@ -64,6 +64,9 @@
     agentInsights: null,        // last /agent-insights payload
     agentAnomalies: {},         // run_id -> anomaly findings
     runComparisons: new Map(),  // run_id -> compare payload
+    com0: null,                 // last /admin/notifications/com0 payload
+    com0ClearKey: false,        // pending "remove stored key" until next save
+    inbox: null,                // last /admin/notifications/inbox payload
   };
 
   const store = {
@@ -399,6 +402,7 @@
     if (name === "alerts") {
       loadAlertRules();
       refreshAlertCenter();
+      loadCom0();
     }
     if (name === "agents") refreshAgentIntelligence();
     if (state.payload) render();
@@ -2389,6 +2393,22 @@
         break;
       case "traces-refresh": loadTraces(); break;
       case "alerts-refresh": refreshAlertCenter(); loadAlertRules(); break;
+      case "com0-test": { const cf = $("obsCom0Form"); if (cf) testCom0(cf); break; }
+      case "com0-clear-key":
+        state.com0ClearKey = true;
+        com0Result({ ok: true, message: "stored key will be removed on next save" });
+        break;
+      case "com0-inbox-refresh": loadInbox(); break;
+      case "com0-inbox-read":
+        notifApi("POST", "/inbox/" + encodeURIComponent(btn.dataset.id || "") + "/op", { op: "read" })
+          .then(loadInbox)
+          .catch((e) => showToast("Inbox", String(e.message || e), "error"));
+        break;
+      case "com0-inbox-read-all":
+        notifApi("POST", "/inbox/read-all", {})
+          .then(loadInbox)
+          .catch((e) => showToast("Inbox", String(e.message || e), "error"));
+        break;
       case "agents-refresh": refreshAgentIntelligence({ force: true }); break;
       case "agent-run-toggle": toggleAgentRunDetail(btn.dataset.run); break;
       case "insight-show-run": {
@@ -2452,6 +2472,11 @@
   if (linkForm) linkForm.addEventListener("submit", onLinkSubmit);
   const alertRuleForm = $("obsAlertRuleForm");
   if (alertRuleForm) alertRuleForm.addEventListener("submit", onAlertRuleSubmit);
+  const com0Form = $("obsCom0Form");
+  if (com0Form) {
+    com0Form.addEventListener("submit", (e) => { e.preventDefault(); saveCom0(com0Form); });
+    com0Form.addEventListener("input", () => { com0Form.dataset.dirty = "1"; });
+  }
 
   const telemetryModal = $("modelTelemetryModal");
   if (telemetryModal) {
@@ -2531,6 +2556,152 @@
     } finally {
       state.alertsFetching = false;
     }
+  }
+
+  // ── Com0 notifications (provider card + inbox in Alert Center) ──────
+  async function notifApi(method, path, body) {
+    const res = await fetchWithCsrf("/admin/notifications" + path, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* no body */ }
+    if (!res.ok) {
+      const d = data && data.detail;
+      throw new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : "HTTP " + res.status);
+    }
+    return data;
+  }
+
+  async function loadCom0() {
+    const card = $("obsCom0Card");
+    if (!card) return;
+    try {
+      const cfg = await notifApi("GET", "/com0");
+      state.com0 = cfg;
+      card.classList.remove("hidden");
+      const badge = $("obsCom0State");
+      if (badge) {
+        badge.textContent = !cfg.configured ? (cfg.has_api_key ? "Enabled flag off" : "Not configured")
+          : cfg.enabled ? "Active" : "Configured, off";
+        badge.className = "rounded-full border px-2.5 py-0.5 text-micro font-medium " +
+          (cfg.enabled && cfg.configured ? "border-ok/30 bg-ok/10 text-ok" : "border-hairline bg-surface-inset text-ink-muted");
+      }
+      const form = $("obsCom0Form");
+      if (form && !form.dataset.dirty) fillCom0Form(form, cfg);
+      const ro = $("obsCom0Readonly");
+      if (ro) ro.classList.toggle("hidden", IS_ADMIN);
+      if (IS_ADMIN && form) form.classList.remove("hidden");
+      const inboxCard = $("obsInboxCard");
+      if (inboxCard && cfg.configured) { inboxCard.classList.remove("hidden"); loadInbox(); }
+    } catch (e) {
+      console.debug("com0 config load failed", e);
+    }
+  }
+
+  function fillCom0Form(f, cfg) {
+    f.elements.enabled.checked = !!cfg.enabled;
+    f.elements.alert_channel.value = cfg.alert_channel || "IN_APP";
+    f.elements.recipients.value = cfg.recipients || "";
+    f.elements.project_id.value = cfg.project_id || "";
+    f.elements.inbox_workflow.value = cfg.inbox_workflow || "";
+    f.elements.base_url.value = cfg.base_url && cfg.base_url !== "https://com0.deziss.com" ? cfg.base_url : "";
+    f.elements.sender.value = cfg.sender || "";
+    f.elements.api_key.value = "";
+    f.elements.api_key.placeholder = cfg.has_api_key ? "•••• stored — leave blank to keep" : "com0_live_… (stored encrypted)";
+  }
+
+  function com0FormBody(f) {
+    return {
+      enabled: f.elements.enabled.checked,
+      alert_channel: f.elements.alert_channel.value || "IN_APP",
+      recipients: String(f.elements.recipients.value || "").trim(),
+      project_id: String(f.elements.project_id.value || "").trim(),
+      inbox_workflow: String(f.elements.inbox_workflow.value || "").trim(),
+      base_url: String(f.elements.base_url.value || "").trim(),
+      sender: String(f.elements.sender.value || "").trim(),
+      api_key: String(f.elements.api_key.value || "").trim() || null,
+      clear_api_key: !!state.com0ClearKey,
+    };
+  }
+
+  function com0Result(r) {
+    const node = $("obsCom0Result");
+    if (!node) return;
+    node.className = "text-caption " + (r.ok ? "text-ok" : "text-down");
+    node.textContent = (r.ok ? "✓ " : "✗ ") + String(r.message || "") +
+      (r.status_code ? ` (HTTP ${r.status_code})` : "") + (r.latency_ms ? ` · ${r.latency_ms} ms` : "");
+  }
+
+  async function saveCom0(f) {
+    try {
+      const cfg = await notifApi("PUT", "/com0", com0FormBody(f));
+      state.com0 = cfg; state.com0ClearKey = false;
+      f.dataset.dirty = "";
+      fillCom0Form(f, cfg);
+      com0Result({ ok: true, message: "settings saved" });
+      loadCom0();
+    } catch (e) { com0Result({ ok: false, message: String(e.message || e) }); }
+  }
+
+  async function testCom0(f) {
+    const node = $("obsCom0Result");
+    if (node) { node.className = "text-caption text-ink-muted"; node.textContent = "sending test…"; }
+    const body = com0FormBody(f);
+    delete body.enabled; delete body.clear_api_key;
+    if (body.api_key === null) delete body.api_key;
+    if (!body.base_url) delete body.base_url;
+    try {
+      const r = await notifApi("POST", "/com0/test", body);
+      com0Result(r);
+    } catch (e) { com0Result({ ok: false, message: String(e.message || e) }); }
+  }
+
+  function inboxRelTime(iso) {
+    if (!iso) return "";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return String(iso);
+    const s = Math.max(0, (Date.now() - t) / 1000);
+    if (s < 60) return "just now";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    if (s < 86400) return Math.floor(s / 3600) + "h ago";
+    return Math.floor(s / 86400) + "d ago";
+  }
+
+  async function loadInbox() {
+    const list = $("obsInboxList");
+    if (!list) return;
+    try {
+      const data = await notifApi("GET", "/inbox?limit=25");
+      state.inbox = data;
+      const items = Array.isArray(data.items) ? data.items : [];
+      const unread = Number((data.counts || {}).unread || 0);
+      const badge = $("obsInboxUnread");
+      if (badge) {
+        badge.textContent = unread ? unread + " unread" : "";
+        badge.classList.toggle("hidden", !unread);
+      }
+      const empty = $("obsInboxEmpty");
+      if (empty) empty.classList.toggle("hidden", items.length > 0);
+      list.replaceChildren(...items.map((n) => {
+        const read = !!(n.readAt || n.read || n.isRead);
+        const li = el("li", { cls: "flex items-start gap-3 px-4 py-3" });
+        const dot = el("span", { cls: "mt-1.5 h-2 w-2 shrink-0 rounded-full " + (read ? "bg-hairline" : "bg-accent") });
+        const main = el("div", { cls: "min-w-0 flex-1" });
+        const title = el("p", { cls: "text-sm " + (read ? "text-ink-muted" : "font-semibold text-ink"), text: String(n.subject || n.title || "Notification") });
+        const bodyText = String(n.body || n.text || n.message || "");
+        const bodyEl = el("p", { cls: "mt-0.5 text-caption text-ink-muted break-words", text: bodyText.length > 220 ? bodyText.slice(0, 220) + "…" : bodyText });
+        const meta = el("p", { cls: "mt-1 text-micro text-ink-muted", text: inboxRelTime(n.createdAt || n.created_at) });
+        main.append(title, bodyEl, meta);
+        li.append(dot, main);
+        if (!read) li.append(el("button", {
+          cls: "min-h-9 shrink-0 rounded-control border border-hairline px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface-inset",
+          text: "Mark read", data: { action: "com0-inbox-read", id: String(n.id || "") },
+        }));
+        return li;
+      }));
+    } catch (e) { console.debug("inbox load failed", e); }
   }
 
   async function loadAlertRules() {
@@ -2886,9 +3057,10 @@
       f.elements.severity.value = r.severity || "warning";
       f.elements.cooldown_s.value = isNum(r.cooldown_s) ? String(r.cooldown_s) : "300";
       const chans = Array.isArray(r.channels) ? r.channels.map(String) : String(r.channels || "").split(",");
-      const known = new Set(["webhook", "email"]);
+      const known = new Set(["webhook", "email", "com0"]);
       f.elements.ch_webhook.checked = chans.some((c) => c.trim() === "webhook");
       f.elements.ch_email.checked = chans.some((c) => c.trim() === "email");
+      if (f.elements.ch_com0) f.elements.ch_com0.checked = chans.some((c) => c.trim() === "com0");
       f.elements.ch_advanced.value = chans.map((c) => c.trim()).filter((c) => c && !known.has(c)).join(", ");
       f.elements.target_filter.value = Array.isArray(r.target_filter) ? r.target_filter.join(", ") : "";
       f.elements.description.value = String(r.description || "");
@@ -2898,6 +3070,7 @@
       f.elements.window_s.value = "60";
       f.elements.cooldown_s.value = "300";
       f.elements.ch_webhook.checked = true;
+      if (f.elements.ch_com0) f.elements.ch_com0.checked = false;
     }
     const metricSel = f.elements.metric;
     if (metricSel) metricSel.disabled = mode === "edit"; // metric is fixed after creation
@@ -2924,6 +3097,7 @@
     const set = new Set();
     if (f.elements.ch_webhook.checked) set.add("webhook");
     if (f.elements.ch_email.checked) set.add("email");
+    if (f.elements.ch_com0 && f.elements.ch_com0.checked) set.add("com0");
     String(f.elements.ch_advanced.value || "")
       .split(",")
       .map((s) => s.trim())

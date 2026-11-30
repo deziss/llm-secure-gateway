@@ -169,6 +169,7 @@ a policy that says otherwise).
 | Gateway | RSS, USS, threads, asyncio tasks, open fds, CPU %, GC counts, per-thread CPU time, in-flight bytes per model, tracemalloc top 20, memory history | tracemalloc toggle, group overrides |
 | Integrations | Each sink: signals, endpoint, last OK, last error, exported and failed counts | none |
 | Agent runs | Coding-agent runs (requests, errors, tokens, cost, handoffs, step waterfall) | none |
+| Alert Center | Incidents, rules — channels now include **com0**; Com0 provider card and gateway inbox | rules, Com0 settings + test, inbox read ops |
 
 Every percentage appears with its absolute value. A missing value is shown as `—`.
 
@@ -423,6 +424,43 @@ Admin → Observability → **Integrations** lists every supported tool. Open a 
 - Prometheus is pull-based and environment-controlled (`OBS_PROMETHEUS`, `OBS_METRICS_TOKEN`); its card shows a scrape config to copy.
 
 The Models and Groups tabs have filters and column sorting; the Groups tab has Cards and List views.
+
+## Notifications: Com0 (in-app inbox, email, SMS)
+
+Alert rules deliver over `webhook`, `email`, any `https://` hook, and `com0`.
+[Com0](https://com0.deziss.com) is a notification router: one integration,
+many endpoints (in-app inbox, email, SMS, WhatsApp, push). Tick **com0** on a
+rule next to webhook/email; delivery is per incident with an idempotency key
+derived from the incident id, so gateway retries never double-page.
+
+Setup (Observability → Alert Center → **Com0 notifications**):
+
+1. In the Com0 dashboard create a project and a **project-scoped API key**
+   (`com0_live_…`); for the in-app inbox also create an inbox workflow and
+   copy its key, plus the project id.
+2. Fill the card: channel (IN_APP/EMAIL/SMS/WHATSAPP/PUSH), recipients
+   (comma-separated com0 addresses: emails, phone numbers or contact refs),
+   optional verified sender. Save, then **Send test** — the test reports
+   reachability separately from delivery so a key problem reads differently
+   from a recipient problem.
+3. Enable the checkbox; each alert tick honors rule cooldowns as before.
+
+The **Gateway inbox** panel shows notifications addressed to the signed-in
+admin (`subscriberRef = gw-<email>`): unread badge, mark read, mark all read.
+The browser never sees the com0 key — the gateway mints short-lived subscriber
+JWTs server-side and caches them until ~60 s before expiry.
+
+Headless configuration via env (values are used only when the in-app setting
+is empty): `COM0_ENABLED`, `COM0_API_KEY`, `COM0_BASE_URL` (default
+`https://com0.deziss.com`), `COM0_PROJECT_ID`, `COM0_ALERT_CHANNEL`,
+`COM0_ALERT_RECIPIENTS`, `COM0_INBOX_WORKFLOW`, `COM0_SENDER`.
+
+APIs (`x-csrf-token` needed on writes; reads are manager, writes admin):
+`GET/PUT /admin/notifications/com0`, `POST /admin/notifications/com0/test`,
+`GET /admin/notifications/inbox`, `POST /admin/notifications/inbox/{id}/op`
+(`read|unread|seen|archive`), `POST /admin/notifications/inbox/read-all`.
+The API key is stored Fernet-encrypted like other secrets and is never
+returned — clients see `has_api_key` only.
 
 ## Multi-Tenant Tracing & Project Isolation
 

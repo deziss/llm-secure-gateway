@@ -90,7 +90,7 @@ class AckBody(BaseModel):
     note: str | None = None
 
 
-_VALID_CHANNEL_RE_MARKS = ("webhook", "email")
+_VALID_CHANNEL_RE_MARKS = ("webhook", "email", "com0")
 
 
 def _validate_rule_fields(*, metric: str | None = None, comparator: str | None = None,
@@ -119,7 +119,7 @@ def _validate_rule_fields(*, metric: str | None = None, comparator: str | None =
             if not ch or ch in _VALID_CHANNEL_RE_MARKS or is_webhook_url(ch):
                 continue
             raise HTTPException(status_code=422,
-                                detail=f"Invalid channel '{ch}' (use webhook, email, or an https:// URL)")
+                                detail=f"Invalid channel '{ch}' (use webhook, email, com0, or an https:// URL)")
 
 
 def _rule_dict(r: AlertRule, custom: bool | None = None) -> dict:
@@ -386,7 +386,7 @@ async def metrics_catalog(user=Depends(require_admin)) -> dict:
                for m, (kind, unit, desc) in sorted(METRIC_REGISTRY.items())]
     return {"metrics": metrics, "comparators": list(COMPARATORS),
             "severities": list(SEVERITIES),
-            "channels_hint": ["webhook", "email", "https://hook.example.com/..."]}
+            "channels_hint": ["webhook", "email", "com0", "https://hook.example.com/..."]}
 
 
 @router.post("/rules", status_code=201)
@@ -483,8 +483,8 @@ async def _test_rule_impl(rule_id: str, send: bool, session) -> dict:
 async def test_alert(body: TestChannelBody | None = None,
                      user=Depends(require_admin)) -> dict:
     channel = (body.channel if body else "webhook") or "webhook"
-    if not (channel in ("webhook", "email") or channel.startswith(("http://", "https://"))):
-        raise HTTPException(status_code=422, detail="channel must be webhook, email, or a URL")
+    if not (channel in ("webhook", "email", "com0") or channel.startswith(("http://", "https://"))):
+        raise HTTPException(status_code=422, detail="channel must be webhook, email, com0, or a URL")
     sent = await _send_test(channel)
     return {"ok": bool(sent),
             "message": "test alert dispatched" if sent else "delivery failed; check channel configuration"}
@@ -497,6 +497,10 @@ async def _send_test(channel: str) -> bool:
                "summary": "LLM Secure Gateway test alert: notification channel check",
                "target": "admin-test", "value": None, "incident_id": None}
     try:
+        if channel == "com0":
+            from ..services import com0_service
+
+            return await com0_service.send_alert(payload)
         if channel == "email":
             from ..services.email_service import get_email_service
 
