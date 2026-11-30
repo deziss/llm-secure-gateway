@@ -62,6 +62,10 @@ services:
     - OBS_GPU_POLL_INTERVAL=${OBS_GPU_POLL_INTERVAL:-2}
     - OBS_FORCE_STREAM_USAGE=${OBS_FORCE_STREAM_USAGE:-false}
     - OBS_TRACEMALLOC=${OBS_TRACEMALLOC:-false}
+    # Agent-run attribution: fold traffic from API-key clients that send no
+    # session identifier into rolling per-key runs (docs/OBSERVABILITY.md).
+    - AGENT_RUN_FALLBACK_KEYS=${AGENT_RUN_FALLBACK_KEYS:-false}
+    - AGENT_RUN_FALLBACK_WINDOW_MIN=${AGENT_RUN_FALLBACK_WINDOW_MIN:-60}
     - GPU_AGENT_TOKEN=${GPU_AGENT_TOKEN:-}
     # Oversized agent requests: the gateway answers 413 in JSON and can compress the
     # context instead of failing. nginx client_max_body_size must stay >= the hard cap.

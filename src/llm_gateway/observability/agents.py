@@ -10,7 +10,12 @@ together from (in priority order):
    ``metadata.session_id``/``metadata.user_id``, or Anthropic/Gemini-style
    ``metadata.user_id``. Combined with owner + detected agent this yields a
    deterministic pseudo-run id (stable for a session, no client changes).
-3. Otherwise nothing: unattributed requests are not grouped (no noise).
+3. Per-API-key fallback (opt-in, ``AGENT_RUN_FALLBACK_KEYS=true``): traffic
+   from a known API key with no session signal is folded into a rolling
+   per-(key, agent) run so coding tools that never send identifiers still
+   show up. Rolling window: ``AGENT_RUN_FALLBACK_WINDOW_MIN`` (default 60).
+4. Otherwise nothing: anonymous unattributed requests are not grouped
+   (no noise).
 
 Steps accumulate in memory (bounded) and are flushed to Postgres by the
 observability poller tick, so the request path never blocks on the DB and
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -31,6 +37,18 @@ logger = logging.getLogger("deziss.agents")
 _MAX_QUEUE = 2000
 RUN_IDLE_COMPLETE_S = 300  # no steps for 5 min -> run considered completed
 MAX_HANDOFFS = 50
+
+
+def _fallback_keys_enabled() -> bool:
+    return os.getenv("AGENT_RUN_FALLBACK_KEYS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _fallback_window_s() -> int:
+    try:
+        minutes = int(os.getenv("AGENT_RUN_FALLBACK_WINDOW_MIN", "60"))
+    except ValueError:
+        minutes = 60
+    return max(1, minutes) * 60
 
 _run_headers = ("x-deziss-run-id", "x-deziss-agent", "x-deziss-parent-agent", "x-deziss-session-id")
 
@@ -62,6 +80,12 @@ def extract_run_context(headers, body: Any, agent_name: Optional[str] = None,
         session = session or _clean(meta.get("session_id"), 128) or _clean(meta.get("user_id"), 128) or _clean(meta.get("user"), 128)
 
         if not run_id:
+            if not session and owner_id and _fallback_keys_enabled():
+                # Client sent no identifiers at all: fold the key's traffic into
+                # a rolling per-(owner, agent) run so it is still visible.
+                agent = agent or "unknown"
+                bucket = int(time.time()) // _fallback_window_s()
+                session = f"key:{owner_id}:{bucket}"
             if not session or not agent:
                 return None
             seed = f"{owner_id or 'anon'}|{agent}|{session}"
@@ -277,11 +301,17 @@ async def agent_run_queries(limit: int = 50, agent: Optional[str] = None,
     from ..database import get_session_context
     from ..models import AgentRun
 
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=RUN_IDLE_COMPLETE_S)
     async with get_session_context() as session:
         stmt = select(AgentRun)
         if agent:
             stmt = stmt.where(col(AgentRun.agent).ilike(f"%{agent}%"))
-        if status:
+        if status == "active":
+            stmt = stmt.where(AgentRun.status == "active", col(AgentRun.last_ts) >= cutoff)
+        elif status == "completed":
+            stmt = stmt.where((AgentRun.status == "completed") |
+                              ((AgentRun.status == "active") & (col(AgentRun.last_ts) < cutoff)))
+        elif status:
             stmt = stmt.where(AgentRun.status == status)
         stmt = stmt.order_by(col(AgentRun.last_ts).desc()).limit(limit)
         rows = (await session.execute(stmt)).scalars().all()
@@ -313,15 +343,17 @@ async def agent_run_detail(run_id: str) -> Optional[dict]:
 
 async def agents_summary(hours: int = 1) -> dict:
     from sqlalchemy import func
-    from sqlmodel import select
+    from sqlmodel import col, select
 
     from ..database import get_session_context
     from ..models import AgentRun
 
     since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=hours)
+    active_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=RUN_IDLE_COMPLETE_S)
     async with get_session_context() as session:
         active = (await session.execute(
-            select(func.count()).select_from(AgentRun).where(AgentRun.status == "active")
+            select(func.count()).select_from(AgentRun)
+            .where(AgentRun.status == "active", col(AgentRun.last_ts) >= active_cutoff)
         )).scalar() or 0
         rows = (await session.execute(
             select(func.count(), func.coalesce(func.sum(AgentRun.errors), 0),
@@ -340,10 +372,20 @@ async def agents_summary(hours: int = 1) -> dict:
     }
 
 
+def _effective_status(status: Optional[str], last_ts: Optional[datetime]) -> str:
+    """Stored status goes stale for runs that never flush again; derive at read."""
+    if status == "active" and last_ts is not None:
+        idle = (datetime.now(timezone.utc).replace(tzinfo=None) - last_ts).total_seconds()
+        if idle >= RUN_IDLE_COMPLETE_S:
+            return "completed"
+    return status or "completed"
+
+
 def _run_dict(r) -> dict:
     return {
         "run_id": r.run_id, "agent": r.agent, "parent_agent": r.parent_agent,
-        "session_key": r.session_key, "owner_id": r.owner_id, "status": r.status,
+        "session_key": r.session_key, "owner_id": r.owner_id,
+        "status": _effective_status(r.status, r.last_ts),
         "requests": r.requests, "errors": r.errors, "tokens_in": r.tokens_in,
         "tokens_out": r.tokens_out, "cost_usd": float(r.cost_usd),
         "first_ts": r.first_ts.isoformat() if r.first_ts else None,

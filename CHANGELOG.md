@@ -1,3 +1,19 @@
+## [Unreleased]
+
+### 🕵️ Agent Runs: attribution for plain API-key clients + honest status
+
+The Agent Runs tab only grouped requests that carried a session identifier and an agent
+name, so traffic from coding apps that send neither (plain OpenAI-compatible clients)
+was invisible, and idle runs displayed "active" forever.
+
+- New opt-in `AGENT_RUN_FALLBACK_KEYS=true`: requests from a known API key with no
+  session signal are folded into a rolling per-(key, agent) run for
+  `AGENT_RUN_FALLBACK_WINDOW_MIN` minutes (default 60). Anonymous traffic is still not
+  grouped (no noise). Documented in `docs/OBSERVABILITY.md` with header/body examples.
+- Run status is now derived when the list/detail/summary is read: an `active` run whose
+  last step is older than the 5-minute idle window reports `completed` instead of
+  looking stuck in the UI.
+
 ## [0.22.0] - 2026-11-30
 
 ### 📦 Request size limits: JSON `413` and opt-in context recovery

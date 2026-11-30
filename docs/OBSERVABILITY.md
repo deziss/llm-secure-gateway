@@ -168,6 +168,7 @@ a policy that says otherwise).
 | GPUs | Per GPU host: source, fresh/stale badge, per GPU util %, VRAM MiB and GiB, temperature, power and limit, expandable process list | GPU host CRUD, server-to-GPU link |
 | Gateway | RSS, USS, threads, asyncio tasks, open fds, CPU %, GC counts, per-thread CPU time, in-flight bytes per model, tracemalloc top 20, memory history | tracemalloc toggle, group overrides |
 | Integrations | Each sink: signals, endpoint, last OK, last error, exported and failed counts | none |
+| Agent runs | Coding-agent runs (requests, errors, tokens, cost, handoffs, step waterfall) | none |
 
 Every percentage appears with its absolute value. A missing value is shown as `—`.
 
@@ -182,6 +183,36 @@ every 5 s. Both pause when the tab is hidden.
 tracemalloc records every Python allocation with its traceback. Turning it on adds roughly
 10-30% CPU overhead. Use it briefly to find a leak, then turn it off. It is off by default,
 and only admins can toggle it.
+
+### Agent Runs: making your app's traffic show up
+
+The Agent Runs tab groups requests into runs. A request is attributed when it carries
+**a session identifier and an agent name**. In priority order:
+
+1. **Headers** (first-class, what `deziss-sdk` sends): `x-deziss-session-id` (or
+   `x-deziss-run-id`), optionally `x-deziss-agent` and `x-deziss-parent-agent`.
+2. **Body fields**: OpenAI-style `user` or `metadata.session_id` / `metadata.user_id`.
+   The agent name is auto-detected from `User-Agent` (claude-code, cursor, cline,
+   aider, copilot, continue, opencode, langchain, llamaindex) or sent as `x-deziss-agent`.
+3. **Per-API-key fallback (opt-in)**: with `AGENT_RUN_FALLBACK_KEYS=true`, traffic from a
+   known API key that sends no identifiers at all is folded into a rolling run per
+   (key, agent) for `AGENT_RUN_FALLBACK_WINDOW_MIN` minutes (default 60). Use this for
+   coding apps where you can't change the client; without it, unattributed requests are
+   intentionally not grouped (no noise). Anonymous traffic never gets a fallback run.
+
+Minimal examples:
+
+```bash
+curl -H "Authorization: Bearer $KEY" -H "x-deziss-session-id: my-app-session-1" \
+     -H "x-deziss-agent: cursor" \
+     -d '{"model":"llama-3.1-8b","messages":[{"role":"user","content":"hi"}]}' \
+     http://localhost:8000/v1/chat/completions
+```
+
+or in any OpenAI-compatible client add `"user": "my-app-session-1"` to the request body.
+
+Runs stop being "active" after 5 minutes without new steps; the status is derived when
+the list is read, so idle runs never look stuck.
 
 ## Prometheus `/metrics`
 
