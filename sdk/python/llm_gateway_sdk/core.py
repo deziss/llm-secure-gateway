@@ -1,7 +1,11 @@
-"""Core of the DEZISS SDK: run contexts + header injection.
+"""Core of the LLM Secure Gateway SDK: run contexts + header injection.
 
 The gateway derives everything from four headers; this module just makes them
 easy to carry correctly through nested agent code. No network calls, no deps.
+
+Renamed from the old ``deziss`` package. ``DezissRun`` (below) is kept as a
+deprecated alias, and the legacy ``DEZISS_RUN_ID`` / ``DEZISS_SESSION_ID``
+environment variables are still honoured as fallbacks.
 """
 from __future__ import annotations
 
@@ -12,8 +16,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
-_current: contextvars.ContextVar[Optional["DezissRun"]] = contextvars.ContextVar(
-    "deziss_current_run", default=None
+_current: contextvars.ContextVar[Optional["GatewayRun"]] = contextvars.ContextVar(
+    "llm_gateway_current_run", default=None
 )
 
 
@@ -22,7 +26,7 @@ def new_run_id() -> str:
 
 
 @dataclass
-class DezissRun:
+class GatewayRun:
     """An agent run: one workflow that may involve many LLM calls and handoffs."""
 
     run_id: str
@@ -33,11 +37,11 @@ class DezissRun:
 
     @property
     def headers(self) -> dict[str, str]:
-        h = {"x-deziss-run-id": self.run_id, "x-deziss-agent": self.agent}
+        h = {"x-llm-gateway-run-id": self.run_id, "x-llm-gateway-agent": self.agent}
         if self.parent_agent:
-            h["x-deziss-parent-agent"] = self.parent_agent
+            h["x-llm-gateway-parent-agent"] = self.parent_agent
         if self.session_id:
-            h["x-deziss-session-id"] = self.session_id
+            h["x-llm-gateway-session-id"] = self.session_id
         return h
 
     # Mapping duck-typing so OpenAI-style `extra_headers=run` works too.
@@ -50,16 +54,16 @@ class DezissRun:
     def __getitem__(self, k: str) -> str:
         return self.headers[k]
 
-    def handoff(self, to_agent: str) -> "DezissRun":
+    def handoff(self, to_agent: str) -> "GatewayRun":
         """Continue this run as another agent (the gateway records the edge)."""
         self.history.append({"from": self.agent, "to": to_agent})
         self.parent_agent = self.agent
         self.agent = to_agent
         return self
 
-    def child(self, agent: str) -> "DezissRun":
+    def child(self, agent: str) -> "GatewayRun":
         """A sub-agent run sharing the session but with its own run id."""
-        return DezissRun(
+        return GatewayRun(
             run_id=new_run_id(),
             agent=agent,
             session_id=self.session_id,
@@ -67,7 +71,11 @@ class DezissRun:
         )
 
 
-def current_run() -> Optional[DezissRun]:
+# Deprecated alias for the pre-rename class name; scheduled for removal.
+DezissRun = GatewayRun
+
+
+def current_run() -> Optional[GatewayRun]:
     return _current.get()
 
 
@@ -79,21 +87,33 @@ def run_headers(extra: Optional[dict] = None) -> dict:
     return out
 
 
+def _env(*names: str) -> Optional[str]:
+    """First non-empty value among ``names`` (new name first, legacy after)."""
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
+
+
 @contextlib.contextmanager
 def agent_run(
     agent: str,
     run_id: Optional[str] = None,
     session_id: Optional[str] = None,
-) -> Iterator[DezissRun]:
+) -> Iterator[GatewayRun]:
     """Open an agent run for the duration of the block.
 
-    run_id/session_id also read DEZISS_RUN_ID / DEZISS_SESSION_ID from the
-    environment, so an orchestrator can propagate one run across processes.
+    run_id/session_id also read ``LLM_GATEWAY_RUN_ID`` /
+    ``LLM_GATEWAY_SESSION_ID`` from the environment, so an orchestrator can
+    propagate one run across processes. The legacy ``DEZISS_RUN_ID`` /
+    ``DEZISS_SESSION_ID`` names are still read as a fallback, but the new
+    names win when both are set.
     """
-    run = DezissRun(
-        run_id=run_id or os.environ.get("DEZISS_RUN_ID") or new_run_id(),
+    run = GatewayRun(
+        run_id=run_id or _env("LLM_GATEWAY_RUN_ID", "DEZISS_RUN_ID") or new_run_id(),
         agent=agent,
-        session_id=session_id or os.environ.get("DEZISS_SESSION_ID"),
+        session_id=session_id or _env("LLM_GATEWAY_SESSION_ID", "DEZISS_SESSION_ID"),
     )
     token = _current.set(run)
     try:
@@ -104,4 +124,4 @@ def agent_run(
 
 def set_default_base_url(url: str) -> None:
     """Convenience: store the gateway base URL for SDK users that want one."""
-    os.environ["DEZISS_BASE_URL"] = url
+    os.environ["LLM_GATEWAY_BASE_URL"] = url

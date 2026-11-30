@@ -86,7 +86,7 @@ async def test_export_rules_document_shape(client):
     assert r.status_code == 200
     assert "attachment" in r.headers.get("content-disposition", "")
     doc = r.json()
-    assert doc["format"] == "deziss-alert-rules"
+    assert doc["format"] == "llm-gateway-alert-rules"
     assert doc["format_version"] == 1
     ids = [x["id"] for x in doc["rules"]]
     assert "gateway_error_rate" in ids
@@ -114,6 +114,21 @@ async def test_import_roundtrip_updates_existing(client):
     exp2 = await client.get("/admin/alerts/rules/export")
     first = next(x for x in exp2.json()["rules"] if x["id"] == doc["rules"][0]["id"])
     assert first["threshold"] == 42.0
+
+
+async def test_import_accepts_legacy_export_format(client):
+    """Documents exported before the llm-gateway rename must still import."""
+    exp = await client.get("/admin/alerts/rules/export")
+    doc = exp.json()
+    doc["rules"][0]["threshold"] = 43.0
+    r = await client.post("/admin/alerts/rules/import",
+                          json={"format": "deziss-alert-rules",
+                                "format_version": doc["format_version"],
+                                "rules": doc["rules"]},
+                          headers={"x-csrf-token": "test-csrf-token"})
+    assert r.status_code == 200
+    out = r.json()
+    assert out["updated"] and not out["errors"]
 
 
 async def test_import_creates_custom_and_reports_errors(client):

@@ -1,6 +1,6 @@
-# DEZISS Gateway vs. the LLM Gateway Market
+# LLM Secure Gateway vs. the LLM Gateway Market
 
-How the DEZISS Secure LLM Gateway compares with the gateways teams shortlist most
+How the LLM Secure Gateway compares with the gateways teams shortlist most
 (Respan, Bifrost, LiteLLM, Agent Router, Vercel AI Gateway, Cloudflare AI
 Gateway, OpenRouter, Portkey, TrueFoundry, Kong AI Gateway). Figures for other
 vendors are from the vendors' own published pages as of Nov 2026 and change
@@ -10,7 +10,7 @@ often — verify against their pricing pages before deciding.
 
 | Gateway | Best for | Token price | Fee or plan cost | Volume discounts | Self-host | Built in beyond routing |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **DEZISS Secure LLM Gateway** | **Self-hosted teams needing governance + GPU-aware routing on their own hardware** | **Your provider rates (zero markup)** | **Free OSS (AGPL-3.0)** | **Your provider contracts** | **Yes, first-class (Docker/K8s, air-gap friendly)** | **Alerting, agent-run tracing, GPU/node telemetry, budgets, RBAC, audit, policy profiles** |
+| **LLM Secure Gateway** | **Self-hosted teams needing governance + GPU-aware routing on their own hardware** | **Your provider rates (zero markup)** | **Free OSS (AGPL-3.0)** | **Your provider contracts** | **Yes, first-class (Docker/K8s, air-gap friendly)** | **Alerting, agent-run tracing, GPU/node telemetry, budgets, RBAC, audit, policy profiles** |
 | Respan | Lower token costs, traced | Up to 55% off list | 0% fee; plans from $0 | Grow with annual commitment | Gateway yes; platform on Enterprise | Tracing, evals, guardrails |
 | Bifrost | Fast self-hosted Go gateway | Your provider rates | Free OSS; Enterprise custom | Your provider contracts | Yes (Apache 2.0) | Semantic caching, budgets |
 | LiteLLM | Self-hosted Python proxy | Your provider rates | Free OSS; Enterprise custom | Your provider contracts | Yes | Spend tracking, budgets |
@@ -35,7 +35,7 @@ per-request auth, policy, and audit planes):
 | Portkey | 4,187 | 0.17 ms | 350 MB |
 | LiteLLM (1 worker) | 268 | 4.34 ms | 418 MB |
 
-DEZISS end-to-end overhead on real API paths with the full governance plane
+LLM Secure Gateway end-to-end overhead on real API paths with the full governance plane
 (auth, CSRF policy, rate limiting, budget checks, audit) enabled, measured v0.19.0
 (pooled keep-alive HTTP clients, warm caches, gateway in Docker alongside
 Postgres + Redis):
@@ -47,7 +47,7 @@ Postgres + Redis):
 
 Notes for an honest reading:
 
-- Go-native routers (Respan, Bifrost) win raw fan-out; the DEZISS design targets
+- Go-native routers (Respan, Bifrost) win raw fan-out; the Gateway design targets
   the **sub-10 ms p95 added-to-TTFT** bar, which is what actually matters for
   multi-step agentic workflows over slower LLM backends (50–2000 ms+ per call).
 - v0.19.0 removed the two biggest Python-side overheads: the whole middleware
@@ -56,12 +56,12 @@ Notes for an honest reading:
   are fully async (`redis.asyncio`). LiteLLM-class proxy overhead (multi-ms per
   request in Python) is the number being beaten, not the Go routers' rps records.
 
-## Where DEZISS is ahead
+## Where the Gateway is ahead
 
-| Capability | DEZISS | Typical market position |
+| Capability | LLM Secure Gateway | Typical market position |
 | :--- | :--- | :--- |
 | **Alert & incident engine** | Declarative rules on any gateway/GPU/node metric, incident dedupe, ack workflow, webhook (HMAC) + email, UI Alert Center | Missing (TrueFoundry), Prometheus-out only (Kong), external APM (most) |
-| **Agent-run correlation** | Automatic run/step stitching from headers or body signals, step waterfalls, SDK (`x-deziss-run-id`) | Rare; most need OTel plumbing you write yourself |
+| **Agent-run correlation** | Automatic run/step stitching from headers or body signals, step waterfalls, SDK (`x-llm-gateway-run-id`) | Rare; most need OTel plumbing you write yourself |
 | **GPU / node intelligence** | KV-cache, queue depth, VRAM, temperature, XID errors via node agents; queue-aware routing chooses the *least-busy GPU* | Unique in this list — gateways here are model-plane only |
 | **Governance plane** | RBAC, structured denial codes, per-tenant policy profiles (`/admin/policy-profiles`), compliance report endpoint, retention tiers + capture levels (`metadata`/`redacted`/`full`), tamper trail audit | Portkey/Prisma closest; TrueFoundry Enterprise-only |
 | **Zero markup, true OSS** | AGPL-3.0, all features in the binary, no seat pricing | Most "OSS" gateways hold guardrails/SSO behind enterprise tiers |
@@ -70,22 +70,22 @@ Notes for an honest reading:
 | **Resilience** | Circuit breaker per backend+URL (single half-open probe), multi-URL fallback, model-level fallback chains + aliases, configurable via env | Fallback common; breaker + half-open control less so |
 | **Key security** | Backend API keys Fernet-encrypted at rest (`enc:v1:`), masked in APIs, one-call upgrade endpoint | Mostly plaintext-at-rest in OSS tier |
 
-## Where DEZISS lags (honestly)
+## Where the Gateway lags (honestly)
 
 | Gap | Detail | Status |
 | :--- | :--- | :--- |
-| Token cost discounts | Respan resells up to 55% off list; DEZISS passes through your own contracts (which is often *cheaper* at scale, but requires those contracts) | By design |
-| MCP gateway | Agent Router / TrueFoundry ship MCP registries with OAuth; DEZISS has agent-run correlation but no MCP server registry | Not started |
+| Token cost discounts | Respan resells up to 55% off list; the Gateway passes through your own contracts (which is often *cheaper* at scale, but requires those contracts) | By design |
+| MCP gateway | Agent Router / TrueFoundry ship MCP registries with OAuth; the Gateway has agent-run correlation but no MCP server registry | Not started |
 | Evals / guardrail marketplace | Respan ships evals; NeMo/presidio-style guardrail packs are ecosystem territory | Guardrail hooks exist, packs not bundled |
-| Hosted SaaS option | DEZISS is self-host only — no zero-ops tier | By design |
-| Managed compliance certifications | SOC 2 / HIPAA attestations are organizational; DEZISS is compliance-*ready* (audit, RBAC, encryption, capture tiers) but holds no certificates | Roadmap |
-| Raw routing fan-out | Go routers publish higher rps on router-only benchmarks; DEZISS optimizes added-TTFT p95 instead | By design |
+| Hosted SaaS option | The Gateway is self-host only — no zero-ops tier | By design |
+| Managed compliance certifications | SOC 2 / HIPAA attestations are organizational; the Gateway is compliance-*ready* (audit, RBAC, encryption, capture tiers) but holds no certificates | Roadmap |
+| Raw routing fan-out | Go routers publish higher rps on router-only benchmarks; the Gateway optimizes added-TTFT p95 instead | By design |
 | Guardrails depth | **Input + output guardrails ship today**: regex injection detection (override/role-hijack/extraction/jailbreak categories), sensitivity low/medium/high, warn/block, enforced on both proxy planes (`ENABLE_GUARDRAILS`). Since v0.20.0 output phases are wired end-to-end: non-stream bodies and **live SSE streams are scanned incrementally** (`GUARDRAIL_OUTPUT_ENABLED` / `GUARDRAIL_OUTPUT_ACTION`), with response-side PII masking on the same path (`GUARDRAIL_OUTPUT_PII_MASKING`). No third-party guardrail packs (NeMo/presidio) bundled | Shipped |
 | Key rotation automation | Since v0.20.0: per-key rotation policies (`rotate_interval_days` / `rotation_grace_days`), background rotation-due sweep with once-per-day webhook reminders, and `POST /admin/keys/{prefix}/rotate` — replacement key inherits scopes/quotas, old key survives a grace window (zero-downtime overlap) | Shipped |
 
 ## Feature scorecard vs. the usual shortlist
 
-| Capability | DEZISS | LiteLLM | Portkey | TrueFoundry | Kong AI GW | Bifrost |
+| Capability | Gateway | LiteLLM | Portkey | TrueFoundry | Kong AI GW | Bifrost |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Open source gateway | ✅ AGPL | ✅ | Partial | ❌ | Hybrid | ✅ Apache 2.0 |
 | Sub-10 ms p95 overhead (published/measured) | ✅ measured | ❌ 4.34 ms median, poor at rps | ⚠️ unverified | ⚠️ vendor +3–7 ms | ⚠️ | ✅ |
@@ -126,7 +126,7 @@ different, lighter scenario. Free for ≤30 users on the enterprise license;
 RBAC/SSO/retention/encryption-at-rest/guardrails are **Enterprise tier**, not
 the AGPL core.
 
-| Dimension | DEZISS | Archestra |
+| Dimension | Gateway | Archestra |
 | :--- | :--- | :--- |
 | Scope | Gateway only — inference data plane | Whole AI platform: chat, agents, MCP, RAG, guardrails + gateway |
 | Agent story | **Observes** agent traffic (run/step correlation, waterfalls) — agents run on your infra | **Runs** agents for you (K8s runtime, sandboxed execution, triggers) |
@@ -142,12 +142,12 @@ the AGPL core.
 
 **Rule of thumb:** adopting Archestra means migrating your teams onto *their*
 platform (chat, portal, MCP, agents — the gateway is the entry point). Adopting
-DEZISS means putting a governance + routing + GPU-aware gate in front of models
+the Gateway means putting a governance + routing + GPU-aware gate in front of models
 you already run, with nothing to migrate your workflows into.
 
 ## Bottom line
 
-- **Pick DEZISS** when you self-host LLMs (vLLM/Ollama on your own GPUs), need the
+- **Pick LLM Secure Gateway** when you self-host LLMs (vLLM/Ollama on your own GPUs), need the
   governance plane (audit, budgets, per-tenant policy, compliance exports) and
   infrastructure awareness (KV-cache/queue/GPU routing + alerting) in one AGPL
   binary with measured sub-10 ms p95 overhead — and you don't want seat pricing or

@@ -18,7 +18,7 @@ from ..models import AlertIncident, _utcnow
 from .engine import AlertSeries, Finding
 from .rules import ensure_default_rules
 
-logger = logging.getLogger("deziss.alerts.incidents")
+logger = logging.getLogger("llm_gateway.alerts.incidents")
 
 _series = AlertSeries()
 

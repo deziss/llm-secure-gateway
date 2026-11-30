@@ -17,7 +17,7 @@ from sqlmodel import select
 from ..database import get_session_context
 from ..models import AlertIncident, _utcnow
 
-logger = logging.getLogger("deziss.alerts.notify")
+logger = logging.getLogger("llm_gateway.alerts.notify")
 
 
 async def _rule_channels(rule_id: str) -> tuple[list[str], int]:

@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### ✏️ Naming: `deziss` removed from headers, SDK, and identifiers
+
+Internal identifiers used the old `deziss` brand instead of the project's own
+name. Everything user-facing now follows the `llm-gateway` / `llm_gateway`
+convention already used by the package, the `gateway` service and `X-Gateway-*`
+response headers. **Nothing breaks: every old name is still accepted.**
+
+- Run-attribution headers are now `x-llm-gateway-run-id`, `x-llm-gateway-agent`,
+  `x-llm-gateway-parent-agent`, `x-llm-gateway-session-id`. The previous
+  `x-deziss-*` spellings keep working for deployed clients.
+- The Python SDK is renamed `deziss-sdk` → `llm-gateway-sdk` (import
+  `llm_gateway_sdk`, class `GatewayRun`); `from deziss import ...` and
+  `DezissRun` remain as deprecated aliases. Env vars become
+  `LLM_GATEWAY_RUN_ID` / `LLM_GATEWAY_SESSION_ID` / `LLM_GATEWAY_BASE_URL`,
+  with `DEZISS_*` honoured as fallbacks.
+- Alert-rules export format is `llm-gateway-alert-rules` (import accepts the
+  legacy `deziss-alert-rules` documents); export filename prefix follows.
+- Loggers `deziss.agents` / `deziss.alerts.*` → `llm_gateway.agents` /
+  `llm_gateway.alerts.*`, matching the rest of the codebase.
+- Docs and UI wording say "LLM Secure Gateway". Untouched by design: the real
+  external locations — `github.com/deziss/llm-secure-gateway`,
+  `ghcr.io/deziss/…` image paths, and the `licencia.deziss.com` licensing host.
+
 ### 🕵️ Agent Runs: attribution for plain API-key clients + honest status
 
 The Agent Runs tab only grouped requests that carried a session identifier and an agent

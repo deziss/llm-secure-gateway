@@ -2965,17 +2965,20 @@
     }
   }
 
+  // Canonical export format plus names accepted from exports made before the rename.
+  const ALERT_RULES_EXPORT_FORMATS = ["llm-gateway-alert-rules", "deziss-alert-rules"];
+
   async function exportAlertRules() {
     try {
       const res = await fetch("/admin/alerts/rules/export", { credentials: "include", cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const doc = await res.json();
-      if (doc.format !== "deziss-alert-rules") throw new Error("Unexpected export format");
+      if (!ALERT_RULES_EXPORT_FORMATS.includes(doc.format)) throw new Error("Unexpected export format");
       const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = "deziss-alert-rules-" + stamp + ".json";
+      a.download = "llm-gateway-alert-rules-" + stamp + ".json";
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -2997,8 +3000,8 @@
       showToast("Alert rules", "Import failed: not a valid JSON file", "error");
       return;
     }
-    if (!doc || doc.format !== "deziss-alert-rules" || !Array.isArray(doc.rules)) {
-      showToast("Alert rules", "Import failed: not a DEZISS alert-rules file", "error");
+    if (!doc || !ALERT_RULES_EXPORT_FORMATS.includes(doc.format) || !Array.isArray(doc.rules)) {
+      showToast("Alert rules", "Import failed: not an LLM Secure Gateway alert-rules file", "error");
       return;
     }
     if (!doc.rules.length) {

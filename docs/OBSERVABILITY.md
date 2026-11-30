@@ -189,11 +189,14 @@ and only admins can toggle it.
 The Agent Runs tab groups requests into runs. A request is attributed when it carries
 **a session identifier and an agent name**. In priority order:
 
-1. **Headers** (first-class, what `deziss-sdk` sends): `x-deziss-session-id` (or
-   `x-deziss-run-id`), optionally `x-deziss-agent` and `x-deziss-parent-agent`.
+1. **Headers** (first-class, what `llm-gateway-sdk` sends): `x-llm-gateway-session-id`
+   (or `x-llm-gateway-run-id`), optionally `x-llm-gateway-agent` and
+   `x-llm-gateway-parent-agent`. The older `x-deziss-*` spellings of these four headers
+   are still accepted for clients built before the rename.
 2. **Body fields**: OpenAI-style `user` or `metadata.session_id` / `metadata.user_id`.
    The agent name is auto-detected from `User-Agent` (claude-code, cursor, cline,
-   aider, copilot, continue, opencode, langchain, llamaindex) or sent as `x-deziss-agent`.
+   aider, copilot, continue, opencode, langchain, llamaindex) or sent as
+   `x-llm-gateway-agent`.
 3. **Per-API-key fallback (opt-in)**: with `AGENT_RUN_FALLBACK_KEYS=true`, traffic from a
    known API key that sends no identifiers at all is folded into a rolling run per
    (key, agent) for `AGENT_RUN_FALLBACK_WINDOW_MIN` minutes (default 60). Use this for
@@ -203,8 +206,8 @@ The Agent Runs tab groups requests into runs. A request is attributed when it ca
 Minimal examples:
 
 ```bash
-curl -H "Authorization: Bearer $KEY" -H "x-deziss-session-id: my-app-session-1" \
-     -H "x-deziss-agent: cursor" \
+curl -H "Authorization: Bearer $KEY" -H "x-llm-gateway-session-id: my-app-session-1" \
+     -H "x-llm-gateway-agent: cursor" \
      -d '{"model":"llama-3.1-8b","messages":[{"role":"user","content":"hi"}]}' \
      http://localhost:8000/v1/chat/completions
 ```

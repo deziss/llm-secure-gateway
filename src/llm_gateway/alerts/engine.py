@@ -13,7 +13,7 @@ from typing import Optional
 
 from .rules import AlertRule, target_matches
 
-logger = logging.getLogger("deziss.alerts.engine")
+logger = logging.getLogger("llm_gateway.alerts.engine")
 
 # Hysteresis: to CLEAR a firing condition the value must come back 5 % of the
 # threshold below it. Prevents flapping around the boundary.

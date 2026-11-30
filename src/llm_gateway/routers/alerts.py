@@ -76,7 +76,8 @@ class RulesImportBody(BaseModel):
     update_existing: bool = True
 
 
-RULES_EXPORT_FORMAT = "deziss-alert-rules"
+RULES_EXPORT_FORMAT = "llm-gateway-alert-rules"
+RULES_EXPORT_LEGACY_FORMATS = ("deziss-alert-rules",)  # exports produced before the rename
 RULES_EXPORT_VERSION = 1
 RULES_IMPORT_MAX = 200
 
@@ -178,7 +179,7 @@ async def export_rules(custom_only: bool = Query(default=False),
             for r in rows
         ],
     }
-    fname = f"deziss-alert-rules-{_utcnow().strftime('%Y%m%d-%H%M%S')}.json"
+    fname = f"llm-gateway-alert-rules-{_utcnow().strftime('%Y%m%d-%H%M%S')}.json"
     return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
@@ -197,7 +198,7 @@ async def import_rules(body: RulesImportBody,
     from ..alerts.rules import (METRIC_REGISTRY, ensure_default_rules, is_default_rule,
                                 make_custom_rule_id, normalize_filters)
 
-    if body.format not in (None, RULES_EXPORT_FORMAT):
+    if body.format not in (None, RULES_EXPORT_FORMAT) + RULES_EXPORT_LEGACY_FORMATS:
         raise HTTPException(status_code=422,
                             detail=f"Unsupported format '{body.format}' (expected '{RULES_EXPORT_FORMAT}')")
     if int(body.format_version or 1) > RULES_EXPORT_VERSION:
@@ -493,14 +494,14 @@ async def _send_test(channel: str) -> bool:
     from ..webhooks import is_webhook_url, send_webhook, send_webhook_url
 
     payload = {"event": "alert_test", "severity": "info", "rule": "Test alert",
-               "summary": "DEZISS test alert: notification channel check",
+               "summary": "LLM Secure Gateway test alert: notification channel check",
                "target": "admin-test", "value": None, "incident_id": None}
     try:
         if channel == "email":
             from ..services.email_service import get_email_service
 
             await get_email_service().send_admin_alert(
-                "[INFO] DEZISS test alert", payload["summary"])
+                "[INFO] LLM Secure Gateway test alert", payload["summary"])
             return True
         if channel == "webhook":
             await send_webhook("alert_test", payload)

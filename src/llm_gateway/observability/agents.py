@@ -3,9 +3,10 @@
 The gateway sees individual LLM calls; agents see runs. We stitch the two
 together from (in priority order):
 
-1. Explicit headers: ``x-deziss-run-id``, ``x-deziss-agent``,
-   ``x-deziss-parent-agent``, ``x-deziss-session-id`` (sent by deziss-sdk or
-   by any client that wants first-class run attribution).
+1. Explicit headers: ``x-llm-gateway-run-id``, ``x-llm-gateway-agent``,
+   ``x-llm-gateway-parent-agent``, ``x-llm-gateway-session-id`` (sent by
+   llm-gateway-sdk or by any client that wants first-class run attribution).
+   The pre-rename ``x-deziss-*`` spellings of all four are still accepted.
 2. Session signals inside the request body: OpenAI-style ``user``,
    ``metadata.session_id``/``metadata.user_id``, or Anthropic/Gemini-style
    ``metadata.user_id``. Combined with owner + detected agent this yields a
@@ -32,7 +33,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-logger = logging.getLogger("deziss.agents")
+logger = logging.getLogger("llm_gateway.agents")
 
 _MAX_QUEUE = 2000
 RUN_IDLE_COMPLETE_S = 300  # no steps for 5 min -> run considered completed
@@ -50,7 +51,24 @@ def _fallback_window_s() -> int:
         minutes = 60
     return max(1, minutes) * 60
 
-_run_headers = ("x-deziss-run-id", "x-deziss-agent", "x-deziss-parent-agent", "x-deziss-session-id")
+# Canonical run-attribution headers. The ``x-deziss-*`` spellings are the
+# pre-rename names and are still read so already-deployed clients keep
+# attributing; remove them only after no client sends them.
+_RUN_HEADER_ALIASES = {
+    "run_id": ("x-llm-gateway-run-id", "x-deziss-run-id"),
+    "agent": ("x-llm-gateway-agent", "x-deziss-agent"),
+    "parent_agent": ("x-llm-gateway-parent-agent", "x-deziss-parent-agent"),
+    "session": ("x-llm-gateway-session-id", "x-deziss-session-id"),
+}
+
+
+def _header(headers, key: str) -> Optional[str]:
+    """First non-empty value among a header's accepted names."""
+    for name in _RUN_HEADER_ALIASES[key]:
+        value = _clean(headers.get(name))
+        if value:
+            return value
+    return None
 
 
 def _clean(value: Any, maxlen: int = 128) -> Optional[str]:
@@ -64,10 +82,10 @@ def extract_run_context(headers, body: Any, agent_name: Optional[str] = None,
                         owner_id: Optional[str] = None) -> Optional[dict]:
     """Derive {run_id, agent, parent_agent, session_key} or None. Never raises."""
     try:
-        run_id = _clean(headers.get("x-deziss-run-id"), 64)
-        agent = _clean(headers.get("x-deziss-agent"), 64) or (agent_name if agent_name and agent_name != "unknown" else None)
-        parent = _clean(headers.get("x-deziss-parent-agent"), 64)
-        session = _clean(headers.get("x-deziss-session-id"), 128)
+        run_id = _clean(_header(headers, "run_id"), 64)
+        agent = _clean(_header(headers, "agent"), 64) or (agent_name if agent_name and agent_name != "unknown" else None)
+        parent = _clean(_header(headers, "parent_agent"), 64)
+        session = _clean(_header(headers, "session"), 128)
 
         meta: dict = {}
         if isinstance(body, dict):
