@@ -41,7 +41,13 @@ class NvidiaCollector:
             import pynvml as nvml  # type: ignore[import-not-found]
         self._nvml = nvml
         nvml.nvmlInit()
-        self._count = nvml.nvmlDeviceGetCount()
+        try:
+            self._count = nvml.nvmlDeviceGetCount()
+        except BaseException:
+            # nvmlInit() took a driver reference; dropping the object without
+            # nvmlShutdown() would leak it for the life of the process.
+            _safe(nvml.nvmlShutdown)
+            raise
 
     def close(self) -> None:
         _safe(self._nvml.nvmlShutdown)
@@ -82,29 +88,75 @@ class NvidiaCollector:
         return out
 
 
+# Per-process VRAM fields, best first. ROCm renamed these in nearly every release
+# (gpu_memory_usage -> mem_vram_usage -> mem_gttr_usage / mem_socket_usage), so we take the
+# first key present instead of guessing a version.
+_AMD_MEM_KEYS = ("mem_vram_usage", "gpu_memory_usage", "mem_gttr_usage", "mem_socket_usage")
+
+
+def _amd_pid(entry: dict) -> Optional[int]:
+    for key in ("pid", "process_id", "process_pid"):
+        value = entry.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    return None
+
+
+def _amd_mib(entry: dict) -> Optional[float]:
+    for key in _AMD_MEM_KEYS:
+        value = entry.get(key)
+        try:
+            if value is not None:
+                return float(value)  # amdsmi reports MB, same as its vram fields
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 class AmdCollector:
-    """AMD via `amdsmi` when importable, else the `rocm-smi --json` CLI (no process list)."""
+    """AMD via `amdsmi` when importable, else the `rocm-smi --json` CLI (no process list).
+
+    Per-process VRAM is attempted on the amdsmi path only, and only through `getattr` because
+    the API name changed in every ROCm series (`amdsmi_get_gpu_process_list`,
+    `amdsmi_get_processlist`, `amdsmi_get_process_list` all exist somewhere). Every call is
+    `_safe`-wrapped, so an unknown ROCm version yields `processes: []` rather than an error.
+    The rocm-smi CLI path has no per-GPU pid accounting at all and always returns `[]`.
+    On AMD, engines that the per-process list cannot name (Ray actors, the ollama runner,
+    containerised servers) are therefore attributed through the top-level `engines` list,
+    which reports the models each engine serves regardless of how opaque its pid looks.
+    """
 
     ROCM_SMI_CMD = ["rocm-smi", "--showuse", "--showmeminfo", "vram", "--showpids", "--json"]
 
     def __init__(self, amdsmi: Any = None, rocm_smi_path: Optional[str] = None) -> None:
         self._amdsmi = None
         self._rocm = None
+        self._handles: list[Any] = []
         try:
             if amdsmi is None:
                 import amdsmi  # type: ignore[import-not-found]
             amdsmi.amdsmi_init()
+            # Only publish _amdsmi once the handles are known too: sample() picks the
+            # backend from _amdsmi, so setting it first would strand a collector whose
+            # handle list is missing instead of letting it fall back to rocm-smi.
+            handles = list(amdsmi.amdsmi_get_processor_handles())
+            self._handles = handles
             self._amdsmi = amdsmi
-            self._handles = list(amdsmi.amdsmi_get_processor_handles())
         except ImportError:
             self._rocm = rocm_smi_path or shutil.which("rocm-smi")
         except Exception as e:
             logger.warning("amdsmi init failed (%s); trying rocm-smi", e)
+            self._amdsmi = None
+            self._handles = []
             self._rocm = rocm_smi_path or shutil.which("rocm-smi")
 
     @property
     def available(self) -> bool:
         return self._amdsmi is not None or self._rocm is not None
+
+    def close(self) -> None:
+        if self._amdsmi is not None:
+            _safe(self._amdsmi.amdsmi_shutdown)
 
     def sample(self) -> list[dict]:
         if self._amdsmi is not None:
@@ -133,8 +185,44 @@ class AmdCollector:
                 "temp_c": None,
                 "power_w": power.get("average_socket_power"),
                 "power_limit_w": None,
-                "processes": [],  # per-process list not collected on amdsmi yet
+                "processes": _safe(lambda: self._processes(a, h), []) or [],
             })
+        return out
+
+    def _processes(self, a: Any, handle: Any) -> list[dict]:
+        """([{pid, used_mib}], sorted by pid) for one AMD GPU; [] when ROCm says nothing."""
+        rows: list[dict] = []
+        for name in ("amdsmi_get_gpu_process_list", "amdsmi_get_gpu_process_info",
+                     "amdsmi_get_processlist_on_handle"):
+            fn = getattr(a, name, None)
+            if callable(fn):
+                rows = _safe(lambda: list(fn(handle) or []), []) or []
+                if rows:
+                    break
+        if not rows:  # global variant: entries carry a per-handle breakdown we can filter
+            fn = getattr(a, "amdsmi_get_process_list", None) or getattr(a, "amdsmi_get_processlist", None)
+            if callable(fn):
+                for entry in _safe(lambda: list(fn() or []), []) or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    infos = entry.get("process_info")
+                    if not isinstance(infos, list):
+                        continue
+                    for info in infos:
+                        if isinstance(info, dict) and info.get("gpu_handle") == handle:
+                            merged = dict(info)
+                            merged.update({k: v for k, v in entry.items() if k != "process_info"})
+                            rows.append(merged)
+                    if rows:
+                        break
+        out: list[dict] = []
+        for entry in rows:
+            if not isinstance(entry, dict):
+                continue
+            pid, mib = _amd_pid(entry), _amd_mib(entry)
+            if pid is not None and mib is not None:
+                out.append({"pid": pid, "used_mib": mib})
+        out.sort(key=lambda p: p["pid"] if isinstance(p.get("pid"), int) else 0)
         return out
 
     def _sample_rocm(self) -> list[dict]:
@@ -173,6 +261,7 @@ class AmdCollector:
                 "temp_c": None,
                 "power_w": None,
                 "power_limit_w": None,
+                # rocm-smi has no per-GPU pid table; see the class docstring on `engines`.
                 "processes": [],
             })
         return out

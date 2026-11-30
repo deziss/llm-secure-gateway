@@ -182,6 +182,8 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
                            "server_scope": None}
         row.update(server_side)
         row["server_status"] = srv.get("status")
+        # Blank cells are explained by the engine's own capabilities, not left to guesswork.
+        row["metric_notes"] = (srv.get("metric_notes") or {}) if srv else {}
         out.append(row)
     out.sort(key=lambda r: (str(r.get("server")), str(r.get("model"))))
     return out
@@ -624,18 +626,32 @@ async def live(session: AsyncSession = Depends(get_session), user=Depends(requir
 @router.get("/stream")
 async def stream(request: Request, session: AsyncSession = Depends(get_session),
                  user=Depends(require_manager)) -> StreamingResponse:
-    """SSE, one LivePayload every 3 s. Session closed up front (see routers/admin.py)."""
+    """SSE LivePayload stream. Session closed up front (see routers/admin.py).
+
+    Push-driven rather than fixed-cadence: a payload goes out as soon as the
+    poller writes fresh data (``poller.revision()`` moves), and at least every
+    3 s so the traffic chart keeps ticking even when nothing was scraped. With
+    the default cadence the dashboard therefore updates within a few hundred ms
+    of a scrape finishing instead of up to a full poll interval later."""
     overrides = await load_overrides(session)
     await session.close()
 
     async def events():
+        last_rev = -1
+        loop = asyncio.get_running_loop()
+        next_must = loop.time() + 3.0
         while True:
             if await request.is_disconnected():
                 break
-            current = poller.get_overrides()
-            payload = await build_payload(overrides if current is None else current)
-            yield f"data: {json.dumps(payload, default=str)}\n\n"
-            await asyncio.sleep(3)
+            rev = poller.revision()
+            now = loop.time()
+            if rev != last_rev or now >= next_must:
+                current = poller.get_overrides()
+                payload = await build_payload(overrides if current is None else current)
+                yield f"data: {json.dumps(payload, default=str)}\n\n"
+                last_rev = rev
+                next_must = loop.time() + 3.0
+            await asyncio.sleep(0.25)
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

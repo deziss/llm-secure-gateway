@@ -52,6 +52,8 @@ _backoff: dict[str, dict] = {}          # job key -> {"failures", "next_at", "er
 _targets: list[dict] = []               # last config read (models, gpu binding)
 _overrides: dict[str, list[str]] | None = None   # None until the first config read
 _redis: Any = None
+_gpu_targets: list[dict] = []           # GPU host rows used by the fast GPU tick
+_revision = 0                           # bumped whenever live data actually changed
 
 
 def _interval() -> float:
@@ -59,6 +61,22 @@ def _interval() -> float:
         return max(1.0, float(os.getenv("OBS_POLL_INTERVAL", "5")))
     except ValueError:
         return 5.0
+
+
+def _gpu_interval() -> float:
+    """GPU hosts are read from the agent's cache (~5 ms round-trip, no extra
+    NVML/rocm-smi work on the agent), so they are refreshed more often than
+    model servers by default: 2 s unless OBS_GPU_POLL_INTERVAL says otherwise
+    or the model-server interval is already shorter."""
+    interval = _interval()
+    try:
+        raw = os.getenv("OBS_GPU_POLL_INTERVAL", "2")
+    except Exception:
+        raw = "2"
+    try:
+        return max(1.0, min(interval, float(raw)))
+    except ValueError:
+        return max(1.0, min(interval, 2.0))
 
 
 def _iso(ts: float | None = None) -> str:
@@ -141,7 +159,7 @@ def _agent_url(url: str) -> str:
 
 
 async def _fetch_host(client: httpx.AsyncClient, host: dict, token: str | None) -> dict:
-    """Returns the update for _hosts[name]: {status, error, gpus}."""
+    """Returns the update for _hosts[name]: {status, error, gpus, engines, engines_error}."""
     src = host["source"]
     if src == "agent":
         if not token:
@@ -153,8 +171,15 @@ async def _fetch_host(client: httpx.AsyncClient, host: dict, token: str | None) 
         if r.status_code in (401, 403):
             return {"status": "unreachable", "error": f"agent rejected token (HTTP {r.status_code})", "gpus": []}
         r.raise_for_status()
-        gpus = gpu_mod.parse_agent(r.json(), host["name"])
-    elif src in gpu_mod.PARSERS:
+        payload = r.json() or {}
+        gpus = gpu_mod.parse_agent(payload, host["name"])
+        # `engines` names the inference engines the agent found (and the models each serves);
+        # it is what turns an opaque VRAM-holding pid into a model's memory. Agents older than
+        # 0.15 simply omit it.
+        return {"status": "ok", "error": None, "gpus": gpus,
+                "engines": payload.get("engines") or [],
+                "engines_error": payload.get("engines_error")}
+    if src in gpu_mod.PARSERS:
         try:
             r = await client.get(_metrics_url(host["url"]))
         except httpx.NetworkError:
@@ -205,6 +230,9 @@ def _carry(base: dict, prev: dict, status: str, error: str | None, kind: str) ->
     out = {**base, "status": status, "error": error, "fetched_at": prev.get("fetched_at")}
     if kind == "gpu":
         out["gpus"] = prev.get("gpus") or []
+        if prev.get("engines"):
+            out["engines"] = prev["engines"]
+            out["engines_error"] = prev.get("engines_error")
     elif kind == "node":
         if prev:
             out = {**prev, **out}
@@ -233,6 +261,9 @@ async def _run_job(key: str, kind: str, name: str, url: str | None, base: dict,
             if kind == "gpu":
                 if prev.get("gpus"):
                     result["gpus"] = prev["gpus"]
+                if prev.get("engines"):
+                    result["engines"] = prev["engines"]
+                    result["engines_error"] = prev.get("engines_error")
                 if prev.get("fetched_at"):
                     result["fetched_at"] = prev["fetched_at"]
             elif kind == "node" and prev:
@@ -264,19 +295,38 @@ async def _run_job(key: str, kind: str, name: str, url: str | None, base: dict,
     await _finish(result)
 
 
-async def poll_once(interval: float | None = None, client: httpx.AsyncClient | None = None) -> None:
-    """One tick. Safe to call directly from tests."""
-    global _overrides, _targets
+async def poll_once(
+    interval: float | None = None,
+    client: httpx.AsyncClient | None = None,
+    kinds: frozenset[str] | None = None,
+    reuse_config: bool = False,
+) -> None:
+    """One tick. Safe to call directly from tests.
+
+    ``kinds`` limits which job kinds run this tick (``"server"``, ``"gpu"``,
+    ``"node"``); ``None`` runs all three. The fast GPU tick passes
+    ``{"gpu"}`` so a cached-agent refresh never touches a model server, and
+    ``reuse_config`` lets it skip the config query entirely and reuse the rows
+    the last full tick read (host add/edit/disable still lands one full tick
+    later, i.e. within ``OBS_POLL_INTERVAL``).
+    """
+    global _overrides, _targets, _gpu_targets
     interval = interval or _interval()
     deadline = max(3.5, 0.85 * interval) if interval >= 4.0 else 0.8 * interval
-    try:
-        config = await _read_config()
-        targets, hosts, overrides = config[0], config[1], config[2]
-        node_rows = config[3] if len(config) > 3 else []
-    except Exception:
-        logger.exception("observability: config read failed; keeping last snapshot")
-        return
+    want = kinds or frozenset({"server", "gpu", "node"})
+    if reuse_config and want == frozenset({"gpu"}):
+        targets, hosts, overrides = _targets, _gpu_targets, _overrides
+        node_rows: list[dict] = []
+    else:
+        try:
+            config = await _read_config()
+            targets, hosts, overrides = config[0], config[1], config[2]
+            node_rows = config[3] if len(config) > 3 else []
+        except Exception:
+            logger.exception("observability: config read failed; keeping last snapshot")
+            return
     _targets = targets
+    _gpu_targets = hosts
     _overrides = overrides
 
     # Drop state for servers, hosts and nodes that were deleted.
@@ -302,39 +352,45 @@ async def poll_once(interval: float | None = None, client: httpx.AsyncClient | N
     token = os.getenv("GPU_AGENT_TOKEN") or None
     sem = asyncio.Semaphore(MAX_CONCURRENCY)
     jobs: list[asyncio.Task] = []
+    prev_fetch = {**{k: v.get("fetched_at") for k, v in _servers.items()},
+                  **{k: v.get("fetched_at") for k, v in _hosts.items()},
+                  **{k: v.get("fetched_at") for k, v in _nodes.items()}}
     try:
-        for t in targets:
-            base = {
-                "name": t["name"], "server_type": t["server_type"], "url": t["base_url"],
-                "status": "unreachable", "error": None, "running": None, "waiting": None,
-                "kv_cache_pct": None, "gen_tok_s": None, "prompt_tok_s": None, "loaded_models": [],
-                "kind": t["server_type"], "models": list(t.get("models") or []), "engines": [], "model_stats": {},
-                "gpu_host": t["gpu_host"], "gpu_indices": t["gpu_indices"],
-            }
-            jobs.append(asyncio.ensure_future(_run_job(
-                f"server:{t['name']}", "server", t["name"], t["base_url"], base, sem,
-                lambda t=t: scrape_server(client, t, time.time()),
-            )))
-        for h in hosts:
-            base = {"name": h["name"], "source": h["source"], "url": h["url"], "enabled": h["enabled"],
-                    "status": "disabled" if not h["enabled"] else "unreachable", "error": None, "gpus": []}
-            if not h["enabled"]:
-                _hosts[h["name"]] = {**base, "fetched_at": _iso()}
-                continue
-            jobs.append(asyncio.ensure_future(_run_job(
-                f"gpu:{h['name']}", "gpu", h["name"], None, base, sem,
-                lambda h=h: _fetch_host(client, h, token),
-            )))
-        for nd in node_rows:
-            base = {"name": nd["name"], "source": nd["source"], "url": nd["url"], "enabled": nd["enabled"],
-                    "status": "disabled" if not nd["enabled"] else "unreachable", "error": None}
-            if not nd["enabled"]:
-                _nodes[nd["name"]] = {**base, "fetched_at": _iso()}
-                continue
-            jobs.append(asyncio.ensure_future(_run_job(
-                f"node:{nd['name']}", "node", nd["name"], None, base, sem,
-                lambda nd=nd: _fetch_node(client, nd),
-            )))
+        if "server" in want:
+            for t in targets:
+                base = {
+                    "name": t["name"], "server_type": t["server_type"], "url": t["base_url"],
+                    "status": "unreachable", "error": None, "running": None, "waiting": None,
+                    "kv_cache_pct": None, "gen_tok_s": None, "prompt_tok_s": None, "loaded_models": [],
+                    "kind": t["server_type"], "models": list(t.get("models") or []), "engines": [], "model_stats": {},
+                    "gpu_host": t["gpu_host"], "gpu_indices": t["gpu_indices"],
+                }
+                jobs.append(asyncio.ensure_future(_run_job(
+                    f"server:{t['name']}", "server", t["name"], t["base_url"], base, sem,
+                    lambda t=t: scrape_server(client, t, time.time()),
+                )))
+        if "gpu" in want:
+            for h in hosts:
+                base = {"name": h["name"], "source": h["source"], "url": h["url"], "enabled": h["enabled"],
+                        "status": "disabled" if not h["enabled"] else "unreachable", "error": None, "gpus": []}
+                if not h["enabled"]:
+                    _hosts[h["name"]] = {**base, "fetched_at": _iso()}
+                    continue
+                jobs.append(asyncio.ensure_future(_run_job(
+                    f"gpu:{h['name']}", "gpu", h["name"], None, base, sem,
+                    lambda h=h: _fetch_host(client, h, token),
+                )))
+        if "node" in want:
+            for nd in node_rows:
+                base = {"name": nd["name"], "source": nd["source"], "url": nd["url"], "enabled": nd["enabled"],
+                        "status": "disabled" if not nd["enabled"] else "unreachable", "error": None}
+                if not nd["enabled"]:
+                    _nodes[nd["name"]] = {**base, "fetched_at": _iso()}
+                    continue
+                jobs.append(asyncio.ensure_future(_run_job(
+                    f"node:{nd['name']}", "node", nd["name"], None, base, sem,
+                    lambda nd=nd: _fetch_node(client, nd),
+                )))
         if jobs:
             _done, pending = await asyncio.wait(jobs, timeout=deadline)
             for task in pending:
@@ -345,9 +401,25 @@ async def poll_once(interval: float | None = None, client: httpx.AsyncClient | N
         if own:
             await client.aclose()
 
+    global _revision
+    for store in (_servers, _hosts, _nodes):
+        for name, data in store.items():
+            if data.get("fetched_at") and data["fetched_at"] != prev_fetch.get(name):
+                _revision += 1
+                break
+
     # Attribution is pure (no I/O). It mutates the process dicts shared with _hosts.
     gpu_mod.attribute_processes(targets, list(_hosts.values()))
-    record_poll_metrics()
+    if "server" in want:
+        record_poll_metrics()
+
+
+def revision() -> int:
+    """Monotonic counter bumped whenever a tick refreshed a target's data.
+
+    The SSE stream polls this to push a LivePayload the moment the scrape writes
+    something new, instead of waiting for the next fixed 3 s slot."""
+    return _revision
 
 
 # --------------------------------------------------------------------------- #
@@ -567,56 +639,105 @@ async def read_replica_payloads() -> dict[str, dict] | None:
 # --------------------------------------------------------------------------- #
 # Loop
 # --------------------------------------------------------------------------- #
+def _advance(prev_due: float, step: float, now: float) -> float:
+    """Next tick on a fixed grid; snap to now+step if a slow tick fell behind, so
+    schedule drift never accumulates and we never busy-loop to catch up."""
+    nxt = prev_due + step
+    return nxt if nxt > now else now + step
+
+
+async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
+    """Heavy bookkeeping that only needs to run once per model-server tick.
+
+    ``gpu_fast`` just means the GPU cadence is faster than the model-server one;
+    the tail is the same work either way."""
+    global _last_prune
+    try:
+        await publish_replica()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: replica publish skipped: %s", e)
+    try:
+        await flush_telemetry_rollups()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: rollup flush skipped: %s", e)
+    try:
+        from ...alerts.incidents import alert_tick
+
+        await alert_tick()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: alert tick skipped: %s", e)
+    try:
+        from ..agents import flush_agent_records
+
+        await flush_agent_records()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning("observability: agent flush skipped: %s", e)
+    if _clock() - _last_prune > 3600:
+        _last_prune = _clock()
+        try:
+            await prune_old_telemetry_rollups()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("observability: retention prune skipped: %s", e)
+
+
 async def poller_loop() -> None:
-    """Forever. Started from the app lifespan; cancel on shutdown."""
+    """Forever. Started from the app lifespan; cancel on shutdown.
+
+    Runs on an absolute-time grid (no drift) and, when OBS_GPU_POLL_INTERVAL is
+    set below OBS_POLL_INTERVAL, refreshes GPU hosts on the shorter cadence in
+    between model-server ticks. The agent answers /v1/gpu from its cache in a
+    few milliseconds, so the extra requests cost almost nothing (no extra
+    NVML/rocm-smi or /proc work) while GPU numbers on the dashboard look and
+    stay live. Model servers keep their own, heavier cadence."""
     global _last_prune
     interval = _interval()
+    gpu_iv = _gpu_interval()
     client = httpx.AsyncClient(timeout=httpx.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S))
+    fast_gpu = gpu_iv < interval - 0.001
     try:
         while True:
             started = _clock()
-            try:
-                await poll_once(interval, client=client)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("observability: poll tick failed")
-            try:
-                await publish_replica()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.debug("observability: replica publish skipped: %s", e)
-            try:
-                await flush_telemetry_rollups()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.debug("observability: rollup flush skipped: %s", e)
-            try:
-                from ...alerts.incidents import alert_tick
-
-                await alert_tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.debug("observability: alert tick skipped: %s", e)
-            try:
-                from ..agents import flush_agent_records
-
-                await flush_agent_records()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning("observability: agent flush skipped: %s", e)
-            if _clock() - _last_prune > 3600:
-                _last_prune = _clock()
-                try:
-                    await prune_old_telemetry_rollups()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.debug("observability: retention prune skipped: %s", e)
-            await asyncio.sleep(max(0.5, interval - (_clock() - started)))
+            server_due = started          # first tick runs immediately
+            gpu_due = started
+            while True:
+                step = min(server_due, gpu_due) - _clock()
+                if step > 0:
+                    await asyncio.sleep(step)
+                now = _clock()
+                do_server = now >= server_due - 0.01
+                do_gpu = fast_gpu and now >= gpu_due - 0.01 and (not do_server)
+                if do_server:
+                    try:
+                        await poll_once(interval, client=client)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("observability: poll tick failed")
+                    server_due = _advance(server_due, interval, _clock())
+                    # The full tick just refreshed the GPUs, so restart that grid
+                    # from now: the agent cache then never gets older than gpu_iv.
+                    gpu_due = _clock() + gpu_iv
+                    await _full_tail(client, fast_gpu)
+                elif do_gpu:
+                    try:
+                        await poll_once(gpu_iv, client=client, kinds=frozenset({"gpu"}), reuse_config=True)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("observability: gpu fast tick failed")
+                    gpu_due = _advance(gpu_due, gpu_iv, _clock())
+                else:  # clock jumped (sleep returned late); snap both grids
+                    server_due = _clock() + interval
+                    gpu_due = server_due if not fast_gpu else _clock() + gpu_iv
     finally:
         await client.aclose()

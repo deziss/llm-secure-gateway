@@ -810,6 +810,29 @@ async def _proxy_request_core(
 
     headers = await build_backend_auth_headers(request, backend, session, owner_id, provider_id)
 
+    # 1d. Oversized-request handling. Beyond MAX_REQUEST_BYTES the request must
+    # either be compressed with a helper model or answered with an explanation;
+    # an HTML "413 Request Entity Too Large" from nginx is what agents cannot
+    # parse (services/context_recovery_dispatch).
+    recovery_headers: dict = {}
+    body_compressed = False
+    if isinstance(body, dict) and "messages" in body:
+        from ..services.context_recovery_dispatch import compress_oversized_body
+        new_body, too_large, recovery_headers = await compress_oversized_body(
+            request=request, body=body, path=path, model=model, backend=backend,
+            headers=headers, session=session, owner_id=owner_id,
+            config_service=config_service,
+        )
+        if too_large is not None:
+            await release_rate_limit_concurrency(request)
+            return too_large
+        if new_body is not body and isinstance(new_body, dict):
+            body = new_body
+            # A compressed context must not poison the caches: the stored answer
+            # corresponds to the digest notes, not to the prompt the key was
+            # computed from.
+            body_compressed = True
+
     is_native_anthropic = (
         str(getattr(backend.backend_type, "value", backend.backend_type)).lower() == "anthropic"
     )
@@ -854,6 +877,11 @@ async def _proxy_request_core(
         span.set_attribute("backend.url", backend.base_url)
         span.set_attribute("backend.fallback_urls", json.dumps(getattr(backend, "fallback_urls", []) or []))
         span.set_attribute("backend.type", str(backend.backend_type.value) if hasattr(backend.backend_type, 'value') else str(backend.backend_type))
+        if body_compressed:
+            span.set_attribute("context.recovery", "split")
+            for _hk, _hv in recovery_headers.items():
+                _hn = _hk.rsplit("Gateway-", 1)[-1].lower().replace("-", "_")
+                span.set_attribute("context.recovery_" + _hn, _hv)
         
         # Extract and set input messages, prompts, and parameters
         input_val = None
@@ -903,6 +931,23 @@ async def _proxy_request_core(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
                 fallback_chain_id=fallback_chain_id, enable_retry=enable_retry
             )
+            # Upstream answered "too big"? Compress and replay once, here, before
+            # the rejection reaches the client. The hook only ever buffers the
+            # small error envelope of a 400/413/422 and hands back a streamable
+            # response, so the normal error path is byte-identical.
+            if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
+                from ..services.context_recovery_dispatch import retry_with_compressed_body
+                retry = await retry_with_compressed_body(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers, session=session, owner_id=owner_id,
+                    request=request, config_service=config_service,
+                )
+                if retry is not None:
+                    r, used_url, client = retry.response, retry.used_url, retry.client
+                    recovery_headers.update(retry.headers)
+                    if retry.recovered:
+                        body_compressed = True
+                        span.set_attribute("context.recovery", "upstream_retry")
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)
@@ -942,7 +987,8 @@ async def _proxy_request_core(
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 
-                if not cancelled and not is_streaming and (cache_key or str(enable_semantic_cache).lower() == "true"):
+                if (not cancelled and not is_streaming and not body_compressed
+                        and (cache_key or str(enable_semantic_cache).lower() == "true")):
                     try:
                         from ..services.cache_service import store_cached, extract_prompt, compute_cache_key
                         full_body_str = b"".join(chunks).decode("utf-8", errors="ignore")
@@ -974,6 +1020,8 @@ async def _proxy_request_core(
 
             # 3. Pass span to streaming generator which handles ending it
             from ..proxy_helpers import output_guardrail_kwargs, output_pii_kwargs
+            response_headers = passthrough_response_headers(r.headers)
+            response_headers.update(recovery_headers)
             return StreamingResponse(
                 stream_with_telemetry(
                     r, start_time, used_url, served_model, path, owner_id, span, client,
@@ -983,7 +1031,7 @@ async def _proxy_request_core(
                        **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
                 ),
                 status_code=r.status_code,
-                headers=passthrough_response_headers(r.headers),
+                headers=response_headers,
                 background=BackgroundTask(_finish_proxy, tracker, request),
             )
 
