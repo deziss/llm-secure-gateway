@@ -24,6 +24,35 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_TYPES = {"vllm", "llamacpp", "ollama"}
 
+# Why a metric stays blank for a given engine. A dash that cannot be explained looks like a
+# broken dashboard; these notes ride to the UI so the cell can say "Ollama exposes no queue
+# depth" instead of saying nothing. Keys are the row fields the Models tab renders.
+NOTES = {
+    "ollama": {
+        "server_running": "Ollama reports no in-flight request count",
+        "server_waiting": "Ollama exposes no queue depth",
+        "server_tok_s": "Ollama reports no token rate; only loaded models and VRAM",
+        "kv_cache_pct": "Ollama exposes no KV-cache metric",
+        "itl_ms": "Inter-token latency needs server-side timing (vLLM or gateway SSE deltas)",
+    },
+    "llamacpp": {
+        "kv_cache_pct": "llama.cpp exposes no KV-cache metric (use the llama-server cache stats)",
+        "itl_ms": "Inter-token latency needs vLLM, or gateway SSE deltas on streaming responses",
+        "server_tok_s": "Instantaneous rate needs --metrics on llama-server",
+    },
+    "vllm": {
+        "itl_ms": "vLLM exposes no inter-token metric here; needs gateway SSE deltas",
+    },
+}
+
+
+def metric_notes(server_type: str | None, stat: dict | None = None) -> dict[str, str]:
+    """Per-field explanations of what this engine cannot report (empty when nothing to say)."""
+    notes = dict(NOTES.get(server_type or "") or {})
+    if server_type == "llamacpp" and (stat or {}).get("gen_tok_s") is None:
+        notes["server_tok_s"] = "Start llama-server with --metrics for token rates"
+    return notes
+
 # name -> (previous scrape time, generation counter, prompt counter)
 _prev_counters: dict[str, tuple[float, float | None, float | None]] = {}
 # (server, metric, label value) -> (previous scrape time, counter)
@@ -326,6 +355,7 @@ def base_stat(target: dict) -> dict[str, Any]:
         "model_stats": {},
         "gpu_host": target.get("gpu_host"),
         "gpu_indices": target.get("gpu_indices"),
+        "metric_notes": {},
     }
 
 
@@ -341,6 +371,7 @@ async def scrape_server(client: httpx.AsyncClient, target: dict, now: float | No
     try:
         stat.update(await scraper(client, target, now))
         stat["status"] = "ok"
+        stat["metric_notes"] = metric_notes(stat.get("kind") or target.get("server_type"), stat)
     except ScrapeUnsupported as e:
         stat["status"] = "unsupported"
         stat["error"] = str(e)

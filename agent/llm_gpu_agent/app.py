@@ -1,9 +1,10 @@
 """HTTP server + background poller.
 
-Endpoints (Bearer GPU_AGENT_TOKEN required on everything except /healthz):
-  GET /v1/gpu    JSON snapshot (what the gateway reads)
+Endpoints (Bearer GPU_AGENT_TOKEN required on everything except /healthz and /readyz):
+  GET /v1/gpu    JSON snapshot (what the gateway reads) incl. the engines block
   GET /metrics   Prometheus text, llm_gpu_* names with a host label
   GET /healthz   liveness, no auth, no data
+  GET /readyz    readiness, no auth: 200 while a fresh GPU sample exists, else 503
 
 A background thread refreshes the snapshot every --interval seconds (default 2), so request
 latency does not depend on NVML or rocm-smi call time.
@@ -26,14 +27,57 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .collect import MIB, AmdCollector, NvidiaCollector
-from .procs import enrich
+from .engines import Discovery, budget_from_env, interval_from_env
+from .procs import Memo, enrich, model_hints, process_identity
 
 logger = logging.getLogger("llm_gpu_agent")
 TOKEN_ENV = "GPU_AGENT_TOKEN"
 
 
+# argv for a GPU pid is needed only for the additive engine/model_hints fields, so it gets its
+# own short memo: the enrich memo already covers name, model_hint and container id.
+_ARGV_TTL_SECONDS = 10.0
+_ARGV_MEMO = Memo(ttl=_ARGV_TTL_SECONDS)
+
+
+def _argv_for(pid: int, lookup, proc_root: str) -> list[str]:
+    """Command line of one GPU pid, memoised. Empty when unreadable (container, no perms)."""
+    if lookup is None:
+        return []
+    key = (proc_root, pid, process_identity(pid, lookup, proc_root))
+    hit = _ARGV_MEMO.get(key)
+    if hit is not None:
+        return hit
+    argv: list[str] = []
+    try:
+        argv = [str(a) for a in (lookup(pid).cmdline() or [])]
+    except Exception:  # AccessDenied / NoSuchProcess / hand-made fakes without cmdline()
+        argv = []
+    _ARGV_MEMO.put(key, argv)
+    return argv
+
+
+def _engine_fields(engines: list[dict]) -> dict:
+    """pid -> engine kind, for the additive per-process `engine` field."""
+    by_pid: dict[int, str] = {}
+    for engine in engines:
+        kind = engine.get("kind")
+        for pid in engine.get("pids") or []:
+            try:
+                by_pid.setdefault(int(pid), kind)
+            except (TypeError, ValueError):
+                continue
+    return by_pid
+
+
 def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector], host: str,
-                 lookup=None, proc_root: str = "/proc") -> dict:
+                 lookup=None, proc_root: str = "/proc", engines=None) -> dict:
+    """One snapshot. `engines` may be None (disabled), a Discovery, or a list of engine dicts.
+
+    Engine discovery is disabled when `engines` is None so that a caller (or a test) asking for
+    a snapshot never triggers process walks or probes it did not ask for; the poller in `main`
+    passes the shared, cached Discovery.
+    """
     gpus: list[dict] = []
     for c in (nvidia, amd):
         if c is not None:
@@ -41,6 +85,8 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
     enrich_kw = {"proc_root": proc_root}
     if lookup is not None:
         enrich_kw["lookup"] = lookup
+    engine_list, engines_error = _engine_snapshot(engines)
+    by_pid = _engine_fields(engine_list)
     cache: dict[int, dict] = {}
     for g in gpus:
         procs = []
@@ -55,14 +101,38 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
                 "used_mib": p.get("used_mib"),
                 "model_hint": info["model_hint"],
                 "container_id": info["container_id"],
+                # additive: which engine owns this pid, and every model its argv advertises
+                "engine": by_pid.get(pid),
+                "model_hints": model_hints(_argv_for(pid, lookup, proc_root)),
             })
         g["processes"] = procs
     return {
         "host": host,
         "agent_version": __version__,
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "engines": engine_list,
+        "engines_error": engines_error,
         "gpus": gpus,
     }
+
+
+def _engine_snapshot(engines) -> tuple[list, Optional[str]]:
+    """Normalise whatever was passed as `engines` into the (list, error) the payload carries."""
+    if engines is None:
+        return [], None
+    if isinstance(engines, Discovery):
+        return engines.snapshot()
+    if isinstance(engines, (list, tuple)):
+        return [dict(e) for e in engines], None
+    snapshot = getattr(engines, "snapshot", None)
+    if callable(snapshot):
+        try:
+            engines_value, error = snapshot()
+            return list(engines_value or []), error
+        except Exception as exc:  # a broken engine source must not cost us the GPU data
+            logger.warning("engine snapshot failed", exc_info=True)
+            return [], type(exc).__name__
+    return [], None
 
 
 def _esc(v: Any) -> str:
@@ -107,25 +177,60 @@ def metrics_text(doc: dict) -> str:
                                "process": p.get("name") or "", "model": p.get("model_hint") or ""},
                               p["used_mib"] * MIB))
     emit("llm_gpu_process_memory_bytes", "GPU memory used by one process", proc_rows)
+
+    engine_rows, model_rows = [], []
+    for e in doc.get("engines") or []:
+        labels = {"host": host, "engine": e.get("name") or "", "url": (e.get("urls") or [""])[0]}
+        engine_rows.append((dict(labels), 1))
+        for model in e.get("models") or []:
+            per_model = dict(labels)
+            per_model["model"] = model
+            model_rows.append((per_model, 1))
+    emit("llm_gpu_engine_info", "Inference engine detected on this host", engine_rows)
+    emit("llm_gpu_engine_models", "Model served by a detected engine", model_rows)
     return "\n".join(lines) + "\n"
 
 
-class AgentState:
-    """Latest snapshot, refreshed by the poller thread."""
+READY_FACTOR = 5.0  # /readyz goes 503 once the last sample is 5 poll intervals old
 
-    def __init__(self, token: str, host: str) -> None:
+
+class AgentState:
+    """Latest snapshot plus the bookkeeping /readyz needs.
+
+    /healthz only proves the HTTP thread is alive; it stays 200 long after the poller has died.
+    Readiness therefore tracks the age of the last *successful* GPU sample against the poll
+    interval, which is what the gateway and the container HEALTHCHECK actually care about.
+    """
+
+    def __init__(self, token: str, host: str, poll_interval: float = 2.0) -> None:
         self.token = token
         self.host = host
+        self.poll_interval = max(0.1, float(poll_interval))
+        self.samples = 0
         self._lock = threading.Lock()
-        self._doc: dict = {"host": host, "agent_version": __version__, "generated_at": None, "gpus": []}
+        self._doc: dict = {"host": host, "agent_version": __version__, "generated_at": None,
+                           "engines": [], "engines_error": None, "gpus": []}
+        self._last_sample: Optional[float] = None
 
     def set(self, doc: dict) -> None:
         with self._lock:
             self._doc = doc
+            self._last_sample = time.monotonic()
+            self.samples += 1
 
     def get(self) -> dict:
         with self._lock:
             return self._doc
+
+    def readiness(self) -> tuple[bool, dict]:
+        """(ok, body) for /readyz: fresh sample and at least one sample ever taken."""
+        with self._lock:
+            last, samples = self._last_sample, self.samples
+        if last is None or samples == 0:
+            return False, {"ok": False, "age_s": None, "samples": samples}
+        age = max(0.0, time.monotonic() - last)
+        return age < READY_FACTOR * self.poll_interval, {"ok": True, "age_s": round(age, 3),
+                                                         "samples": samples}
 
 
 class _Poller(threading.Thread):
@@ -149,8 +254,17 @@ class _Poller(threading.Thread):
         self._stop_evt.set()
 
 
+IDLE_TIMEOUT_SECONDS = 15.0  # a held-open connection may not pin its handler thread forever
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = f"llm-gpu-agent/{__version__}"
+    # HTTP/1.1 + Content-Length on every response lets the gateway's pooled httpx client
+    # and Prometheus reuse one connection per scrape instead of reconnecting each time.
+    protocol_version = "HTTP/1.1"
+    # Applies to each socket read: without it, an idle keep-alive connection keeps its
+    # handler thread alive for the lifetime of the process.
+    timeout = IDLE_TIMEOUT_SECONDS
 
     def log_message(self, fmt: str, *args: Any) -> None:  # never log request headers (they hold the token)
         logger.debug("%s %s", self.address_string(), fmt % args)
@@ -174,6 +288,9 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/healthz":
             return self._send(200, b'{"ok": true}', "application/json")
+        if path == "/readyz":  # unauthenticated on purpose: a container HEALTHCHECK has no token
+            ok, body = self.server.state.readiness()
+            return self._send(200 if ok else 503, json.dumps(body).encode(), "application/json")
         if path not in ("/v1/gpu", "/metrics"):
             return self._send(404, b'{"error": "not found"}', "application/json")
         if not self._authorized():
@@ -228,10 +345,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if nvidia is None and amd is None:
         logger.warning("no GPU backend found; serving an empty GPU list")
 
-    state = AgentState(token, args.host_label)
-    poller = _Poller(state, lambda: collect_once(nvidia, amd, args.host_label), args.interval)
+    engines = Discovery(interval=interval_from_env(), budget_ms=budget_from_env())
+    state = AgentState(token, args.host_label, poll_interval=args.interval)
+    poller = _Poller(state,
+                     lambda: collect_once(nvidia, amd, args.host_label, engines=engines),
+                     args.interval)
     poller.state.set(poller.collect())
     poller.start()
+    engines.start()  # keeps the engines cache warm off the poll path too
 
     srv = make_server(args.host, args.port, state)
     logger.info("llm-gpu-agent %s on %s:%d (host=%s)", __version__, args.host, args.port, args.host_label)
@@ -241,9 +362,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         pass
     finally:
         poller.stop()
+        engines.stop()
         srv.server_close()
         if nvidia is not None:
             nvidia.close()
+        if amd is not None:
+            amd.close()
     return 0
 
 

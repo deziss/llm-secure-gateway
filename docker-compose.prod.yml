@@ -77,9 +77,18 @@ services:
     - OBS_METRICS_TOKEN=${OBS_METRICS_TOKEN:-}
     - OBS_METRICS_ALLOW_ANONYMOUS=${OBS_METRICS_ALLOW_ANONYMOUS:-false}
     - OBS_POLL_INTERVAL=${OBS_POLL_INTERVAL:-5}
+    - OBS_GPU_POLL_INTERVAL=${OBS_GPU_POLL_INTERVAL:-2}
     - OBS_FORCE_STREAM_USAGE=${OBS_FORCE_STREAM_USAGE:-false}
     - OBS_TRACEMALLOC=${OBS_TRACEMALLOC:-false}
     - GPU_AGENT_TOKEN=${GPU_AGENT_TOKEN:-}
+    # Oversized agent requests: the gateway answers 413 in JSON and can compress the
+    # context instead of failing. nginx client_max_body_size must stay >= the hard cap.
+    - MAX_REQUEST_BYTES=${MAX_REQUEST_BYTES:-8388608}
+    - MAX_REQUEST_HARD_BYTES=${MAX_REQUEST_HARD_BYTES:-33554432}
+    - CONTEXT_RECOVERY_ENABLED=${CONTEXT_RECOVERY_ENABLED:-false}
+    - CONTEXT_RECOVERY_MODEL=${CONTEXT_RECOVERY_MODEL:-}
+    - CONTEXT_RECOVERY_MAX_CHUNKS=${CONTEXT_RECOVERY_MAX_CHUNKS:-12}
+    - CONTEXT_RECOVERY_SUMMARY_TOKENS=${CONTEXT_RECOVERY_SUMMARY_TOKENS:-512}
     - LOG_LEVEL=${LOG_LEVEL:-info}
     # Loop left unset on purpose: uvicorn's default "auto" selects uvloop
     # (installed via uvicorn[standard]). Setting UVICORN_LOOP here would now really

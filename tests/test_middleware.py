@@ -5,6 +5,7 @@ SecurityHeadersMiddleware, and LoginRateLimitMiddleware.
 All middlewares are pure ASGI now, so tests drive them with raw
 (scope, receive, send) and collect the outgoing ASGI messages.
 """
+import json
 import pytest
 import asyncio
 from unittest.mock import MagicMock, AsyncMock, patch
@@ -702,3 +703,182 @@ class TestBackpressureMiddleware:
         assert headers.get("retry-after") == "1"
         assert b"Overloaded" in body
         assert not reached
+
+
+# ---------------------------------------------------------------------------
+# RequestBodyLimitMiddleware (413 oversized-request guard)
+# ---------------------------------------------------------------------------
+
+def run_body_middleware(middleware, scope, body_chunks, more_flags=None):
+    """Drive the body guard with an explicit chunked receive stream."""
+    more_flags = more_flags or [False] * len(body_chunks)
+    stream = list(zip(body_chunks, more_flags))
+    state = {"reached": False, "forwarded": b""}
+
+    async def inner_app(scope, receive, send):
+        state["reached"] = True
+        while True:
+            msg = await receive()
+            if msg["type"] != "http.request":
+                break
+            state["forwarded"] += msg.get("body") or b""
+            if not msg.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+    middleware.app = inner_app
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():
+        if stream:
+            chunk, more = stream.pop(0)
+            return {"type": "http.request", "body": chunk, "more_body": more}
+        return {"type": "http.disconnect"}
+
+    _run(middleware(scope, receive, send))
+    return state, sent
+
+
+class TestRequestBodyLimitMiddleware:
+    LIMIT = 4096
+
+    def _make(self, monkeypatch, hard=None, recovery=False):
+        from llm_gateway import config
+        from llm_gateway.middleware import RequestBodyLimitMiddleware
+        monkeypatch.setattr(config, "MAX_REQUEST_BYTES", self.LIMIT, raising=False)
+        monkeypatch.setattr(config, "MAX_REQUEST_HARD_BYTES",
+                            hard if hard is not None else self.LIMIT * 4, raising=False)
+        monkeypatch.setattr(config, "CONTEXT_RECOVERY_ENABLED", recovery, raising=False)
+        return RequestBodyLimitMiddleware(app=MagicMock())
+
+    # -- scoping -------------------------------------------------------------
+
+    def test_non_inference_paths_are_untouched(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        body = b"x" * (self.LIMIT * 10)
+        scope = make_scope(path="/api/knowledge/upload", method="POST",
+                           headers={"content-length": str(len(body))})
+        state, sent = run_body_middleware(middleware, scope, [body])
+        assert state["reached"] and state["forwarded"] == body
+
+    def test_get_requests_are_untouched(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        state, sent = run_body_middleware(
+            middleware, make_scope(path="/v1/chat/completions", method="GET"), [b""])
+        assert state["reached"]
+
+    # -- happy path ----------------------------------------------------------
+
+    def test_small_body_passes_through_unbuffered(self, monkeypatch):
+        from llm_gateway.middleware import RequestBodyLimitMiddleware
+        middleware = self._make(monkeypatch)
+        body = b'{"model":"m","messages":[]}'
+        scope = make_scope(headers={"content-length": str(len(body))})
+        state, sent = run_body_middleware(middleware, scope, [body])
+        status, headers, out = response_from_messages(sent)
+        assert (status, state["reached"]) == (200, True)
+        assert state["forwarded"] == body
+        assert b'"ok":true' in out
+        # the fast path must not be the buffering one: no aggregate counter used
+        assert middleware._buffered == 0
+
+    # -- Content-Length path -------------------------------------------------
+
+    def test_oversized_content_length_rejected_with_json_before_reading(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        scope = make_scope(headers={"content-length": str(self.LIMIT * 3)})
+        state, sent = run_body_middleware(middleware, scope, [b"never sent"])
+        status, headers, body = response_from_messages(sent)
+        assert not state["reached"]
+        assert status == 413
+        assert headers.get("content-type", "").startswith("application/json")
+        assert headers.get("x-gateway-request-limit-bytes") == str(self.LIMIT)
+        payload = json.loads(body)
+        assert payload["error"]["type"] == "request_too_large"
+        assert payload["error"]["actual_bytes"] == self.LIMIT * 3
+        # never an nginx HTML page: an agent must be able to read the answer
+        assert b"<html" not in body and b"<center>" not in body
+
+    def test_error_response_carries_security_headers(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        scope = make_scope(headers={"content-length": str(self.LIMIT * 3)})
+        _state, sent = run_body_middleware(middleware, scope, [b""])
+        _status, headers, _body = response_from_messages(sent)
+        assert headers.get("x-content-type-options") == "nosniff"
+        assert headers.get("x-frame-options") == "DENY"
+
+    def test_content_length_at_limit_passes(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        scope = make_scope(headers={"content-length": str(self.LIMIT)})
+        state, _sent = run_body_middleware(middleware, scope, [b"x" * self.LIMIT])
+        assert state["reached"]
+
+    # -- recovery-armed ceiling ---------------------------------------------
+
+    def test_recovery_armed_lets_large_bodies_reach_the_router(self, monkeypatch):
+        middleware = self._make(monkeypatch, hard=self.LIMIT * 8, recovery=True)
+        scope = make_scope(headers={"content-length": str(self.LIMIT * 3)})
+        state, sent = run_body_middleware(middleware, scope, [b"x" * (self.LIMIT * 3)])
+        assert state["reached"]
+        assert response_from_messages(sent)[0] == 200
+
+    def test_recovery_armed_still_caps_at_hard_limit(self, monkeypatch):
+        middleware = self._make(monkeypatch, hard=self.LIMIT * 8, recovery=True)
+        scope = make_scope(headers={"content-length": str(self.LIMIT * 20)})
+        state, sent = run_body_middleware(middleware, scope, [b""])
+        status, _h, body = response_from_messages(sent)
+        assert not state["reached"] and status == 413
+        payload = json.loads(body)
+        assert payload["error"]["recovery_enabled"] is True
+        assert "ceiling" in payload["error"]["message"]
+
+    # -- lying clients -------------------------------------------------------
+
+    def test_understated_content_length_cuts_the_connection(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        scope = make_scope(headers={"content-length": "10"})
+        # claims 10 bytes, streams 6x the limit. The size cannot be judged up
+        # front, so the app may be entered -- what must not happen is the guard
+        # trusting the header and forwarding an unbounded body.
+        state, sent = run_body_middleware(
+            middleware, scope,
+            [b"x" * (self.LIMIT // 2)] * 6, more_flags=[True] * 5 + [False])
+        assert state["forwarded"] == b"x" * self.LIMIT
+
+    # -- chunked bodies (no Content-Length) ----------------------------------
+
+    def test_chunked_small_body_is_replayed_whole(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        chunks = [b'{"model"', b':"m"', b',"messages":[]}']
+        state, sent = run_body_middleware(middleware, make_scope(),
+                                         chunks, more_flags=[True, True, False])
+        status, _h, body = response_from_messages(sent)
+        assert status == 200
+        assert state["forwarded"] == b"".join(chunks)
+        assert middleware._buffered == 0  # counter released
+
+    def test_chunked_oversized_body_rejected(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        chunks = [b"x" * (self.LIMIT // 2)] * 5
+        state, sent = run_body_middleware(
+            middleware, make_scope(), chunks, more_flags=[True] * 4 + [False])
+        status, _h, body = response_from_messages(sent)
+        assert not state["reached"] and status == 413
+        assert json.loads(body)["error"]["type"] == "request_too_large"
+
+    def test_aggregate_buffer_cap_releases_after_request(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        before = middleware._buffered
+        run_body_middleware(middleware, make_scope(), [b"x" * 64])
+        assert middleware._buffered == before
+
+    def test_client_abort_is_forwarded_not_buffered_forever(self, monkeypatch):
+        middleware = self._make(monkeypatch)
+        state, sent = run_body_middleware(middleware, make_scope(), [])
+        # the guard replays the disconnect; the app sees no body and still answers
+        assert state["reached"] and state["forwarded"] == b""

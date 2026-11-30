@@ -1,6 +1,6 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-0.20.1-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.21.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
@@ -227,7 +227,7 @@ export OLLAMA_HOST=http://localhost:6130
 
 # Verify gateway connectivity and version
 curl http://localhost:6130/api/version
-# Output: {"version": "0.20.1"}
+# Output: {"version": "0.21.0"}
 
 # Query aggregated models
 curl -H "Authorization: Bearer gw-live-your-key" http://localhost:6130/api/tags
@@ -273,6 +273,12 @@ curl -X POST http://localhost:6130/v1/chat/completions \
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP collector endpoint. Inside Docker this must **not** be `localhost` — that resolves to the container itself. Use `host.docker.internal` or the collector's service name |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Consecutive failures (including 5xx when retries are on) before a backend's circuit opens |
 | `CIRCUIT_BREAKER_RECOVERY_TIMEOUT` | `30` | Seconds an open circuit waits before admitting a single half-open probe |
+| `MAX_REQUEST_BYTES` | `8388608` | Largest inference request body the gateway accepts (8 MiB). Over-limit requests get a JSON `413` without the body being read |
+| `MAX_REQUEST_HARD_BYTES` | `33554432` | Absolute ceiling (32 MiB) above which a request is rejected even when context recovery is on. Must stay ≤ nginx's `client_max_body_size` |
+| `CONTEXT_RECOVERY_ENABLED` | `false` | Opt-in: retry a too-large request by digesting the older context with a helper model (map-reduce). Lossy by design — see [docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md) |
+| `CONTEXT_RECOVERY_MODEL` | — | Model used for the digest. Empty = the request's own model. Any cheap fast model works |
+| `CONTEXT_RECOVERY_MAX_CHUNKS` | `12` | Cap on digest pieces per request; larger requests fall back to a plain `413` |
+| `CONTEXT_RECOVERY_SUMMARY_TOKENS` | `512` | `max_tokens` for each digest call |
 
 ### Governance & Security Options
 
@@ -342,7 +348,7 @@ warning is expected and only goes away with HTTPS.
 
 ---
 
-## Observability (v0.14.0)
+## Observability
 
 The gateway measures each model's traffic (RPS, queue, tok/s, time to first token), the model servers and GPUs behind it, and its own process health. The numbers show on the **Observability** page in the admin UI (admins and managers), at `/metrics` for Prometheus, and over OTLP to the tool you choose.
 
@@ -357,39 +363,19 @@ See **[docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)** for the architecture, pre
 
 ## Telemetry (off by default)
 
-Tracing and metrics export is **opt-in**. Left off, the gateway builds no OTLP exporters at all, so a collector that is not running cannot fill the logs with `Connection refused` retries.
+Export is **opt-in**: `ENABLE_TELEMETRY=false` (default) builds no OTLP exporter at all, so an absent collector cannot fill the logs with `Connection refused` retries. Set `ENABLE_TELEMETRY=true` with `PHOENIX_COLLECTOR_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` to export, or pick tools with `OBS_EXPORTERS`.
 
-```bash
-# Off (default) — in-process metrics still work, nothing is exported
-ENABLE_TELEMETRY=false
-
-# On — export traces to Phoenix and metrics to an OTLP collector
-ENABLE_TELEMETRY=true
-PHOENIX_COLLECTOR_ENDPOINT=http://phoenix:6006
-OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
-```
-
-Confirm the setting at startup:
-
-```bash
-docker compose logs gateway | grep -i telemetry
-# Telemetry disabled (set ENABLE_TELEMETRY=true to enable OpenTelemetry/Phoenix export).
-```
-
-> Changing this in `.env` requires `docker compose up -d` to take effect — `docker restart` reuses the container's existing environment.
-
-See **[TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md)** for Phoenix projects, per-tenant trace isolation and OpenInference conventions.
+Both settings need `docker compose up -d` (a `docker restart` reuses the container's old environment), and inside Docker the endpoint must not be `localhost`. Verify with `docker compose logs gateway | grep -i telemetry`. Details in **[TELEMETRY_GUIDE.md §0](TELEMETRY_GUIDE.md#0-turning-telemetry-on-and-off)**.
 
 ---
 
 ## Troubleshooting & Health Checks
 
-- **Upstream Connection Resets / `502 Bad Gateway`**: If requests fail with `httpx.ReadError` in 20ms–50ms, ensure non-ASCII characters and thinking histories from coding agents are properly handled. The gateway automatically applies ASCII escaping and strips non-standard reasoning fields. Test connectivity with:
-  ```bash
-  docker exec -it llm-gateway curl -v http://<backend-host>:<port>/health
-  ```
-- **Admin UI Tables Empty**: If tables on `/admin/view/servers` or `/admin/view/projects` render without rows, perform a hard refresh (`Ctrl+Shift+R` / `Cmd+Shift+R`) to bust cached older static assets.
-- **Detailed Troubleshooting**: Comprehensive guides are available in **[USER_GUIDE.md#10-troubleshooting-common-issues](USER_GUIDE.md#10-troubleshooting-common-issues)** and **[docs/VLLM_API_SUPPORT.md](docs/VLLM_API_SUPPORT.md)**.
+The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUIDE.md#10-troubleshooting-common-issues)**. The three cases people hit most:
+
+- **`502 Bad Gateway` / `500 Upstream Err` in 20ms–50ms** (`httpx.ReadError`): the upstream aborted the socket. The gateway already ASCII-escapes typography, strips replayed reasoning fields and drops hop-by-hop headers; verify upstream health with `docker exec -it llm-gateway curl -v http://<backend-host>:<port>/health`.
+- **`413 Request Entity Too Large` / `502 … 413 <html>` from an agent**: the body exceeds a size limit. nginx and the gateway each have one and they must be raised together; oversized requests now return JSON, not an nginx HTML page. See **[docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md)**.
+- **Admin tables render without rows**: stale cached scripts — hard refresh (`Ctrl+Shift+R` / `Cmd+Shift+R`).
 
 ---
 
@@ -402,6 +388,7 @@ See **[TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md)** for Phoenix projects, per-tenan
 | [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Complete reference for all REST endpoints, request bodies, and responses |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | In-depth architectural designs, sequence diagrams, and security models |
 | [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) | Observability: admin page, `/metrics`, GPU agent, export presets and metric reference |
+| [docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md) | Request size limits: `413` handling, nginx `client_max_body_size`, opt-in context recovery |
 | [TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md) | Configuration guide for Arize Phoenix, OpenTelemetry, and Prometheus |
 | [docs/GATEWAY_COMPARISON.md](docs/GATEWAY_COMPARISON.md) | Side-by-side comparison with Respan, Bifrost, LiteLLM, Portkey, TrueFoundry, Kong and other LLM gateways |
 | [UPGRADE.md](UPGRADE.md) | Migration guidelines, version upgrade procedures, and breaking changes |
