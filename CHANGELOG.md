@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.22.0] - 2026-11-30
 
 ### 📦 Request size limits: JSON `413` and opt-in context recovery
 
