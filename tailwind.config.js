@@ -41,6 +41,11 @@ module.exports = {
         "warn-ink": token("warn-ink"),
         down: token("down"),
         "down-ink": token("down-ink"),
+        // Agent-run waterfall step-kind hues (chart-only; not status colours).
+        "step-llm": token("step-llm"),
+        "step-tool": token("step-tool"),
+        "step-mcp": token("step-mcp"),
+        "step-other": token("step-other"),
       },
       // Replaces the text-[9px] / text-[10px] / text-[11px] arbitrary values
       // (62 uses of text-[10px] alone) with named, line-height-paired steps.

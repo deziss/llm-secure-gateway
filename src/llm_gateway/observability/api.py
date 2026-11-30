@@ -164,7 +164,10 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
             server_side = {
                 "server_rps": stats.get("rps"), "server_running": stats.get("running"),
                 "server_waiting": stats.get("waiting"), "server_tok_s": stats.get("out_tok_s"),
-                "kv_cache_pct": stats.get("kv_cache_pct"), "itl_ms": stats.get("itl_ms"),
+                "kv_cache_pct": stats.get("kv_cache_pct"),
+                # The engine's own ITL wins; otherwise keep the gateway-measured one
+                # the live snapshot already computed (routers report none).
+                "itl_ms": stats.get("itl_ms") if stats.get("itl_ms") is not None else row.get("itl_ms"),
                 "engines": stats.get("engines"),
             }
             server_side["server_scope"] = "model"
@@ -173,7 +176,7 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
             server_side = {
                 "server_rps": None, "server_running": srv.get("running"),
                 "server_waiting": srv.get("waiting"), "server_tok_s": srv.get("gen_tok_s"),
-                "kv_cache_pct": srv.get("kv_cache_pct"), "itl_ms": None, "engines": None,
+                "kv_cache_pct": srv.get("kv_cache_pct"), "itl_ms": row.get("itl_ms"), "engines": None,
                 "server_scope": "server",
             }
         else:
@@ -530,6 +533,8 @@ async def history(
                 m["server_running_avg"] = srv.get("running")
                 m["server_waiting_avg"] = srv.get("waiting")
                 m["kv_cache_pct_avg"] = srv.get("kv_cache_pct")
+            # Explain dashes the engine cannot produce (router queue depth, KV cache...).
+            m["metric_notes"] = srv.get("metric_notes") or {}
             if "summary" in m:
                 m["summary"]["server_rps"] = m.get("server_rps")
                 m["summary"]["server_tok_s"] = m.get("server_tok_s")
@@ -581,9 +586,11 @@ async def history(
         by_model.setdefault(key, []).append(r)
 
     snapshot = poller.get_snapshot()
+    server_notes: dict[str, dict] = {}
     for srv in snapshot.get("servers", []):
         s_name = srv.get("name")
         s_type = srv.get("server_type") or srv.get("kind", "unknown")
+        server_notes[s_name] = srv.get("metric_notes") or {}
         for mdl in srv.get("models", []):
             if (server is None or server == s_name) and (model is None or model == mdl):
                 key = (s_name, s_type, mdl)
@@ -604,6 +611,7 @@ async def history(
             "model": mdl,
             "summary": summary,
             "series": series,
+            "metric_notes": server_notes.get(s_name, {}),
             **summary,
         })
 

@@ -52,6 +52,8 @@ class _Bucket:
     deltas: int = 0
     decode_tps_sum: float = 0.0
     decode_n: int = 0
+    itl_sum_ms: float = 0.0
+    itl_n: int = 0
     ttft: list[float] = field(default_factory=list)
     estimated: bool = False
 
@@ -63,6 +65,8 @@ class _Bucket:
         self.deltas = 0
         self.decode_tps_sum = 0.0
         self.decode_n = 0
+        self.itl_sum_ms = 0.0
+        self.itl_n = 0
         self.ttft = []
         self.estimated = False
 
@@ -292,6 +296,14 @@ class LiveStats:
                     b.decode_n += 1
             if delta_events > 0:
                 b.deltas += max(0, delta_events - already_counted_deltas)
+            # Second-bucket ITL mirrors the minute rollup below, so the live
+            # columns can show gateway-measured inter-token latency too.
+            if itl_ms is not None and itl_ms >= 0:
+                b.itl_sum_ms += itl_ms
+                b.itl_n += 1
+            elif decode_seconds and decode_seconds > 0 and output_tokens - already_counted > 1 and output_tokens > 1:
+                b.itl_sum_ms += (decode_seconds / (output_tokens - 1)) * 1000.0
+                b.itl_n += 1
             if ttft is not None and ttft >= 0 and len(b.ttft) < TTFT_SAMPLES_PER_BUCKET:
                 b.ttft.append(ttft)
             if estimated:
@@ -447,6 +459,8 @@ class LiveStats:
                 out_tok = sum(b.out_tokens for b in long_)
                 dec_sum = sum(b.decode_tps_sum for b in long_)
                 dec_n = sum(b.decode_n for b in long_)
+                itl_sum = sum(b.itl_sum_ms for b in long_)
+                itl_n = sum(b.itl_n for b in long_)
                 out_tok_short = sum(b.out_tokens for b in short_)
                 dec_sum_short = sum(b.decode_tps_sum for b in short_)
                 dec_n_short = sum(b.decode_n for b in short_)
@@ -504,7 +518,7 @@ class LiveStats:
                     "total_tokens": out_tok,
                     "ttft_p50_ms": round(statistics.median(ttfts) * 1000, 1) if ttfts else None,
                     "ttft_p90_ms": round(calculate_percentile([t * 1000 for t in ttfts], 0.9), 1) if ttfts else None,
-                    "itl_ms": None,
+                    "itl_ms": round(itl_sum / itl_n, 1) if itl_n else None,
                     "server_rps": None,
                     "server_tok_s": None,
                     "server_running_avg": None,
@@ -534,6 +548,8 @@ class LiveStats:
                 out_tok = sum(b.out_tokens for b in long_)
                 dec_sum = sum(b.decode_tps_sum for b in long_)
                 dec_n = sum(b.decode_n for b in long_)
+                itl_sum = sum(b.itl_sum_ms for b in long_)
+                itl_n = sum(b.itl_n for b in long_)
                 ttfts = [t for b in long_ for t in b.ttft]
                 requests_10 = sum(b.requests for b in short)
                 out_tok_short = sum(b.out_tokens for b in short)
@@ -567,6 +583,10 @@ class LiveStats:
                     "delta_s_live": round(deltas_short / SHORT_WINDOW_S, 2),
                     "total_deltas": deltas_60,
                     "ttft_p50_ms": round(statistics.median(ttfts) * 1000, 1) if ttfts else None,
+                    # Gateway-measured inter-token latency (60 s mean). Engines like
+                    # the production-stack router report no ITL, so this is often
+                    # the only source for the column.
+                    "itl_ms": round(itl_sum / itl_n, 1) if itl_n else None,
                     "inflight_bytes": st.inflight_bytes,
                     "tokens_estimated": estimated,
                 })

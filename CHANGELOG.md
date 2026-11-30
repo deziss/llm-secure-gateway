@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### 🎨 Agent Runs waterfall: colour per step kind + grouped repeats
+
+The step waterfall drew every bar in the same amber (tool reused the warning
+colour, which equalled the accent in dark mode), and long agent runs with 300+
+repeating steps were an unscrollable wall of identical rows.
+
+- Step bars now use dedicated chart tokens — `--step-llm` (amber, brand),
+  `--step-tool` (teal), `--step-mcp` (violet), `--step-other` (stone) — in both
+  themes, with a matching legend. Global status tokens are untouched, so
+  "tool" no longer reads as "warning".
+- Runs with ≥24 steps collapse consecutive identical (kind, target) steps into
+  one `×N` row: summed duration and time-span in the tooltip, failed members
+  ring the group red. The `×N` chip expands just that group.
+
+### 🧭 Models tab: blanks are explained, live ITL measured
+
+vLLM production-stack **routers** expose no queue-depth samples, no KV-cache
+series, and a `-1` placeholder for `avg_itl`, so those cells showed unexplained
+dashes — the notes lookup keyed on `vllm-router` had no entry.
+
+- `metric_notes("vllm-router")` now explains the waiting, KV-cache and ITL
+  cells; notes ride along on live rows **and** historical timeframe rows
+  (`/history`), and the run/wait and KV-cache cells show the note on hover.
+- The gateway now measures inter-token latency from its own streaming traffic
+  (explicit `itl_ms` or decode-time ÷ token gaps) into the live second buckets;
+  `snapshot()` and the 1 s history summaries report `itl_ms`. Engine-reported
+  ITL still wins when present; engine-less fallback rows keep the measured one.
+
 ### ✏️ Naming: `deziss` removed from headers, SDK, and identifiers
 
 Internal identifiers used the old `deziss` brand instead of the project's own

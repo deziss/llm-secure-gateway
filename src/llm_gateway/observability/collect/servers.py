@@ -43,6 +43,14 @@ NOTES = {
     "vllm": {
         "itl_ms": "vLLM exposes no inter-token metric here; needs gateway SSE deltas",
     },
+    # vLLM production-stack router: aggregates a subset of the engines' metrics.
+    # Queue depth, KV-cache usage and inter-token latency have no samples on the
+    # router itself, so those cells would otherwise stay blank with no reason.
+    "vllm-router": {
+        "server_waiting": "The production-stack router exposes no queue-depth samples; waiting shows only when engines report it",
+        "kv_cache_pct": "The production-stack router exposes no KV-cache utilisation series",
+        "itl_ms": "Router avg_itl is a placeholder until engines push timings; needs gateway SSE deltas",
+    },
 }
 
 

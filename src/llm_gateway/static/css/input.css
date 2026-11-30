@@ -47,6 +47,13 @@
     --ok-ink: 255 255 255;
     --warn-ink: 255 255 255;
     --down-ink: 255 255 255;
+
+    /* Agent-run waterfall step kinds — chart-only hues, separate from status
+       tokens so "tool" never reads as a warning (both were amber before). */
+    --step-llm: 217 119 6;           /* #D97706  amber-600 (brand)   */
+    --step-tool: 15 118 110;         /* #0F766E  teal-700            */
+    --step-mcp: 124 58 237;          /* #7C3AED  violet-600          */
+    --step-other: 120 113 108;       /* #78716C  stone-500           */
   }
 
   .dark {
@@ -74,6 +81,13 @@
     --ok-ink: 13 11 10;              /* near-black on bright status  */
     --warn-ink: 17 14 12;
     --down-ink: 17 14 12;
+
+    /* Agent-run waterfall step kinds (dark) — amber keeps the LLM/brand hue,
+       tool and MCP get distinct cool hues, everything else stays muted. */
+    --step-llm: 245 158 11;          /* #F59E0B  amber-500           */
+    --step-tool: 45 212 191;         /* #2DD4BF  teal-400            */
+    --step-mcp: 167 139 250;         /* #A78BFA  violet-400          */
+    --step-other: 120 113 108;       /* #78716C  stone-500           */
   }
 
   /* Honour the OS setting only as the initial guess, before any explicit

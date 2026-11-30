@@ -60,6 +60,7 @@
     agentRunsExpanded: new Set(),
     agentDetails: new Map(), // run_id -> { steps, handoffs } (cleared on manual refresh)
     agentDetailsPending: new Set(),
+    wfExpandedGroups: new Set(), // expanded waterfall groups: runId|kind|target|firstSeq
   };
 
   const store = {
@@ -570,7 +571,10 @@
       // Engine capability notes from the scraper: explains a dash instead of leaving one.
       const notes = m.metric_notes || {};
       const explain = (cell, field) => {
-        if (notes[field]) cell.title = notes[field];
+        if (notes[field]) {
+          cell.title = notes[field];
+          cell.classList.add("cursor-help");
+        }
         return cell;
       };
 
@@ -639,8 +643,8 @@
       const run = isNum(srvRun) || isNum(srvWait)
         ? (isLive ? (fmtInt(srvRun) + " / " + fmtInt(srvWait)) : (fmt(srvRun, 1) + " / " + fmt(srvWait, 1)))
         : DASH;
-      tr.appendChild(td(run, "text-right tabular-nums"));
-      tr.appendChild(td(fmtPct(kvCache, 0), "text-right tabular-nums"));
+      tr.appendChild(explain(td(run, "text-right tabular-nums"), "server_waiting"));
+      tr.appendChild(explain(td(fmtPct(kvCache, 0), "text-right tabular-nums"), "kv_cache_pct"));
       tr.appendChild(el("td", { cls: "px-3 py-1" }, [sparkline(sparkPoints)]));
 
       return tr;
@@ -2384,6 +2388,7 @@
       case "alerts-refresh": refreshAlertCenter(); loadAlertRules(); break;
       case "agents-refresh": refreshAgentIntelligence({ force: true }); break;
       case "agent-run-toggle": toggleAgentRunDetail(btn.dataset.run); break;
+      case "wf-toggle-group": toggleWfGroup(btn.dataset.group); break;
       case "alert-ack": ackAlertIncident(btn.dataset.id); break;
       case "alert-detail": toggleAlertDetail(btn.dataset.id); break;
       case "alert-rule-toggle": setAlertRuleEnabled(btn.dataset.id, btn.dataset.enabled !== "true"); break;
@@ -3505,6 +3510,7 @@
     state.agentsRunning = true;
     if (opts && opts.force) {
       state.agentDetails.clear(); // manual refresh invalidates cached waterfalls
+      state.wfExpandedGroups.clear();
     }
     try {
       const agent = String(val("fAgentsQ") || "").trim();
@@ -3610,6 +3616,16 @@
     return String(s).replace(/[^A-Za-z0-9_-]/g, "_");
   }
 
+  function toggleWfGroup(groupKey) {
+    if (!groupKey) return;
+    const key = String(groupKey);
+    if (state.wfExpandedGroups.has(key)) state.wfExpandedGroups.delete(key);
+    else state.wfExpandedGroups.add(key);
+    const runId = key.split("|")[0];
+    const run = state.agentRuns.find((r) => String(r.run_id || "") === runId);
+    if (run) fillAgentDetailContainer(runId, run);
+  }
+
   function toggleAgentRunDetail(runId) {
     if (!runId) return;
     const id = String(runId);
@@ -3711,10 +3727,11 @@
     }
 
     const KIND_CLS = {
-      llm: "bg-accent",
-      tool: "bg-warn",
-      mcp: "bg-accent",
+      llm: "bg-step-llm",
+      tool: "bg-step-tool",
+      mcp: "bg-step-mcp",
     };
+    const KIND_FALLBACK = "bg-step-other";
     const ordered = steps.slice().sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
 
     const grid = el("div", { cls: "rounded-control border border-hairline bg-surface-base p-2" });
@@ -3727,20 +3744,15 @@
     ]);
     grid.appendChild(header);
 
-    for (const s of ordered) {
-      const kind = norm(s.kind);
+    const stepSpan = (s) => {
       const st = parseTs(s.ts);
       const offsetMs = st && t0 ? Math.max(0, st.getTime() - t0.getTime()) : 0;
       const durMs = isNum(s.dur_ms) && s.dur_ms > 0 ? s.dur_ms : Math.max(spanMs * 0.005, 1);
-      const leftPct = Math.min(99.5, (offsetMs / spanMs) * 100);
-      const widthPct = Math.max(0.5, Math.min(100 - leftPct, (durMs / spanMs) * 100));
-      const failed = norm(s.status) === "failed" || norm(s.status) === "error";
-
-      const labelParts = [el("span", { cls: "text-micro text-ink-muted w-6 shrink-0 tabular-nums", text: "#" + (s.seq != null ? s.seq : DASH) }),
-        el("span", { cls: "inline-flex items-center rounded-control border border-hairline px-1 py-px text-micro uppercase font-bold text-ink-muted shrink-0", text: kind || DASH })];
-      const detailText = kind === "llm" ? (s.model || DASH) : (kind === "tool" || kind === "mcp" ? (s.tool || DASH) : (s.tool || s.model || DASH));
-      labelParts.push(el("span", { cls: "truncate font-mono text-xs text-ink", text: detailText, attrs: { title: String(detailText) } }));
-
+      return { offsetMs, durMs };
+    };
+    const detailTextOf = (s, kind) =>
+      kind === "llm" ? (s.model || DASH) : (kind === "tool" || kind === "mcp" ? (s.tool || DASH) : (s.tool || s.model || DASH));
+    const stepTip = (s) => {
       const tipBits = [];
       if (s.model) tipBits.push("model: " + s.model);
       if (s.server) tipBits.push("server: " + s.server);
@@ -3750,28 +3762,105 @@
       tipBits.push(`tokens: ${(s.tokens_in || 0).toLocaleString()} in / ${(s.tokens_out || 0).toLocaleString()} out`);
       if (s.error) tipBits.push("error: " + String(s.error));
       if (s.agent) tipBits.push("agent: " + String(s.agent));
-
+      return tipBits.join(" \u00b7 ");
+    };
+    const isFailed = (s) => norm(s.status) === "failed" || norm(s.status) === "error";
+    const barRow = (kind, labelParts, leftPct, widthPct, failed, tip) => {
       const bar = el("div", {
-        cls: "h-3 rounded-sm opacity-90 hover:opacity-100 " + (KIND_CLS[kind] || "bg-ink-faint") + (failed ? " ring-2 ring-down" : ""),
-        attrs: { style: `margin-left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;`, title: tipBits.join(" · ") },
+        cls: "h-3 rounded-sm opacity-90 hover:opacity-100 " + (KIND_CLS[kind] || KIND_FALLBACK) + (failed ? " ring-2 ring-down" : ""),
+        attrs: { style: `margin-left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;`, title: tip },
       });
-      const labelTitle = [s.kind, s.agent, s.model, s.tool, s.server, s.error].filter(Boolean).join(" · ");
-
-      grid.appendChild(el("div", {
+      return el("div", {
         cls: "grid grid-cols-[9rem_1fr] sm:grid-cols-[14rem_1fr] gap-2 items-center py-0.5" + (failed ? " text-down" : ""),
-        attrs: { title: labelTitle },
+        attrs: { title: tip },
       }, [
         el("div", { cls: "flex items-center gap-1.5 min-w-0" }, labelParts),
         el("div", { cls: "relative h-3 rounded-sm bg-surface-inset overflow-hidden" }, [bar]),
-      ]));
+      ]);
+    };
+    const kindChip = (kind) => el("span", { cls: "inline-flex items-center rounded-control border border-hairline px-1 py-px text-micro uppercase font-bold text-ink-muted shrink-0", text: kind || DASH });
+
+    // Runs can carry hundreds of repeating steps (agent loops hammering one
+    // model/tool). Collapse consecutive identical (kind, target) steps into a
+    // single "\u00d7N" row the user can expand; long runs stay scannable.
+    const GROUP_THRESHOLD = 24;
+    const groups = [];
+    for (let i = 0; i < ordered.length; i++) {
+      const s = ordered[i];
+      const kind = norm(s.kind);
+      const detailText = detailTextOf(s, kind);
+      const prev = groups[groups.length - 1];
+      if (prev && prev.kind === kind && prev.detailText === detailText) prev.members.push(s);
+      else groups.push({ kind, detailText, members: [s] });
+    }
+    const collapsible = ordered.length >= GROUP_THRESHOLD;
+    const runKey = String(run.run_id || "");
+
+    for (const g of groups) {
+      const collapse = collapsible && g.members.length > 1;
+      const groupKey = runKey + "|" + g.kind + "|" + g.detailText + "|" + (g.members[0].seq != null ? g.members[0].seq : 0);
+      const expanded = state.wfExpandedGroups.has(groupKey);
+
+      const renderMember = (s) => {
+        const { offsetMs, durMs } = stepSpan(s);
+        const leftPct = Math.min(99.5, (offsetMs / spanMs) * 100);
+        const widthPct = Math.max(0.5, Math.min(100 - leftPct, (durMs / spanMs) * 100));
+        const labelParts = [
+          el("span", { cls: "text-micro text-ink-muted w-6 shrink-0 tabular-nums", text: "#" + (s.seq != null ? s.seq : DASH) }),
+          kindChip(g.kind),
+          el("span", { cls: "truncate font-mono text-xs text-ink", text: g.detailText, attrs: { title: String(g.detailText) } }),
+        ];
+        return barRow(g.kind, labelParts, leftPct, widthPct, isFailed(s), stepTip(s));
+      };
+
+      if (!collapse || expanded) {
+        if (collapse && expanded) {
+          grid.appendChild(groupRow(g, groupKey, true));
+          for (const s of g.members) grid.appendChild(renderMember(s));
+        } else {
+          for (const s of g.members) grid.appendChild(renderMember(s));
+        }
+        continue;
+      }
+      grid.appendChild(groupRow(g, groupKey, false));
+    }
+
+    function groupRow(g, groupKey, isOpen) {
+      // Union span across members; duration is the sum (bar shows the span).
+      let minOff = Infinity, maxEnd = 0, totalDur = 0, fails = 0;
+      for (const s of g.members) {
+        const { offsetMs, durMs } = stepSpan(s);
+        minOff = Math.min(minOff, offsetMs);
+        maxEnd = Math.max(maxEnd, offsetMs + durMs);
+        totalDur += isNum(s.dur_ms) && s.dur_ms > 0 ? s.dur_ms : 0;
+        if (isFailed(s)) fails++;
+      }
+      if (!isFinite(minOff)) minOff = 0;
+      const leftPct = Math.min(99.5, (minOff / spanMs) * 100);
+      const widthPct = Math.max(0.5, Math.min(100 - leftPct, ((maxEnd - minOff) / spanMs) * 100));
+      const first = g.members[0], last = g.members[g.members.length - 1];
+
+      const labelParts = [
+        el("span", { cls: "text-micro text-ink-muted shrink-0 tabular-nums", text: "#" + (first.seq != null ? first.seq : DASH) + (g.members.length > 1 ? "\u2013" + (last.seq != null ? last.seq : DASH) : "") }),
+        kindChip(g.kind),
+        el("span", { cls: "truncate font-mono text-xs text-ink", text: g.detailText, attrs: { title: String(g.detailText) } }),
+        el("button", {
+          cls: "inline-flex items-center gap-0.5 rounded-control border border-accent/30 bg-accent/10 px-1.5 py-px text-micro font-bold text-accent hover:bg-accent/20 shrink-0",
+          text: "\u00d7" + g.members.length,
+          attrs: { type: "button", "data-action": "wf-toggle-group", "data-group": groupKey, "aria-expanded": isOpen ? "true" : "false", title: isOpen ? "Collapse " + g.members.length + " steps" : "Expand " + g.members.length + " steps" },
+        }),
+      ];
+      const tip = `\u00d7${g.members.length} ${g.kind || "step"} steps \u00b7 total ${fmtMs(totalDur)} \u00b7 span ${fmtMs(maxEnd - minOff)}` + (fails ? ` \u00b7 ${fails} failed` : "");
+      return barRow(g.kind, labelParts, leftPct, widthPct, fails > 0, tip);
     }
     wrap.appendChild(grid);
 
     // Legend
     wrap.appendChild(el("div", { cls: "flex flex-wrap items-center gap-3 text-micro text-ink-muted" }, [
-      el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm bg-accent" }), el("span", { text: "LLM" })]),
-      el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm bg-warn" }), el("span", { text: "Tool" })]),
-      el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm bg-accent" }), el("span", { text: "MCP" })]),
+      el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm bg-step-llm" }), el("span", { text: "LLM" })]),
+      el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm bg-step-tool" }), el("span", { text: "Tool" })]),
+      el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm bg-step-mcp" }), el("span", { text: "MCP" })]),
+      el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm bg-step-other" }), el("span", { text: "Other" })]),
       el("span", { cls: "flex items-center gap-1" }, [el("span", { cls: "inline-block h-2 w-2 rounded-sm ring-2 ring-down" }), el("span", { text: "Failed step" })]),
     ]));
     return wrap;
