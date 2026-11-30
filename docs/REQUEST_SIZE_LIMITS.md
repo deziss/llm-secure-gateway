@@ -91,6 +91,14 @@ It also fires the other way round: if the **upstream** answers 413 or a
 request once, in-place, before the client sees anything. A failed recovery
 leaves the original response untouched, so the feature can only help.
 
+Compression operates on OpenAI-shaped payloads (`messages` with
+`system`/`developer` instructions), i.e. `/v1/chat/completions` and the
+Ollama-compat routes, on both the pre-flight and post-rejection path. The
+Anthropic `/v1/messages` endpoint is still fully protected by the JSON `413`
+guard above — it just is not auto-compressed, because rewriting an Anthropic
+message body (block arrays, `cache_control`, top-level `system`) is lossy in
+ways the OpenAI shape is not, so refusing beats guessing there.
+
 **Recovery is deliberately lossy.** The helper model's notes are not the
 original tool output. Enable it where "answer from a summary" beats "no
 answer"; leave it off where every token of history is load-bearing (legal,

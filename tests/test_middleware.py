@@ -772,6 +772,21 @@ class TestRequestBodyLimitMiddleware:
             middleware, make_scope(path="/v1/chat/completions", method="GET"), [b""])
         assert state["reached"]
 
+    def test_anthropic_messages_path_gets_json_413(self, monkeypatch):
+        # /v1/messages is an inference path, so Anthropic-format clients get the
+        # same readable JSON envelope (not nginx HTML). Only the optional
+        # compression step is OpenAI-shaped; the guard covers both.
+        middleware = self._make(monkeypatch)
+        body = b"x" * (self.LIMIT * 10)
+        scope = make_scope(path="/v1/messages", method="POST",
+                           headers={"content-length": str(len(body))})
+        state, sent = run_body_middleware(middleware, scope, [body])
+        assert not state["reached"], "the over-limit body must not reach the router"
+        status, headers, out = response_from_messages(sent)
+        assert status == 413
+        assert b'"type":"request_too_large"' in out.replace(b" ", b"")
+        assert headers.get("x-content-type-options") == "nosniff"
+
     # -- happy path ----------------------------------------------------------
 
     def test_small_body_passes_through_unbuffered(self, monkeypatch):
