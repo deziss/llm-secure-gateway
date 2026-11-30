@@ -782,6 +782,76 @@
       </div>
     </div>
 
+    <!-- Insights: anomalies + leaderboards (last 24 h unless reloaded) -->
+    <div id="obsInsightsWrap" class="space-y-4">
+      <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest">
+        <div class="flex items-center justify-between px-4 pt-3">
+          <h2 class="text-sm font-bold text-ink">Anomalies</h2>
+          <span id="obsInsightsWindow" class="text-micro text-ink-muted"></span>
+        </div>
+        <p class="px-4 text-caption text-ink-muted">Heuristic policy: repeated steps (loops), error bursts, stalled runs, cost spikes vs the agent&rsquo;s own median. Click a chip to open the run.</p>
+        <div id="obsInsightsAnomalies" class="flex flex-wrap gap-2 p-4"></div>
+        <p id="obsInsightsAnomaliesEmpty" class="px-4 pb-4 text-caption text-ink-muted hidden">No anomalies detected in recent runs.</p>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest overflow-x-auto">
+          <h2 class="px-4 pt-3 text-sm font-bold text-ink">Tool leaderboard</h2>
+          <p class="px-4 text-caption text-ink-muted">24 h &middot; tools with &ge;20 calls ranked by proven success rate (Wilson lower bound); p95 recomputed from raw steps.</p>
+          <table class="w-full text-left text-sm border-separate border-spacing-0" aria-label="Tool leaderboard">
+            <thead class="bg-surface-inset text-ink-muted text-micro font-bold uppercase tracking-widest">
+              <tr>
+                <th scope="col" class="p-3 border-b border-hairline">Tool</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">Calls</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">Share</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">Success</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">p50 / p95</th>
+                <th scope="col" class="p-3 border-b border-hairline">Top error</th>
+              </tr>
+            </thead>
+            <tbody id="obsInsightsToolsBody" class="divide-y divide-hairline text-ink"></tbody>
+          </table>
+          <p id="obsInsightsToolsEmpty" class="p-6 text-center text-sm text-ink-muted hidden">No tool or MCP calls in the last 24 h.</p>
+        </div>
+
+        <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest overflow-x-auto">
+          <h2 class="px-4 pt-3 text-sm font-bold text-ink">Spend by agent</h2>
+          <p id="obsInsightsSpendNote" class="px-4 text-caption text-ink-muted">24 h totals appear here.</p>
+          <table class="w-full text-left text-sm border-separate border-spacing-0" aria-label="Spend by agent">
+            <thead class="bg-surface-inset text-ink-muted text-micro font-bold uppercase tracking-widest">
+              <tr>
+                <th scope="col" class="p-3 border-b border-hairline">Agent</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">Cost</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">Runs</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">$ / completed run</th>
+                <th scope="col" class="p-3 border-b border-hairline text-right">Wasted</th>
+              </tr>
+            </thead>
+            <tbody id="obsInsightsSpendBody" class="divide-y divide-hairline text-ink"></tbody>
+          </table>
+          <p id="obsInsightsSpendEmpty" class="p-6 text-center text-sm text-ink-muted hidden">No agent runs in the last 24 h.</p>
+        </div>
+      </div>
+
+      <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest overflow-x-auto">
+        <h2 class="px-4 pt-3 text-sm font-bold text-ink">Model reliability per agent</h2>
+        <p class="px-4 text-caption text-ink-muted">LLM calls only, &ge;5 per pair, least-proven first &mdash; a cheap model that fails often hides nothing here.</p>
+        <table class="w-full text-left text-sm border-separate border-spacing-0" aria-label="Model reliability per agent">
+          <thead class="bg-surface-inset text-ink-muted text-micro font-bold uppercase tracking-widest">
+            <tr>
+              <th scope="col" class="p-3 border-b border-hairline">Agent</th>
+              <th scope="col" class="p-3 border-b border-hairline">Model</th>
+              <th scope="col" class="p-3 border-b border-hairline text-right">LLM calls</th>
+              <th scope="col" class="p-3 border-b border-hairline text-right">Success</th>
+              <th scope="col" class="p-3 border-b border-hairline text-right">Runs w/ failure</th>
+            </tr>
+          </thead>
+          <tbody id="obsInsightsReliabilityBody" class="divide-y divide-hairline text-ink"></tbody>
+        </table>
+        <p id="obsInsightsReliabilityEmpty" class="p-6 text-center text-sm text-ink-muted hidden">Not enough model calls in the last 24 h.</p>
+      </div>
+    </div>
+
     <!-- Per-agent rollup (last hour) -->
     <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest overflow-x-auto">
       <h2 class="px-4 pt-3 text-sm font-bold text-ink">Agents (last hour)</h2>

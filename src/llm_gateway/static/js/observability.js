@@ -61,6 +61,9 @@
     agentDetails: new Map(), // run_id -> { steps, handoffs } (cleared on manual refresh)
     agentDetailsPending: new Set(),
     wfExpandedGroups: new Set(), // expanded waterfall groups: runId|kind|target|firstSeq
+    agentInsights: null,        // last /agent-insights payload
+    agentAnomalies: {},         // run_id -> anomaly findings
+    runComparisons: new Map(),  // run_id -> compare payload
   };
 
   const store = {
@@ -2388,6 +2391,13 @@
       case "alerts-refresh": refreshAlertCenter(); loadAlertRules(); break;
       case "agents-refresh": refreshAgentIntelligence({ force: true }); break;
       case "agent-run-toggle": toggleAgentRunDetail(btn.dataset.run); break;
+      case "insight-show-run": {
+        const rid = String(btn.dataset.run || "");
+        if (rid && !state.agentRunsExpanded.has(rid)) toggleAgentRunDetail(rid);
+        const row = document.querySelector('#obsAgentRunsBody [data-action="agent-run-toggle"][data-run="' + rid + '"]');
+        if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+        break;
+      }
       case "wf-toggle-group": toggleWfGroup(btn.dataset.group); break;
       case "alert-ack": ackAlertIncident(btn.dataset.id); break;
       case "alert-detail": toggleAlertDetail(btn.dataset.id); break;
@@ -3517,15 +3527,19 @@
       const status = val("fAgentsStatus") || "all";
       const agentQ = agent ? "&agent=" + encodeURIComponent(agent) : "";
       const statusQ = status && status !== "all" ? "&status=" + encodeURIComponent(status) : "";
-      const [summary, runs] = await Promise.all([
+      const [summary, runs, insights] = await Promise.all([
         agentsGet("/admin/observability/agents/summary"),
         agentsGet("/admin/observability/agent-runs?limit=50" + agentQ + statusQ),
+        agentsGet("/admin/observability/agent-insights?hours=24").catch(() => null),
       ]);
       renderAgentSummary(summary || {});
       state.agentRuns = Array.isArray(runs.runs) ? runs.runs : [];
       state.agentRunsLoaded = true;
+      state.agentInsights = insights || null;
+      state.agentAnomalies = (insights && insights.anomalies) || {};
       setAgentsAvailable(true);
       renderAgentRuns();
+      renderInsights(insights);
       const updated = $("obsAgentsUpdated");
       if (updated) updated.textContent = "updated " + (window.formatTime ? window.formatTime(new Date().toISOString()) : new Date().toLocaleTimeString());
     } catch (err) {
@@ -3598,7 +3612,25 @@
         td(fmtInt(run.requests), "text-right tabular-nums"),
         el("td", { cls: "px-3 py-2 text-right tabular-nums " + (errors > 0 ? "text-down font-semibold" : ""), text: fmtInt(run.errors) }),
         td(`${fmtInt(run.tokens_in)} / ${fmtInt(run.tokens_out)}`, "text-right font-mono text-xs tabular-nums"),
-        td(isNum(run.cost_usd) ? "$" + run.cost_usd.toFixed(4) : DASH, "text-right font-mono text-xs tabular-nums text-ok"),
+        (() => {
+          const tdEl = td(isNum(run.cost_usd) ? "$" + run.cost_usd.toFixed(4) : DASH, "text-right font-mono text-xs tabular-nums text-ok");
+          const flags = state.agentAnomalies[String(run.run_id)] || [];
+          if (flags.length) {
+            tdEl.classList.remove("text-right");
+            tdEl.classList.add("text-right", "whitespace-nowrap");
+            const chips = el("div", { cls: "flex flex-wrap gap-1 justify-end mt-0.5" });
+            for (const a of flags.slice(0, 3)) {
+              chips.appendChild(el("button", {
+                type: "button",
+                cls: "inline-flex items-center rounded-control bg-warn/15 text-warn border border-warn/25 px-1.5 py-0.5 text-micro font-semibold cursor-help",
+                text: anomalyLabel(a.type),
+                attrs: { title: a.note || "", "data-action": "noop" },
+              }));
+            }
+            tdEl.appendChild(chips);
+          }
+          return tdEl;
+        })(),
       ]);
       nodes.push(tr);
       if (expanded) {
@@ -3614,6 +3646,98 @@
 
   function cssSafeId(s) {
     return String(s).replace(/[^A-Za-z0-9_-]/g, "_");
+  }
+
+  const ANOMALY_LABELS = { loop: "loop", error_burst: "error burst", stuck: "stalled", cost_spike: "cost spike" };
+  function anomalyLabel(type) {
+    return ANOMALY_LABELS[String(type)] || String(type || "anomaly");
+  }
+
+  function renderInsights(data) {
+    const wrap = $("obsInsightsWrap");
+    if (!wrap) return;
+    wrap.classList.toggle("hidden", !data);
+    if (!data) return;
+    const lb = data.leaderboards || {};
+    const win = $("obsInsightsWindow");
+    if (win) win.textContent = "policy-detected, last " + (lb.window_h || 24) + " h";
+
+    // --- anomaly chips -----------------------------------------------------
+    const box = $("obsInsightsAnomalies");
+    const empty = $("obsInsightsAnomaliesEmpty");
+    const found = [];
+    const anomalies = data.anomalies || {};
+    for (const runId of Object.keys(anomalies)) {
+      for (const a of anomalies[runId] || []) found.push({ runId, a });
+    }
+    found.sort((x, y) => String(y.runId).localeCompare(String(x.runId)));
+    if (box) {
+      box.replaceChildren(...found.slice(0, 30).map(({ runId, a }) => el("button", {
+        type: "button",
+        cls: "inline-flex items-center gap-1.5 rounded-control border border-warn/25 bg-warn/10 px-2 py-1 text-caption text-warn hover:bg-warn/20 transition-colors",
+        attrs: { "data-action": "insight-show-run", "data-run": String(runId), title: a.note || "" },
+      }, [
+        el("span", { cls: "font-bold", text: anomalyLabel(a.type) }),
+        el("span", { cls: "font-mono text-micro text-ink-muted", text: String(runId).slice(0, 8) + "\u2026" }),
+        el("span", { cls: "text-micro text-ink-muted", text: a.target ? String(a.target).slice(0, 24) : "" }),
+      ])));
+    }
+    if (empty) empty.classList.toggle("hidden", found.length > 0);
+
+    // --- tool leaderboard ----------------------------------------------------
+    const toolsBody = $("obsInsightsToolsBody");
+    const tools = Array.isArray(lb.tools) ? lb.tools : [];
+    if (toolsBody) {
+      toolsBody.replaceChildren(...tools.map((t) => el("tr", null, [
+        el("td", { cls: "px-3 py-2", }, [
+          el("span", { cls: "font-medium text-ink", text: t.tool || DASH }),
+          el("span", { cls: "ml-1.5 rounded-control border border-hairline px-1.5 py-0.5 text-micro uppercase text-ink-muted" , text: t.kind || "" }),
+        ]),
+        td(fmtInt(t.calls), "text-right tabular-nums"),
+        td(isNum(t.share_pct) ? t.share_pct + "%" : DASH, "text-right tabular-nums text-ink-muted"),
+        td(isNum(t.success_rate) ? (100 * t.success_rate).toFixed(1) + "%" : DASH,
+           "text-right tabular-nums " + (isNum(t.success_rate) && t.success_rate < 0.9 ? "text-down font-semibold" : "")),
+        td(isNum(t.p50_ms) ? Math.round(t.p50_ms) + " / " + Math.round(t.p95_ms || 0) + " ms" : DASH, "text-right font-mono text-xs tabular-nums"),
+        td(t.top_error ? String(t.top_error).replace(/_/g, " ") : DASH, "text-caption text-ink-muted"),
+      ])));
+    }
+    const toolsEmpty = $("obsInsightsToolsEmpty");
+    if (toolsEmpty) toolsEmpty.classList.toggle("hidden", tools.length > 0);
+
+    // --- spend by agent ------------------------------------------------------
+    const spendBody = $("obsInsightsSpendBody");
+    const spend = Array.isArray(lb.spend_by_agent) ? lb.spend_by_agent : [];
+    const totals = lb.totals || {};
+    const note = $("obsInsightsSpendNote");
+    if (note) note.textContent = `${fmtInt(totals.runs)} runs · $${Number(totals.cost_usd || 0).toFixed(4)} total · $${Number(totals.wasted_spend_usd || 0).toFixed(4)} wasted on failed runs`;
+    if (spendBody) {
+      spendBody.replaceChildren(...spend.map((s) => el("tr", null, [
+        td(s.key || DASH, "font-medium"),
+        td("$" + Number(s.cost_usd || 0).toFixed(4), "text-right tabular-nums text-ok"),
+        td(fmtInt(s.runs), "text-right tabular-nums"),
+        td(s.cost_per_completed_run_usd != null ? "$" + Number(s.cost_per_completed_run_usd).toFixed(4) : DASH, "text-right tabular-nums"),
+        td(Number(s.wasted_spend_usd) > 0 ? "$" + Number(s.wasted_spend_usd).toFixed(4) : DASH,
+           "text-right tabular-nums " + (Number(s.wasted_spend_usd) > 0 ? "text-down" : "")),
+      ])));
+    }
+    const spendEmpty = $("obsInsightsSpendEmpty");
+    if (spendEmpty) spendEmpty.classList.toggle("hidden", spend.length > 0);
+
+    // --- model reliability ----------------------------------------------------
+    const relBody = $("obsInsightsReliabilityBody");
+    const rel = Array.isArray(lb.model_reliability) ? lb.model_reliability : [];
+    if (relBody) {
+      relBody.replaceChildren(...rel.map((r) => el("tr", null, [
+        td(r.agent || DASH, "font-medium"),
+        td(r.model || DASH, "font-mono text-xs"),
+        td(fmtInt(r.llm_calls), "text-right tabular-nums text-ink-muted"),
+        td(isNum(r.success_rate) ? (100 * r.success_rate).toFixed(1) + "%" : DASH,
+           "text-right tabular-nums " + (isNum(r.success_rate) && r.success_rate < 0.9 ? "text-down font-semibold" : "")),
+        td(fmtInt(r.runs_with_failure), "text-right tabular-nums"),
+      ])));
+    }
+    const relEmpty = $("obsInsightsReliabilityEmpty");
+    if (relEmpty) relEmpty.classList.toggle("hidden", rel.length > 0);
   }
 
   function toggleWfGroup(groupKey) {
@@ -3677,6 +3801,31 @@
     if (!container) return;
     const id = String(runId);
     container.replaceChildren(buildAgentDetail(run, state.agentDetails.get(id)));
+    // Baseline comparison chips (this run vs the agent's trailing median).
+    const slot = el("div", { cls: "flex flex-wrap items-center gap-1.5 text-micro" });
+    const detailEl = container.firstElementChild;
+    if (detailEl) detailEl.insertBefore(slot, detailEl.firstChild);
+    const fill = (cmp) => {
+      slot.replaceChildren();
+      if (!cmp) return;
+      const specs = [["dur", cmp.duration], ["cost", cmp.cost], ["tokens", cmp.tokens]];
+      for (const [label, c] of specs) {
+        if (!c || !c.comparable) {
+          if (c && !c.comparable) slot.appendChild(el("span", { cls: "rounded-control border border-hairline px-1.5 py-0.5 text-ink-muted", text: label + ": n/a", attrs: { title: "not enough history for this agent (needs \u226520 runs)" } }));
+          continue;
+        }
+        const hot = c.ratio >= 2;
+        slot.appendChild(el("span", {
+          cls: "rounded-control border px-1.5 py-0.5 font-semibold " + (hot ? "border-warn/25 bg-warn/10 text-warn" : "border-hairline text-ink-muted"),
+          text: `${label} \u00d7${c.ratio}`,
+          attrs: { title: `${c.ratio}x the agent's median ${label} (p50 ${c.baseline_p50}, n=${c.n} runs/21d)` },
+        }));
+      }
+    };
+    if (state.runComparisons.has(id)) { fill(state.runComparisons.get(id)); return; }
+    agentsGet("/admin/observability/agent-runs/" + encodeURIComponent(id) + "/compare")
+      .then((cmp) => { state.runComparisons.set(id, cmp); if (document.body.contains(container)) fill(cmp); })
+      .catch(() => state.runComparisons.set(id, null));
   }
 
   function buildAgentDetail(run, detail) {

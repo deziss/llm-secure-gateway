@@ -1298,3 +1298,24 @@ async def agents_summary(hours: int = 1, user=Depends(require_manager)) -> dict:
     from .agents import agents_summary as _summary
 
     return await _summary(hours=max(1, min(hours, 168)))
+
+
+@router.get("/agent-insights")
+async def agent_insights(hours: int = 24, user=Depends(require_manager)) -> dict:
+    """Leaderboards + run anomalies for the Agent Intelligence tab."""
+    from .insights import detect_recent_anomalies, leaderboards
+
+    lb = await leaderboards(hours=hours)
+    anomalies = await detect_recent_anomalies(hours=min(max(hours, 1), 24))
+    return {"leaderboards": lb, "anomalies": anomalies}
+
+
+@router.get("/agent-runs/{run_id}/compare")
+async def agent_run_compare(run_id: str, user=Depends(require_manager)) -> dict:
+    """This run vs the agent's trailing baselines (robust p50, log-space)."""
+    from .insights import compare_run
+
+    data = await compare_run(run_id[:64])
+    if data is None:
+        raise HTTPException(status_code=404, detail="Unknown run")
+    return data

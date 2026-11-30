@@ -217,6 +217,26 @@ or in any OpenAI-compatible client add `"user": "my-app-session-1"` to the reque
 Runs stop being "active" after 5 minutes without new steps; the status is derived when
 the list is read, so idle runs never look stuck.
 
+### Agent Insights: baselines, anomalies, leaderboards
+
+The **Insights** block on the Agents tab interprets runs instead of just listing them
+(`GET /admin/observability/agent-insights`, all bounded queries over `agent_steps`):
+
+- **Anomalies** — four policy detectors over stored steps: repeated-step loops, error
+  bursts, stalled runs (idle gap vs the run's own median step gap) and cost spikes
+  (≥5x the agent's median run cost). Chips link straight to the run's waterfall, and each
+  expanded run shows `dur / cost / tokens` ratios against the agent's trailing baseline
+  (`GET /admin/observability/agent-runs/{id}/compare`; robust log-space median ± MAD,
+  needs ≥20 runs of history or it stays silent).
+- **Alerts** — the same detectors raise synthetic alert rules (`agent_loop`,
+  `agent_error_burst`, `agent_stuck`, `agent_cost_spike`) on every poll tick; incidents
+  open and auto-resolve through the normal alerts pipeline. Set
+  `AGENT_ANOMALY_ALERTS=false` to disable just this source.
+- **Leaderboards** — tool/MCP reliability ordered by Wilson lower bound (a tool that
+  succeeded 19/20 outranks one that got lucky 1/1), spend per agent with cost per
+  *completed* run and wasted spend on failed runs, and model reliability per agent.
+  Every board states its minimum sample; below it, no ranking is shown.
+
 ## Prometheus `/metrics`
 
 `GET /metrics` on the gateway port (8000 in the container; 6130 on the default host mapping)

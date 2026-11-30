@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### 🔍 Agent intelligence: baselines, anomaly surfacing, leaderboards
+
+Agent runs were shown but never interpreted — a runaway loop, a stalled poll or
+a 20x cost spike looked identical to a normal run unless you diffed rows by
+hand. The Agents tab now answers "is this run weird?" on its own.
+
+- New `observability.insights` module: robust per-agent baselines (log-space
+  median ± 1.4826·MAD, min n=20 runs over ≤21 days, no opinion below that) plus
+  four policy detectors over stored steps — repeated-step **loops** (counters,
+  not thresholds), **error bursts**, **stalled** runs (idle gap vs the run's own
+  median step gap) and **cost spikes** (≥5x the agent's median run cost).
+- Detectors feed the alerts engine as synthetic rules (`agent_loop`,
+  `agent_error_burst`, `agent_stuck`, `agent_cost_spike`) on every poll tick —
+  findings open incidents through the normal webhook/cooldown path and
+  auto-resolve when the anomaly clears. Disable with
+  `AGENT_ANOMALY_ALERTS=false`.
+- New APIs: `GET /admin/observability/agent-insights` (anomalies + leaderboards
+  for the window) and `GET /admin/observability/agent-runs/{id}/compare`
+  (this run's duration/cost/tokens vs the agent's trailing baseline).
+- Agents tab gains an **Insights** section: clickable anomaly chips (jump
+  straight to the run's waterfall), a tool/MCP leaderboard (Wilson lower-bound
+  ordering, so 19/20 successes outranks a lucky 1/1), spend-by-agent with cost
+  per *completed* run and wasted spend on failed runs, and a model-reliability
+  board with explicit minimum-sample rules. Expanded run rows now show
+  `dur ×N / cost ×N / tokens ×N` chips against the agent median, hot ones in
+  warning colour.
+
 ### 🎨 Agent Runs waterfall: colour per step kind + grouped repeats
 
 The step waterfall drew every bar in the same amber (tool reused the warning

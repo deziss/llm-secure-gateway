@@ -194,8 +194,70 @@ def _add_gpu_samples(g: dict, now: float, host: str = "") -> None:
         _series.add("gpu_ecc_dbe", tgt, float(ecc), now)
 
 
+# Synthetic rule ids for agent-run anomaly incidents (see observability.insights).
+AGENT_ANOMALY_RULES = {
+    "agent_loop": ("Agent step loop", "warning"),
+    "agent_error_burst": ("Agent run error burst", "warning"),
+    "agent_stuck": ("Agent run stalled", "warning"),
+    "agent_cost_spike": ("Agent run cost spike", "warning"),
+}
+
+
+async def agent_run_findings() -> list[Finding]:
+    """Run the anomaly detectors and turn hits into Findings.
+
+    Each (rule, run) episode stays open while the anomaly keeps being detected
+    in recent runs; when a run leaves the anomaly set (or the window), a
+    resolve finding closes the incident. The engine never sees these metric
+    names in the series, so there is no double evaluation.
+    """
+    from ..observability.insights import detect_recent_anomalies
+
+    anomalies = await detect_recent_anomalies(hours=6)
+    type_to_rule = {
+        "loop": "agent_loop", "error_burst": "agent_error_burst",
+        "stuck": "agent_stuck", "cost_spike": "agent_cost_spike",
+    }
+    findings: list[Finding] = []
+    live_keys: set[tuple[str, str]] = set()
+    for run_id, items in anomalies.items():
+        for a in items:
+            rule_id = type_to_rule.get(a.get("type"))
+            if not rule_id:
+                continue
+            name, sev = AGENT_ANOMALY_RULES[rule_id]
+            target = f"{run_id}:{a.get('kind') or a.get('type')}"
+            live_keys.add((rule_id, target))
+            findings.append(Finding(
+                rule_id=rule_id, rule_name=name, metric="agent_run",
+                target=target, severity=sev,
+                value=float(a.get("count") or a.get("ratio") or a.get("idle_s") or 1),
+                threshold=float(a.get("seq") or 0), comparator=">=",
+                summary=f"{name}: run {run_id} — {a.get('note', a.get('type'))}",
+                detail=dict(a),
+            ))
+    # Close episodes for runs that stopped being anomalous.
+    async with get_session_context() as session:
+        open_rows = (await session.execute(
+            select(AlertIncident).where(
+                AlertIncident.state == "firing",
+                AlertIncident.rule_id.in_(tuple(AGENT_ANOMALY_RULES.keys())))
+        )).scalars().all()
+    for inc in open_rows:
+        if (inc.rule_id, inc.target) not in live_keys:
+            name, sev = AGENT_ANOMALY_RULES[inc.rule_id]
+            findings.append(Finding(
+                rule_id=inc.rule_id, rule_name=name, metric="agent_run",
+                target=inc.target, severity=sev, value=0.0, threshold=0.0,
+                comparator=">=", summary=f"{name}: {inc.target} no longer anomaly, auto-resolved",
+                resolve=True, detail={"reason": "cleared"},
+            ))
+    return findings
+
+
 async def alert_tick() -> dict:
     """One engine tick: collect -> evaluate -> persist/notify. Never raises."""
+    import os
     import time as _t
 
     now = _t.time()
@@ -205,6 +267,11 @@ async def alert_tick() -> dict:
         from .engine import run_alert_tick
 
         findings = await run_alert_tick(_series, now, open_firing=firing)
+        if (os.getenv("AGENT_ANOMALY_ALERTS") or "true").strip().lower() not in ("0", "false", "no", "off"):
+            try:
+                findings += await agent_run_findings()
+            except Exception as e:  # insights must never break the tick
+                logger.debug("alerts: agent anomaly detection skipped: %s", e)
         return await apply_findings(findings)
     except Exception:
         logger.exception("alerts: tick failed")
