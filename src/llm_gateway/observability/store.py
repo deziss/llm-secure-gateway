@@ -19,7 +19,7 @@ import statistics
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 WINDOW_S = 60
@@ -28,6 +28,8 @@ TTFT_SAMPLES_PER_BUCKET = 64
 IDLE_EVICT_S = 120           # a key with nothing in flight and no writes for this long is dropped
 MAX_MODELS_PER_SERVER = 200  # model names are client-supplied; overflow shares the "other" key
 OVERFLOW_MODEL = "other"
+MINUTE_ROLLUP_RETENTION_S = 3600   # keep fully-persisted minute-buckets in memory this long
+ROLLUP_INFLIGHT_TTL_S = 300        # a flush that neither confirmed nor released in this long is retried
 
 Key = tuple[str, str, str]  # (server, server_type, model)
 
@@ -129,6 +131,10 @@ class LiveStats:
         self._lock = threading.Lock()
         self._keys: dict[Key, _KeyState] = {}
         self._minute_buckets: dict[tuple[datetime, str, str], _MinuteBucket] = {}
+        # Counters already confirmed in model_telemetry_rollups, per bucket key,
+        # and keys whose flush is in-flight (not yet confirmed/released).
+        self._rollup_stored: dict[tuple[datetime, str, str], dict] = {}
+        self._rollup_inflight: dict[tuple[datetime, str, str], float] = {}
 
     # ------------------------------------------------------------------ helpers
     def now(self) -> float:
@@ -443,16 +449,132 @@ class LiveStats:
             })
         return out
 
-    def drain_minute_rollups(self) -> list[dict]:
+    # -------------------------------------------------------- rollup durability
+    #
+    # Persistence is at-least-once: a flush snapshot ("take") stays in memory
+    # and re-counts toward later flushes until the DB commit is confirmed
+    # ("confirm"). Before this, drain() cleared the buckets *before* the write,
+    # so every failed write (aborted txn, unmigrated schema, DB down, container
+    # killed mid-flush) silently destroyed that minute's telemetry forever.
+    _ROLLUP_COUNT_FIELDS = (
+        "requests", "errors", "prompt_tokens", "completion_tokens",
+        "total_tokens", "delta_events", "ttft_count", "decode_n", "itl_count",
+        "samples_count", "server_scrape_count", "prefix_hit_count",
+        "spec_accept_count", "waiting_sum", "generating_sum",
+        "server_running_sum", "server_waiting_sum",
+    )
+    _ROLLUP_SUM_FIELDS = (
+        "ttft_sum_ms", "decode_tps_sum", "itl_sum_ms", "duration_sum_ms",
+        "server_rps_sum", "server_tok_s_sum", "kv_cache_pct_sum",
+        "prefix_hit_pct_sum", "spec_accept_pct_sum",
+    )
+
+    def take_minute_rollups(self) -> list[dict]:
+        """Snapshot counters not yet confirmed in the DB and mark them in-flight.
+
+        Only pending deltas (accumulated minus already-confirmed) are
+        returned; keys currently in-flight by another flush are skipped so
+        concurrent flushes never double-send the same counters. A snapshot
+        MUST be followed by confirm_minute_rollups() on commit success or
+        release_minute_rollups() on failure.
+        """
+        now = time.time()
         with self._lock:
-            buckets = list(self._minute_buckets.values())
+            self._rollup_inflight = {
+                k: t for k, t in self._rollup_inflight.items() if now - t < ROLLUP_INFLIGHT_TTL_S
+            }
+            out = []
+            for key, b in self._minute_buckets.items():
+                if key in self._rollup_inflight:
+                    continue
+                pending = self._pending_locked(b)
+                if pending is None:
+                    continue
+                self._rollup_inflight[key] = now
+                out.append(pending)
+            return out
+
+    def confirm_minute_rollups(self, rollups: list[dict]) -> None:
+        """Confirm a taken snapshot is committed: credit it to stored counters."""
+        now = time.time()
+        with self._lock:
+            for r in rollups:
+                key = (r["bucket_time"], r["server"], r["model"])
+                self._rollup_inflight.pop(key, None)
+                stored = self._rollup_stored.setdefault(key, {})
+                for f in self._ROLLUP_COUNT_FIELDS:
+                    stored[f] = stored.get(f, 0) + r[f]
+                for f in self._ROLLUP_SUM_FIELDS:
+                    stored[f] = stored.get(f, 0.0) + r[f]
+            self._evict_minute_rollups_locked()
+
+    def release_minute_rollups(self, rollups: list[dict]) -> None:
+        """Release a snapshot whose DB write failed; its counters stay pending."""
+        with self._lock:
+            for r in rollups:
+                self._rollup_inflight.pop((r["bucket_time"], r["server"], r["model"]), None)
+
+    def drain_minute_rollups(self) -> list[dict]:
+        """DEPRECATED: non-destructive snapshot of pending counters.
+
+        Formerly cleared the in-memory buckets, destroying data whenever the
+        following DB write failed. Use take/confirm/release for flushes and
+        clear_minute_rollups() in tests that need the old reset semantics.
+        """
+        with self._lock:
+            out = []
+            for b in self._minute_buckets.values():
+                pending = self._pending_locked(b)
+                if pending is not None:
+                    out.append(pending)
+            return out
+
+    def clear_minute_rollups(self) -> None:
+        """Drop every in-memory minute bucket (test isolation helper)."""
+        with self._lock:
             self._minute_buckets.clear()
-        return self._format_minute_rollups(buckets)
+            self._rollup_stored.clear()
+            self._rollup_inflight.clear()
 
     def get_minute_rollups(self) -> list[dict]:
+        """Whole-minute snapshots (all accumulated counters), non-destructive."""
         with self._lock:
             buckets = list(self._minute_buckets.values())
         return self._format_minute_rollups(buckets)
+
+    def _pending_locked(self, b: _MinuteBucket) -> Optional[dict]:
+        """Formatted bucket minus already-confirmed counters, or None if empty."""
+        full = self._format_minute_rollups([b])[0]
+        stored = self._rollup_stored.get((b.bucket_time, b.server, b.model))
+        if not stored:
+            pending = full
+        else:
+            pending = dict(full)
+            for f in self._ROLLUP_COUNT_FIELDS:
+                pending[f] = max(0, full[f] - int(stored.get(f, 0)))
+            for f in self._ROLLUP_SUM_FIELDS:
+                pending[f] = max(0.0, full[f] - stored.get(f, 0.0))
+            # p50/p90 describe the whole-minute sample set, not the delta; the
+            # DB keeps the most recent value via COALESCE (approximation).
+            if not pending["requests"] and not pending["errors"] and not pending["total_tokens"] \
+                    and not pending["ttft_count"] and not pending["samples_count"] \
+                    and not pending["server_scrape_count"] and not pending["itl_count"]:
+                return None
+        return pending
+
+    def _evict_minute_rollups_locked(self) -> None:
+        """Bound memory: drop fully-persisted buckets once they age out."""
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+        cutoff = now_dt - timedelta(seconds=MINUTE_ROLLUP_RETENTION_S)
+        stale = []
+        for key, b in self._minute_buckets.items():
+            if key[0] >= cutoff or key in self._rollup_inflight:
+                continue
+            if self._pending_locked(b) is None:
+                stale.append(key)
+        for key in stale:
+            del self._minute_buckets[key]
+            self._rollup_stored.pop(key, None)
 
     def get_1s_history(
         self,

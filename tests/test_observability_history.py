@@ -32,9 +32,9 @@ def _now() -> datetime:
 
 @pytest.fixture(autouse=True)
 def clean_live_store():
-    store_mod.get_live_stats().drain_minute_rollups()
+    store_mod.get_live_stats().clear_minute_rollups()
     yield
-    store_mod.get_live_stats().drain_minute_rollups()
+    store_mod.get_live_stats().clear_minute_rollups()
 
 
 @pytest.fixture
@@ -143,10 +143,11 @@ def test_livestats_minute_bucket_accumulation():
     assert r["server_rps_sum"] == pytest.approx(1.5)
     assert r["kv_cache_pct_sum"] == pytest.approx(45.0)
 
-    # Destructive drain clears in-memory minute buckets
+    # At-least-once drain: the snapshot is non-destructive and repeatable —
+    # counters are only considered persisted after a confirmed DB flush.
     drained = st.drain_minute_rollups()
     assert len(drained) == 1
-    assert st.drain_minute_rollups() == []
+    assert st.drain_minute_rollups() == drained
 
 
 # --------------------------------------------------------------------------- #
@@ -235,6 +236,61 @@ async def test_flush_telemetry_rollups_upsert_and_prune(db_session: AsyncSession
     all_rows = (await db_session.execute(select(ModelTelemetryRollup))).scalars().all()
     assert len(all_rows) == 1
     assert all_rows[0].server == "srv-upsert"
+
+
+@pytest.mark.asyncio
+async def test_flush_failure_does_not_lose_rollups(db_session: AsyncSession, monkeypatch):
+    """Prod regression: a failed DB write used to destroy the drained minute.
+
+    The flush pipeline is at-least-once: on failure the counters must be
+    released (retried by the next flush), not discarded.
+    """
+    store = LiveStats()
+    monkeypatch.setattr(store_mod, "get_live_stats", lambda: store)
+    monkeypatch.setattr(store_mod, "_LIVE", store)
+
+    key = ("srv-fail", "vllm", "qwen3.8")
+    now_dt = datetime(2026, 11, 5, 13, 0, 5)
+    store.dispatch(key, now=now_dt)
+    store.finish(
+        key,
+        was_generating=False,
+        success=True,
+        output_tokens=10,
+        prompt_tokens=10,
+        total_tokens=20,
+        now=now_dt,
+    )
+
+    # Simulate the prod failure: every statement blows up (missing column et al.)
+    async def _boom(*a, **kw):
+        raise RuntimeError("column model_telemetry_rollups.prefix_hit_pct_sum does not exist")
+
+    monkeypatch.setattr(db_session, "execute", _boom)
+    with pytest.raises(RuntimeError):
+        await poller.flush_telemetry_rollups(db_session)
+
+    # Data survives: a second failed flush sees the same pending counters...
+    with pytest.raises(RuntimeError):
+        await poller.flush_telemetry_rollups(db_session)
+
+    # ...and once the DB heals, they land exactly once.
+    monkeypatch.undo()
+    monkeypatch.setattr(store_mod, "get_live_stats", lambda: store)
+    monkeypatch.setattr(store_mod, "_LIVE", store)
+    count = await poller.flush_telemetry_rollups(db_session)
+    assert count == 1
+
+    db_session.expire_all()
+    rows = (await db_session.execute(
+        select(ModelTelemetryRollup).where(ModelTelemetryRollup.server == "srv-fail")
+    )).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].requests == 1
+    assert rows[0].total_tokens == 20
+
+    # Confirmed: nothing left pending.
+    assert store.take_minute_rollups() == []
 
 
 # --------------------------------------------------------------------------- #

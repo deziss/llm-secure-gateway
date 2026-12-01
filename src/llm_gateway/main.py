@@ -138,6 +138,13 @@ async def lifespan(app: FastAPI):
         for t in (poll_task, integ_task, ret_task, rot_task, pv_task):
             if t is not None:
                 t.cancel()
+        # Persist the last in-memory telemetry minutes before the process dies,
+        # so a redeploy/restart doesn't discard the current minute's data.
+        try:
+            from .observability.collect.poller import flush_telemetry_rollups
+            await asyncio.wait_for(flush_telemetry_rollups(), timeout=5)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("telemetry rollup shutdown flush skipped: %s", exc)
         if lic_task is not None:
             lic_task.cancel()
         try:

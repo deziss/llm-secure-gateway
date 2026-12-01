@@ -433,6 +433,7 @@ def revision() -> int:
 # Telemetry Rollups Persistence & Pruning
 # --------------------------------------------------------------------------- #
 _last_prune = 0.0
+_last_rollup_flush_warn = 0.0
 
 
 def record_poll_metrics() -> None:
@@ -509,10 +510,17 @@ def _get_insert_stmt(session: AsyncSession, model_cls):
 
 
 async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
-    """Flush in-memory minute rollups from LiveStats into model_telemetry_rollups table."""
+    """Flush pending minute rollups from LiveStats into model_telemetry_rollups.
+
+    At-least-once: counters stay in memory until the commit is confirmed
+    (LiveStats.take/confirm/release), so a failed write — aborted transaction,
+    unmigrated schema, DB down, container killed — is retried by the next
+    flush instead of silently destroying that minute's telemetry.
+    """
     from ..store import get_live_stats
 
-    rollups = get_live_stats().drain_minute_rollups()
+    stats = get_live_stats()
+    rollups = stats.take_minute_rollups()
     if not rollups:
         return 0
 
@@ -561,13 +569,21 @@ async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
         await sess.commit()
         return count
 
-    if session is not None:
-        return await _do_flush(session)
-    else:
-        from ...database import get_session_context
+    try:
+        if session is not None:
+            n = await _do_flush(session)
+        else:
+            from ...database import get_session_context
 
-        async with get_session_context() as sess:
-            return await _do_flush(sess)
+            async with get_session_context() as sess:
+                n = await _do_flush(sess)
+    except BaseException:
+        # Includes CancelledError (e.g. app shutdown mid-flush): release the
+        # take so the counters are retried, never silently stranded in-flight.
+        stats.release_minute_rollups(rollups)
+        raise
+    stats.confirm_minute_rollups(rollups)
+    return n
 
 
 async def prune_old_telemetry_rollups(session: AsyncSession | None = None, days: int = 30) -> int:
@@ -677,7 +693,7 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
 
     ``gpu_fast`` just means the GPU cadence is faster than the model-server one;
     the tail is the same work either way."""
-    global _last_prune
+    global _last_prune, _last_rollup_flush_warn
     try:
         await publish_replica()
     except asyncio.CancelledError:
@@ -689,7 +705,15 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        logger.debug("observability: rollup flush skipped: %s", e)
+        # Rollups are retried by the next flush (at-least-once), but persistent
+        # failures mean the dashboard's telemetry cards stay empty — surface it
+        # instead of hiding it at debug like the old data-destroying pipeline did.
+        if _clock() - _last_rollup_flush_warn > 300:
+            _last_rollup_flush_warn = _clock()
+            logger.warning(
+                "observability: rollup flush failed (telemetry cards may be empty; "
+                "data is retried until it lands): %s", e,
+            )
     try:
         # License-gated separately from collection: alert_center alone can be off.
         if _capability("alert_center"):

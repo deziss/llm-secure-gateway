@@ -57,7 +57,7 @@ Since v0.15.0, the gateway stores multi-scale historical telemetry for every mod
 
 ### Rollup & Persistence Lifecycle
 1. **In-Memory Ring Buffering**: Every request, token increment, and latency measurement updates `LiveStats` and appends to an in-memory `_MinuteBucket` keyed by `(server, model, minute)`.
-2. **Atomic PostgreSQL UPSERT**: On each background poll tick (`poller.py`), minute rollups are drained and flushed to the `model_telemetry_rollup` table using an atomic `ON CONFLICT (server, model, bucket_time) DO UPDATE` query.
+2. **At-Least-Once PostgreSQL UPSERT**: On each background poll tick (`poller.py`), pending minute-rollup counters are snapshotted (`take` → `confirm` on commit success, `release` on failure) and flushed to the `model_telemetry_rollup` table using an atomic `ON CONFLICT (server, model, bucket_time) DO UPDATE` query. Counters stay in memory until the commit is confirmed, so a failed write (DB down, aborted transaction, unmigrated schema, container restart) is retried by the next flush instead of discarding that minute. A best-effort flush also runs on graceful shutdown so a redeploy doesn't lose the current minute. Since v0.24.5 — earlier builds cleared the in-memory buckets *before* the write, permanently losing a minute's telemetry on every flush failure (empty "1h" telemetry charts after a DB error or rebuild).
 3. **Automated Pruning**: Telemetry records older than 30 days are automatically pruned during the flush cycle.
 4. **Adaptive Downsampling**: The `GET /admin/observability/history` endpoint downsamples timeseries data into 24-48 clean buckets depending on the requested timeframe (1-minute buckets for 1h, 10-minute buckets for 6h, 15-minute buckets for 12h, 30-minute/1-hour buckets for 24h).
 
