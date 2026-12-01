@@ -108,3 +108,66 @@ async def test_summary_empty_database(session):
     assert out["security"]["audit_enabled"] is False
     assert out["headline"]["requests"] == 0 and out["headline"]["error_rate"] == 0.0
     assert out["traffic_24h"]["hourly"] and all(b["requests"] == 0 for b in out["traffic_24h"]["hourly"])
+
+
+# ---- per-card endpoints (independent refresh cadences) -------------------
+
+async def test_overview_payload_shape(session):
+    from llm_gateway.routers.dashboard import dashboard_overview
+
+    await _seed(session)
+    service = AsyncMock()
+    service.get_setting = AsyncMock(return_value="true")
+    out = await dashboard_overview(session=session, service=service, user=None, range="7d")
+
+    assert out["range"] == "7d"
+    assert out["uptime_seconds"] >= 0
+    assert out["month_cost_usd"] == 9.0
+    assert "requests" in out["headline"]
+    assert out["cache"]["entries"] == 1
+    assert out["backends"][0]["name"] == "b1"
+    # The slow aggregates live on their own endpoints.
+    assert "spend" not in out and "top_models" not in out and "traffic_24h" not in out
+
+
+async def test_spend_and_top_models_endpoints(session):
+    from llm_gateway.routers.dashboard import dashboard_spend, dashboard_top_models
+
+    await _seed(session)
+    spend = await dashboard_spend(session=session, user=None)
+    assert len(spend["daily"]) == 14 and spend["today"]["cost_usd"] == 9.0
+
+    models = (await dashboard_top_models(session=session, user=None))["top_models"]
+    assert models[0]["model"] == "llama3"
+
+
+async def test_per_card_cache_control_headers(session):
+    """Card endpoints carry per-card freshness so a shared/proxy cache and the
+    browser SWR layer agree with the client's refresh cadence."""
+    from fastapi import Request, Response
+
+    from llm_gateway.routers import dashboard
+
+    def fake_request(headers=None):
+        scope = {"type": "http", "method": "GET", "path": "/", "headers":
+                 [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]}
+        return Request(scope)
+
+    await _seed(session)
+
+    payload = await dashboard._spend(session, dashboard._now())
+    req, resp = fake_request(), Response()
+    assert dashboard._cache_headers(payload, resp, req, dashboard._CACHE_CTRL_DAILY) is None
+    assert resp.headers["Cache-Control"] == dashboard._CACHE_CTRL_DAILY
+
+    # 304 path keeps the same Cache-Control.
+    etag = resp.headers["ETag"]
+    req2, resp2 = fake_request({"if-none-match": etag}), Response()
+    cached = dashboard._cache_headers(payload, resp2, req2, dashboard._CACHE_CTRL_MODELS)
+    assert cached is not None and cached.status_code == 304
+    assert cached.headers["Cache-Control"] == dashboard._CACHE_CTRL_MODELS
+
+    # Default stays the short dashboard control.
+    req3, resp3 = fake_request(), Response()
+    dashboard._cache_headers({"x": 1}, resp3, req3)
+    assert resp3.headers["Cache-Control"] == dashboard._CACHE_CTRL

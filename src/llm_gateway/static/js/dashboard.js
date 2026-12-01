@@ -206,6 +206,7 @@
       // withCredentials so the session cookie rides along on same-origin SSE.
       es = new EventSource("/admin/metrics/stream", { withCredentials: true });
       transportMode = "sse";
+      syncDots();
       es.onmessage = (e) => {
         esErrors = 0;
         try { renderStats(JSON.parse(e.data)); } catch (err) { /* ignore malformed frame */ }
@@ -214,6 +215,7 @@
         esErrors++;
         if (es) { es.close(); es = null; }
         transportMode = "off";
+        syncDots();
         if (esErrors >= 2) {
           usePoll = true; // proxy buffers the stream / connection cap reached
           transportMode = "poll";
@@ -230,22 +232,43 @@
     }
   }
 
+  // Header dots breathe while a transport is actually carrying data.
+  function syncDots() {
+    const W = DCW();
+    const on = transportMode !== "off" && (!W || W.prefs.live.enabled !== false);
+    const live = $("liveDot");
+    const edge = $("edgeDot");
+    if (live) live.classList.toggle("dash-dot-on", on);
+    if (edge) edge.classList.toggle("dash-dot-on", on);
+  }
+
   function closeTransport() {
     if (es) { es.close(); es = null; }
     transportMode = "off";
+    syncDots();
   }
 
   // A slow scheduler task keeps transport decisions aligned with Live/pause
-  // state; SSE pushes arrive on their own.
+  // state; SSE pushes arrive on their own. In poll-fallback mode the same
+  // task fetches /metrics/live, so honour the user's Live cadence there.
   function setupTransport(W) {
     W.scheduler.add(async () => {
       if (W.prefs.live.enabled === false) { closeTransport(); return; }
       if (usePoll && transportMode !== "poll") { usePoll = false; esErrors = 0; } // give SSE another chance
+      if (transportMode === "poll") { await pollLive().catch(() => {}); syncDots(); return; }
       if (transportMode === "off" || (transportMode === "sse" && (!es || es.readyState === 2))) {
         openTransport();
         if (!ipRows.size) await pollLive().catch(() => {});
       }
-    }, 30000, { firstDelayMs: 100, backoff: true });
+    }, () => (transportMode === "poll" || usePoll ? Math.max(10, W.prefs.live.everySeconds || 30) : 30) * 1000,
+       { firstDelayMs: 100, backoff: true });
+
+    // The Live control pauses the scheduler before this task can notice, so
+    // open/close the transport the moment the preference flips.
+    document.addEventListener("dash:livechange", (ev) => {
+      if (ev.detail && ev.detail.enabled) openTransport();
+      else closeTransport();
+    });
 
     // First load + occasional richer snapshot (backend/model counts when
     // Mission Control is enabled; the live endpoint omits them).
@@ -373,11 +396,8 @@
     }
   };
 
-  // dashboard-summary.js hands us the summary payload; the timeline needs the
-  // dedicated traffic endpoint, so piggyback a (cheap, cached) tick.
-  window.dashRenderSecondary = function () {
-    return window.dashTick24h();
-  };
+  // dashboard-summary.js schedules dashTick24h on its own cadence; the
+  // legacy whole-page hook is gone with the per-card refresh loop.
 
   // ── Theme: rebuild charts so colours follow tokens ────────────────────
   document.addEventListener("dash:themerebuild", () => {

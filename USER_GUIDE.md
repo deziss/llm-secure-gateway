@@ -17,6 +17,18 @@ The gateway provides a full web interface for administration.
 
 Once logged in, you will receive a JWT token stored in an HTTP-only cookie, allowing you to access all `/admin` API routes either through the UI or directly via scripts.
 
+### Dashboard Refresh Cadences
+
+Each dashboard card refreshes on its own clock instead of the whole page reloading every 30 seconds:
+
+- **Live Traffic / Edge connectivity** stream over SSE every second (pause or slow them with the **Live** control).
+- **Key metrics** (headline, alerts, cache, security, health) refresh every 30s by default; minimum 10s.
+- **Telemetry timeline** refreshes every 2 min; minimum 1 min.
+- **Top models** refreshes every 10 min; minimum 5 min.
+- **Spend trajectory** refreshes daily by default (minimum 1h) and is served from a long-duration cache — historical days never change.
+
+Pick any of these rates (never faster than the card's minimum) under **Customise → Refresh rate**.
+
 ### Programmatic Admin Login
 
 If you are scripting admin actions, you can retrieve an access token via the API:

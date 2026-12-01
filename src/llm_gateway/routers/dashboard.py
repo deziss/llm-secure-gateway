@@ -35,6 +35,10 @@ RANGE_HOURS = {"1h": 1, "24h": 24, "7d": 168, "30d": 720}
 
 # Admin JSON is per-user session data: never cache it in a shared proxy.
 _CACHE_CTRL = "private, max-age=10, stale-while-revalidate=45"
+# Long-duration aggregates: the client refreshes them daily, so a longer
+# private freshness window (plus a generous stale window) is safe and cheap.
+_CACHE_CTRL_DAILY = "private, max-age=3600, stale-while-revalidate=86400"
+_CACHE_CTRL_MODELS = "private, max-age=300, stale-while-revalidate=3600"
 
 
 def _now() -> datetime:
@@ -45,7 +49,8 @@ def _iso(dt):
     return dt.isoformat() + "Z" if dt else None
 
 
-def _cache_headers(payload: dict, response: Optional[Response], request: Optional[Request]):
+def _cache_headers(payload: dict, response: Optional[Response], request: Optional[Request],
+                   cache_ctrl: str = _CACHE_CTRL):
     """Attach ETag + Cache-Control; return a 304 Response when the client's
     ETag still matches. ``request``/``response`` are None when the endpoint
     functions are called directly from tests, in which case the plain dict is
@@ -54,9 +59,9 @@ def _cache_headers(payload: dict, response: Optional[Response], request: Optiona
         return None
     etag = '"' + hashlib.sha1(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24] + '"'
     response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = _CACHE_CTRL
+    response.headers["Cache-Control"] = cache_ctrl
     if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": _CACHE_CTRL})
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_ctrl})
     return None
 
 
@@ -417,6 +422,74 @@ async def dashboard_traffic_24h(
     return cached if cached is not None else payload
 
 
+async def _overview_payload(session: AsyncSession, service: ConfigService, now: datetime, range_key: str) -> dict:
+    """Everything the dashboard polls at its fast cadence, minus the slow
+    spend / top-models / 24h-traffic aggregates (those have their own
+    endpoints so each card can refresh on its own schedule)."""
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    month_cost = (await session.execute(
+        select(func.coalesce(func.sum(SpendRecord.cost_usd), 0.0))
+        .where(SpendRecord.created_at >= month_start)
+    )).scalar()
+    return {
+        "generated_at": _iso(now),
+        "uptime_seconds": int(time.monotonic() - _PROCESS_START),
+        "range": range_key,
+        "headline": await _headline(session, now, range_key),
+        "month_cost_usd": round(float(month_cost or 0.0), 6),
+        "alerts": await _alerts(session, now, month_start),
+        "cache": await _cache(session, now),
+        "security": await _security(session, service, now),
+        "backends": await _backends(session),
+    }
+
+
+@router.get("/overview")
+async def dashboard_overview(
+    request: Request = None,
+    response: Response = None,
+    range: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+    service: ConfigService = Depends(get_config_service),
+    user=Depends(require_manager),
+):
+    """Fast-cadence cards: KPI headline, alerts, cache, security, backends."""
+    range_key = range if range in RANGE_HOURS else "24h"
+    now = _now()
+    payload = await _overview_payload(session, service, now, range_key)
+    cached = _cache_headers(payload, response, request)
+    return cached if cached is not None else payload
+
+
+@router.get("/spend")
+async def dashboard_spend(
+    request: Request = None,
+    response: Response = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+):
+    """14-day spend trajectory. Daily-bucketed data, so the client refreshes
+    it about once a day; Cache-Control reflects that."""
+    payload = await _spend(session, _now())
+    cached = _cache_headers(payload, response, request, _CACHE_CTRL_DAILY)
+    return cached if cached is not None else payload
+
+
+@router.get("/top-models")
+async def dashboard_top_models(
+    request: Request = None,
+    response: Response = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+):
+    """Top-5 models by request count this month."""
+    now = _now()
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    payload = {"top_models": await _top_models(session, month_start)}
+    cached = _cache_headers(payload, response, request, _CACHE_CTRL_MODELS)
+    return cached if cached is not None else payload
+
+
 @router.get("/summary")
 async def dashboard_summary(
     request: Request = None,
@@ -426,6 +499,8 @@ async def dashboard_summary(
     service: ConfigService = Depends(get_config_service),
     user=Depends(require_manager),
 ):
+    """Full payload in one shot. Kept for compatibility; the dashboard now
+    polls /overview, /spend and /top-models separately per-card."""
     range_key = range if range in RANGE_HOURS else "24h"
     now = _now()
     spend = await _spend(session, now)

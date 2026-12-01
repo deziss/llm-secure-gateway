@@ -391,6 +391,57 @@
   html.dash-compact .dash-kpi-grid { gap: 0.625rem; }
   html.dash-compact #dashSummary { gap: 0.625rem; }
   html.dash-compact .dash-kpi-grid p[id^="stat-"] { font-size: 1.35rem; line-height: 1.75rem; }
+
+  /* Per-card refresh feedback. Each card now refreshes on its own cadence,
+     so the "data arrived" moment belongs to the card, not the page: a slow,
+     single flash of accent tint (exponential ease-out, ~800 ms) plus a live
+     dot that breathes while a stream is connected. */
+  .dash-card,
+  .dash-kpi-grid > div { position: relative; transition: border-color 0.25s cubic-bezier(0.16, 1, 0.3, 1); }
+  .dash-card::after,
+  .dash-kpi-grid > div::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: rgb(var(--accent) / 0.07);
+    opacity: 0;
+  }
+  .dash-card.dash-fresh::after,
+  .dash-kpi-grid > div.dash-fresh::after { animation: dash-fresh 0.8s cubic-bezier(0.16, 1, 0.3, 1); }
+  @keyframes dash-fresh {
+    0% { opacity: 1; }
+    100% { opacity: 0; }
+  }
+
+  /* Live indicator: dim while paused, breathing while streaming. */
+  .dash-dot {
+    display: inline-block;
+    width: 0.4rem;
+    height: 0.4rem;
+    border-radius: 9999px;
+    background: rgb(var(--ink-muted) / 0.5);
+    flex: none;
+  }
+  .dash-dot.dash-dot-on {
+    background: rgb(var(--accent));
+    animation: dash-pulse 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  @keyframes dash-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgb(var(--accent) / 0.35); }
+    50% { box-shadow: 0 0 0 4px rgb(var(--accent) / 0); }
+  }
+
+  /* First-paint entrance, toggled by the Customise "animations" preference.
+     Only runs on initial load (class is added once by JS). */
+  html.dash-anim [data-widget].dash-enter {
+    animation: dash-fade-in 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  @keyframes dash-fade-in {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: none; }
+  }
 }
 
 @layer utilities {

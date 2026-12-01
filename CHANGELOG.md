@@ -1,3 +1,31 @@
+## [0.24.2] - 2026-12-01
+
+### ⚡ Changed: The dashboard refreshes card by card, on schedules you control
+
+Every 30 seconds the whole dashboard re-fetched one fat `/summary` payload and
+repainted all ten cards — including a 14-day spend chart that only changes once a
+day, while the "live" traffic chart waited on the same clock. The page now has no
+shared refresh at all: **each card owns its data, its cache and its cadence**, and
+each has a floor it refuses to go faster than.
+
+- **Split endpoints.** `GET /admin/dashboard/summary` became three endpoints with
+  per-card HTTP caching: `/overview` (headline, alerts, cache, security, health —
+  `max-age=10`), `/spend` (daily rollups — `max-age=3600`, served from a
+  long-duration browser cache; historical days never change) and `/top-models`
+  (`max-age=300`). `/summary` still works for API consumers.
+- **Live actually means live.** The metrics SSE stream pushes every second instead
+  of every three, and the Live Traffic panel says so. In poll-fallback mode the
+  poll follows your Live setting rather than a fixed 30s.
+- **Per-card cadences, user-tunable down to a floor.** Customise → *Refresh rate*:
+  Key metrics ≥10s (default 30s), Telemetry timeline ≥1 min (default 2 min), Top
+  models ≥5 min (default 10 min), Spend ≥1h (default 24h). Hidden cards don't
+  fetch; another tab's fresh fetch repaints only the matching card.
+- **Motion belongs to the card that changed.** A ~0.8s single-shot accent tint
+  marks genuinely fresh data (never cache repaints), one breathing dot marks a
+  connected stream, cards get a one-time entrance — all behind the animations
+  preference and the OS reduced-motion setting. Density and spacing tightened:
+  ~20% less chrome per card, chart heights trimmed.
+
 ## [0.24.1] - 2026-12-01
 
 ### 🪪 Fixed: License tab entitlements now tell the truth about your plan

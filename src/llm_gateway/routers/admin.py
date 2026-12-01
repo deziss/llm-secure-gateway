@@ -120,7 +120,9 @@ async def stream_metrics(
 ) -> StreamingResponse:
     """Server-Sent Events stream for dashboard metrics.
 
-    Pushes JSON metrics every 3 seconds. The client uses EventSource
+    Pushes JSON metrics every second (the Live Traffic card is specced to
+    update once per second). Everything in the payload is in-process state,
+    so the per-second cost is negligible. The client uses EventSource
     instead of polling, saving ~90% of HTTP overhead.
 
     The session above is the one FastAPI already created for the
@@ -149,7 +151,7 @@ async def stream_metrics(
                 "circuits": get_circuit_breaker().get_status(),
             }
             yield f"data: {json.dumps(data)}\n\n"
-            await asyncio.sleep(3)
+            await asyncio.sleep(1)
 
     return StreamingResponse(
         event_generator(),

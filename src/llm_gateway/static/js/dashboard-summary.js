@@ -117,7 +117,9 @@
     else { node.dataset.v = String(to); node.textContent = format(Number(to) || 0); }
   }
 
-  function renderKpis(spend, headline) {
+  // The KPI grid is fed by two cadences: the headline numbers ride the fast
+  // /overview poll, the money/tokens numbers ride the daily /spend poll.
+  function renderSpendKpis(spend) {
     const m = spend.month, t = spend.today, prev = spend.prev_month_to_date;
     setText("stat-spend-month", money(m.cost_usd));
     setText("stat-spend-today", money(t.cost_usd));
@@ -142,39 +144,39 @@
     if (inBar) inBar.style.width = total ? (t.input_tokens / total) * 100 + "%" : "0%";
     if (outBar) outBar.style.width = total ? (t.output_tokens / total) * 100 + "%" : "0%";
     setText("stat-requests-today", `${integer.format(t.requests)} request${t.requests === 1 ? "" : "s"}`);
+  }
 
+  function renderHeadlineKpis(headline) {
     // Range-scoped headline KPIs (requests / errors+rate / TTFT percentiles).
-    if (headline) {
-      const rangeLabel = (RANGES.find((r) => r.id === (headline.range || prefs.timeRange)) || RANGES[1]).label;
-      setNum("stat-req-range", headline.requests, integer.format);
-      setText("stat-req-range-label", "Requests · last " + rangeLabel);
-      const rd = $("stat-req-delta");
-      if (rd) {
-        if (headline.requests_delta_pct != null) {
-          const up = headline.requests_delta_pct >= 0;
-          rd.textContent = `${up ? "▲" : "▼"} ${Math.abs(headline.requests_delta_pct)}% vs prev ${rangeLabel}`;
-          rd.className = "text-micro font-medium flex items-center gap-1 tabular-nums " + (up ? "text-ok" : "text-warn");
-        } else {
-          rd.textContent = "";
-        }
+    if (!headline) return;
+    const rangeLabel = (RANGES.find((r) => r.id === (headline.range || prefs.timeRange)) || RANGES[1]).label;
+    setNum("stat-req-range", headline.requests, integer.format);
+    setText("stat-req-range-label", "Requests · last " + rangeLabel);
+    const rd = $("stat-req-delta");
+    if (rd) {
+      if (headline.requests_delta_pct != null) {
+        const up = headline.requests_delta_pct >= 0;
+        rd.textContent = `${up ? "▲" : "▼"} ${Math.abs(headline.requests_delta_pct)}% vs prev ${rangeLabel}`;
+        rd.className = "text-micro font-medium flex items-center gap-1 tabular-nums " + (up ? "text-ok" : "text-warn");
+      } else {
+        rd.textContent = "";
       }
-
-      setText("stat-error-rate", headline.requests ? pct(headline.error_rate) : "—");
-      const er = $("stat-error-rate");
-      if (er) {
-        const bad = (headline.error_rate || 0) >= 0.05;
-        er.textContent = headline.requests ? pct(headline.error_rate) : "—";
-        er.classList.toggle("text-down", bad);
-        er.classList.toggle("text-ink", !bad);
-      }
-      setText("stat-error-detail", `${integer.format(headline.errors)} of ${integer.format(headline.requests)} ${rangeLabel}`);
-
-      const p90 = $("stat-p90-ttft");
-      if (p90) p90.textContent = headline.ttft_p90_ms != null ? integer.format(Math.round(headline.ttft_p90_ms)) : "—";
-      const p50 = headline.ttft_p50_ms != null ? integer.format(Math.round(headline.ttft_p50_ms)) + " ms" : "—";
-      const avg = headline.avg_ttft_ms != null ? integer.format(Math.round(headline.avg_ttft_ms)) + " ms" : "—";
-      setText("stat-ttft-detail", "p50 ~" + p50 + " · avg " + avg);
     }
+
+    const er = $("stat-error-rate");
+    if (er) {
+      const bad = (headline.error_rate || 0) >= 0.05;
+      er.textContent = headline.requests ? pct(headline.error_rate) : "—";
+      er.classList.toggle("text-down", bad);
+      er.classList.toggle("text-ink", !bad);
+    }
+    setText("stat-error-detail", `${integer.format(headline.errors)} of ${integer.format(headline.requests)} ${rangeLabel}`);
+
+    const p90 = $("stat-p90-ttft");
+    if (p90) p90.textContent = headline.ttft_p90_ms != null ? integer.format(Math.round(headline.ttft_p90_ms)) : "—";
+    const p50 = headline.ttft_p50_ms != null ? integer.format(Math.round(headline.ttft_p50_ms)) + " ms" : "—";
+    const avg = headline.avg_ttft_ms != null ? integer.format(Math.round(headline.avg_ttft_ms)) + " ms" : "—";
+    setText("stat-ttft-detail", "p50 ~" + p50 + " · avg " + avg);
   }
 
   // ── Spend chart ───────────────────────────────────────────────────────
@@ -219,7 +221,7 @@
   // Chart colours come from CSS tokens; rebuild when the theme flips.
   document.addEventListener("admin:themechange", () => {
     if (spendChart) { spendChart.destroy(); spendChart = null; }
-    if (lastData) requestAnimationFrame(() => renderSpendChart(lastData.spend.daily));
+    if (lastSpend) requestAnimationFrame(() => renderSpendChart(lastSpend.daily));
     document.dispatchEvent(new CustomEvent("dash:themerebuild"));
   });
 
@@ -341,16 +343,57 @@
     }));
   }
 
-  // ── Render-all ────────────────────────────────────────────────────────
-  let lastData = null;
-  function renderAll(d, opts) {
+  // ── Per-card state and paint helpers ──────────────────────────────────
+  // Each widget owns its data and its refresh clock; nothing repaints the
+  // whole page. /overview feeds the fast cards, /spend and /top-models the
+  // slow ones, traffic-24h lives in dashboard.js with its own task here.
+  let lastOverview = null;
+  let lastSpend = null;
+  const entered = new Set();
+
+  function widgetNode(id) { return document.querySelector('[data-widget="' + id + '"]'); }
+  function widgetVisible(id) {
+    const w = prefs.widgets[id];
+    return !w || w.visible !== false;
+  }
+
+  // One-shot accent tint when genuinely fresh (not cached, not stale) data
+  // lands on a card. ~800 ms, single shot — the card already transitioned.
+  function flash(id) {
+    if (prefs.animations === false || DC.reducedMotion()) return;
+    const node = widgetNode(id);
+    if (!node || !widgetVisible(id)) return;
+    // The KPI row is a bare grid: flash its tiles, not the grid itself.
+    const targets = id === "kpi" ? Array.from(node.children) : [node];
+    targets.forEach((t) => {
+      t.classList.remove("dash-fresh");
+      void t.offsetWidth; // restart the animation
+      t.classList.add("dash-fresh");
+      setTimeout(() => t.classList.remove("dash-fresh"), 900);
+    });
+  }
+
+  // First-paint entrance per card, once per page life, honouring prefs and
+  // the OS reduced-motion setting. Content updates never re-animate.
+  function enteredCard(id) {
+    if (entered.has(id)) return;
+    entered.add(id);
+    if (prefs.animations === false || DC.reducedMotion()) return;
+    const node = widgetNode(id);
+    if (!node) return;
+    document.documentElement.classList.add("dash-anim");
+    node.classList.add("dash-enter");
+    setTimeout(() => node.classList.remove("dash-enter"), 700);
+  }
+
+  const OVERVIEW_CARDS = ["kpi", "alerts", "cache", "security", "health"];
+
+  function renderOverview(d, opts) {
     opts = opts || {};
-    const first = !lastData;
-    lastData = d;
-    try { renderKpis(d.spend, d.headline); } catch (e) { console.debug("headline render", e); }
-    renderSpendChart(d.spend.daily);
-    renderTopModels(d.top_models);
-    renderAlerts(d.alerts);
+    const first = !lastOverview;
+    lastOverview = d;
+    try { renderHeadlineKpis(d.headline); } catch (e) { console.debug("headline render", e); }
+    try { renderAlerts(d.alerts); } catch (e) { console.debug("alerts render", e); }
     renderCache(d.cache);
     renderSecurity(d.security);
     renderBackends(d.backends);
@@ -362,12 +405,39 @@
       announceOnce("Dashboard data loaded" + (opts.fromCache ? " from cache; refreshing." : "."));
       document.querySelectorAll("[data-dash-skeleton]").forEach((n) => DC.skeletonOff(n));
     }
-    if (typeof window.dashRenderSecondary === "function") {
-      try { window.dashRenderSecondary(d); } catch (e) { console.debug("secondary render", e); }
-    }
+    OVERVIEW_CARDS.forEach((id) => {
+      enteredCard(id);
+      if (!first && !opts.fromCache && !opts.stale) flash(id);
+    });
   }
 
-  // ── Load loop (single scheduler for the whole page) ───────────────────
+  function renderSpendData(d, opts) {
+    opts = opts || {};
+    const first = !lastSpend;
+    lastSpend = d;
+    try { renderSpendKpis(d); } catch (e) { console.debug("spend render", e); }
+    renderSpendChart(d.daily);
+    markUpdated(!!opts.stale);
+    enteredCard("spend");
+    if (first) DC.skeletonOff(widgetNode("spend"));
+    else if (!opts.fromCache && !opts.stale) flash("spend");
+  }
+
+  function renderModelsData(rows, opts) {
+    opts = opts || {};
+    renderTopModels(rows || []);
+    markUpdated(!!opts.stale);
+    enteredCard("models");
+    if (opts.first) DC.skeletonOff(widgetNode("models"));
+    else if (!opts.fromCache && !opts.stale) flash("models");
+  }
+
+  // ── Load loop: one task per card, each with its own cadence floor ────
+  const OVERVIEW_DEF = { minSec: 10, defaultSec: 30, options: [10, 30, 60, 300] };
+  const TRAFFIC24H_DEF = { minSec: 60, defaultSec: 120, options: [60, 120, 300, 900] };
+  const MODELS_DEF = { minSec: 300, defaultSec: 600, options: [300, 600, 3600] };
+  const SPEND_DEF = { minSec: 3600, defaultSec: 86400, options: [3600, 21600, 86400] };
+
   const scheduler = DC.makeScheduler();
   window.DashWidgets = {
     scheduler, prefs, ranges: RANGES,
@@ -375,40 +445,96 @@
     setUpdated, markUpdated, announce: announceOnce,
   };
 
-  const summaryUrl = () => "/admin/dashboard/summary?range=" + encodeURIComponent(prefs.timeRange);
+  const overviewUrl = () => "/admin/dashboard/overview?range=" + encodeURIComponent(prefs.timeRange);
+  let modelsFirstPaint = true;
 
-  async function loadSummary() {
-    DC.skeletonOn($("dashSummary"), 250);
+  async function loadOverview(opts) {
+    opts = opts || {};
+    if (!lastOverview) DC.skeletonOn(widgetNode("kpi"), 250);
     try {
-      const r = await DC.swr(summaryUrl(), { ttlMs: 15000, user: USER });
+      const r = await DC.swr(overviewUrl(), { ttlMs: opts.force ? 0 : 15000, user: USER });
       if (!r) return;
-      renderAll(r.data, { fromCache: r.fromCache, stale: !!r.stale });
-      DC.skeletonOff($("dashSummary"));
+      renderOverview(r.data, { fromCache: r.fromCache, stale: !!r.stale });
+      DC.skeletonOff(widgetNode("kpi"));
     } catch (e) {
       if (e && e.message === "session") return;
       setUpdated(true);
       const node = $("dashUpdated");
-      if (node) node.textContent = "Couldn't refresh summary. Retrying with backoff.";
+      if (node) node.textContent = "Couldn't refresh the dashboard. Retrying with backoff.";
       throw e; // let the scheduler's backoff see the failure
     }
   }
 
-  scheduler.add(() => loadSummary(), () => Math.max(10, prefs.live.everySeconds) * 1000, {
+  async function loadSpend(opts) {
+    opts = opts || {};
+    // Spend data feeds both the trajectory card and the KPI money tiles.
+    if (!widgetVisible("spend") && !widgetVisible("kpi")) return;
+    if (!lastSpend) DC.skeletonOn(widgetNode("spend"), 250);
+    try {
+      // Long-duration cache: the persisted daily-spend record paints the card
+      // instantly on load and only revalidates at the chosen cadence (the
+      // server caps it to a day anyway via Cache-Control).
+      const cad = Math.min(DC.cadence(prefs, "spend", SPEND_DEF), 12 * 3600);
+      const r = await DC.swr("/admin/dashboard/spend", { ttlMs: opts.force ? 0 : cad * 1000, user: USER });
+      if (!r) return;
+      renderSpendData(r.data, { fromCache: r.fromCache, stale: !!r.stale });
+    } catch (e) {
+      if (e && e.message === "session") return;
+      console.debug("spend refresh deferred:", e);
+      throw e;
+    }
+  }
+
+  async function loadModels(opts) {
+    opts = opts || {};
+    if (!widgetVisible("models")) return;
+    if (modelsFirstPaint) DC.skeletonOn(widgetNode("models"), 250);
+    try {
+      const cad = Math.min(DC.cadence(prefs, "models", MODELS_DEF), 3600);
+      const r = await DC.swr("/admin/dashboard/top-models", { ttlMs: opts.force ? 0 : cad * 1000, user: USER });
+      if (!r) return;
+      const first = modelsFirstPaint;
+      modelsFirstPaint = false;
+      renderModelsData(r.data.top_models, { first, fromCache: r.fromCache, stale: !!r.stale });
+    } catch (e) {
+      if (e && e.message === "session") return;
+      console.debug("top-models refresh deferred:", e);
+      throw e;
+    }
+  }
+
+  scheduler.add(() => loadOverview(), () => DC.cadence(prefs, "kpi", OVERVIEW_DEF) * 1000, {
     firstDelayMs: 50, backoff: true,
   });
-  // Below-the-fold charts refresh slowly; the 24h widget runs in dashboard.js.
-  scheduler.add(() => (window.dashTick24h ? window.dashTick24h() : Promise.resolve()), 120000, {
-    firstDelayMs: 1500, backoff: true,
+  scheduler.add(() => loadSpend(), () => DC.cadence(prefs, "spend", SPEND_DEF) * 1000, {
+    firstDelayMs: 120, backoff: true,
   });
+  scheduler.add(() => loadModels(), () => DC.cadence(prefs, "models", MODELS_DEF) * 1000, {
+    firstDelayMs: 250, backoff: true,
+  });
+  // 24h telemetry timeline: its renderer lives in dashboard.js (chart code).
+  // Each tick is a deliberate refresh, so bypass the short swr TTL.
+  scheduler.add(() => (widgetVisible("traffic24h") && window.dashTick24h) ? window.dashTick24h({ force: true }) : Promise.resolve(),
+    () => DC.cadence(prefs, "traffic24h", TRAFFIC24H_DEF) * 1000, {
+      firstDelayMs: 1500, backoff: true,
+    });
   scheduler.setLive(prefs.live.enabled !== false);
   scheduler.start();
 
-  // Cross-tab: another tab fetched fresh summary data → paint from cache now.
+  // Cross-tab: another tab fetched fresh data for one of these cards →
+  // repaint just that card from cache.
   if (DC.broadcast) {
     DC.broadcast.onmessage = (ev) => {
-      if (ev.data && ev.data.invalidate && ev.data.invalidate.indexOf("/admin/dashboard/summary") === 0) {
-        const rec = DC.cacheGet(ev.data.invalidate);
-        if (rec && (rec.user || null) === (USER || null)) renderAll(rec.data, { fromCache: true });
+      const key = ev.data && ev.data.invalidate;
+      if (!key || key.indexOf("/admin/dashboard/") !== 0) return;
+      const rec = DC.cacheGet(key);
+      if (!rec || (rec.user || null) !== (USER || null)) return;
+      if (key.indexOf("/admin/dashboard/overview") === 0) renderOverview(rec.data, { fromCache: true });
+      else if (key === "/admin/dashboard/spend") renderSpendData(rec.data, { fromCache: true });
+      else if (key === "/admin/dashboard/top-models") {
+        const first = modelsFirstPaint;
+        modelsFirstPaint = false;
+        renderModelsData(rec.data.top_models, { first, fromCache: true });
       }
     };
   }
@@ -443,7 +569,12 @@
         isStale = false;
         lastUpdate = null;
         setUpdated();
-        loadSummary();
+        lastOverview = null; // force cards to repaint even if fetch fails
+        lastSpend = null;
+        modelsFirstPaint = true;
+        loadOverview({ force: true });
+        loadSpend({ force: true });
+        loadModels({ force: true });
         if (window.dashTick24h) window.dashTick24h({ force: true });
         announceOnce("Time range changed to " + r.label + ".");
       });
@@ -460,7 +591,7 @@
     const sel = document.createElement("select");
     sel.className = "rounded-control border border-hairline bg-surface-inset px-1.5 py-1 text-micro font-semibold text-ink";
     sel.setAttribute("aria-label", "Auto-refresh frequency (pause control for live updates)");
-    [{ v: "off", label: "Off" }, { v: "30", label: "30s" }, { v: "60", label: "1m" }, { v: "300", label: "5m" }]
+    [{ v: "off", label: "Off" }, { v: "30", label: "30s" }, { v: "60", label: "1m" }, { v: "300", label: "5m" }, { v: "900", label: "15m" }]
       .forEach((o) => {
         const op = document.createElement("option");
         op.value = o.v; op.textContent = o.label;
@@ -471,6 +602,7 @@
       if (sel.value === "off") { prefs.live.enabled = false; scheduler.setLive(false); }
       else { prefs.live.enabled = true; prefs.live.everySeconds = Number(sel.value); scheduler.setLive(true); }
       DC.savePrefs(prefs);
+      document.dispatchEvent(new CustomEvent("dash:livechange", { detail: { enabled: prefs.live.enabled } }));
       announceOnce(sel.value === "off" ? "Live updates paused." : "Live updates every " + sel.selectedOptions[0].textContent + ".");
     });
     wrap.append(sel);
@@ -480,9 +612,13 @@
   function applyDensity() {
     document.documentElement.classList.toggle("dash-compact", prefs.density === "compact");
   }
+  function applyAnim() {
+    document.documentElement.classList.toggle("dash-anim", prefs.animations !== false);
+  }
 
-  // ── Customise popover: widget visibility/order, density, animations ────
+  // ── Customise popover: widget visibility/order, cadence, density ──────
   const WIDGETS = [
+    { id: "kpi", title: "Key metrics" },
     { id: "traffic24h", title: "Telemetry timeline" },
     { id: "live", title: "Live traffic (15m)" },
     { id: "edge", title: "Edge connectivity" },
@@ -493,6 +629,19 @@
     { id: "security", title: "Security events" },
     { id: "health", title: "Server health" },
   ];
+  // Per-card refresh floors. A card may be set slower than its floor, never
+  // faster; "live" and "edge" stream over SSE and have no separate cadence.
+  const CADENCES = {
+    kpi: { def: OVERVIEW_DEF, note: "Headline, alerts, cache, security, health" },
+    traffic24h: { def: TRAFFIC24H_DEF, note: "24h telemetry timeline" },
+    models: { def: MODELS_DEF, note: "Top models list" },
+    spend: { def: SPEND_DEF, note: "Spend trend + money tiles (long-cached)" },
+  };
+  const CADENCE_LABELS = [
+    [10, "10s"], [30, "30s"], [60, "1m"], [300, "5m"], [900, "15m"],
+    [3600, "1h"], [21600, "6h"], [86400, "24h"],
+  ];
+  const cadenceLabel = (s) => (CADENCE_LABELS.find((l) => l[0] === s) || [s, s + "s"])[1];
 
   function widgetPref(id) {
     if (!prefs.widgets[id]) prefs.widgets[id] = { visible: true, order: WIDGETS.findIndex((w) => w.id === id) + 1 };
@@ -553,7 +702,7 @@
     const animBox = document.createElement("input");
     animBox.type = "checkbox";
     animBox.checked = prefs.animations !== false;
-    animBox.addEventListener("change", () => { prefs.animations = animBox.checked; DC.savePrefs(prefs); });
+    animBox.addEventListener("change", () => { prefs.animations = animBox.checked; DC.savePrefs(prefs); applyAnim(); });
     anim.append(animBox);
 
     // Widgets
@@ -571,11 +720,15 @@
     });
     wHead.append(reset);
 
-    const wList = el("ul", "space-y-0.5 max-h-64 overflow-y-auto custom-scrollbar pr-1");
+    const cadHead = el("div", "flex items-center justify-between border-t border-hairline pt-2.5");
+    cadHead.append(el("span", "text-xs font-semibold text-ink", "Refresh rate"),
+                   el("span", "text-micro text-ink-muted", "slower than the floor allowed"));
+
+    const wList = el("ul", "space-y-1 max-h-72 overflow-y-auto custom-scrollbar pr-1");
     const rows = [];
     WIDGETS.forEach((w) => {
       const p = widgetPref(w.id);
-      const li = el("li", "flex items-center gap-1.5 rounded-control px-1 py-0.5 hover:bg-surface-inset");
+      const li = el("li", "rounded-control px-1 py-0.5 hover:bg-surface-inset");
       const box = document.createElement("input");
       box.type = "checkbox";
       box.checked = p.visible !== false;
@@ -592,13 +745,36 @@
         b.addEventListener("click", () => moveWidget(w.id, dir));
         return b;
       };
-      li.append(box, label, mkBtn("chevron-up", "Move " + w.title + " up", -1), mkBtn("chevron-down", "Move " + w.title + " down", 1));
+      const main = el("div", "flex items-center gap-1.5");
+      main.append(box, label, mkBtn("chevron-up", "Move " + w.title + " up", -1), mkBtn("chevron-down", "Move " + w.title + " down", 1));
+      li.append(main);
+      const cad = CADENCES[w.id];
+      if (cad) {
+        const row = el("div", "flex items-center justify-between gap-2 pl-6 pb-0.5");
+        row.append(el("span", "text-micro text-ink-muted truncate", "Refresh"));
+        const cSel = document.createElement("select");
+        cSel.className = "rounded-control border border-hairline bg-surface-inset px-1.5 py-0.5 text-micro font-semibold text-ink";
+        cSel.setAttribute("aria-label", w.title + " refresh rate (minimum " + cadenceLabel(cad.def.minSec) + ")");
+        cad.def.options.forEach((s) => {
+          const op = document.createElement("option");
+          op.value = String(s);
+          op.textContent = "every " + cadenceLabel(s) + (s === cad.def.minSec ? " · min" : "");
+          if (s === DC.cadence(prefs, w.id, cad.def)) op.selected = true;
+          cSel.append(op);
+        });
+        cSel.addEventListener("change", () => {
+          DC.setCadence(prefs, w.id, Number(cSel.value));
+          announceOnce(w.title + " refreshes every " + cadenceLabel(Number(cSel.value)) + ".");
+        });
+        row.append(cSel);
+        li.append(row);
+      }
       wList.append(li);
       rows.push({ w, box });
     });
     syncCustomizeChecks = () => rows.forEach(({ w, box }) => { box.checked = widgetPref(w.id).visible !== false; });
 
-    panel.append(dens, anim, wHead, wList);
+    panel.append(dens, anim, wHead, cadHead, wList);
     details.append(summary, panel);
     host.append(details);
     if (window.lucide) window.lucide.createIcons();
@@ -608,5 +784,6 @@
   buildLiveControl();
   buildCustomize();
   applyDensity();
+  applyAnim();
   applyWidgetPrefs();
 })();

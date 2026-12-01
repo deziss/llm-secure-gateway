@@ -284,7 +284,7 @@
       base.density = stored.density === "compact" ? "compact" : "comfortable";
       if (stored.live && typeof stored.live === "object") {
         base.live.enabled = stored.live.enabled !== false;
-        base.live.everySeconds = [10, 15, 30, 60, 300].includes(Number(stored.live.everySeconds)) ? Number(stored.live.everySeconds) : 30;
+        base.live.everySeconds = [10, 15, 30, 60, 300, 900].includes(Number(stored.live.everySeconds)) ? Number(stored.live.everySeconds) : 30;
       }
       base.animations = stored.animations !== false;
       // Per-widget merge with unknown-key pruning happens in the widget layer.
@@ -347,12 +347,26 @@
 
   function prefs() { return prefsCache || loadPrefs(); }
 
+  // Per-widget refresh cadence. Cards register their own floor (minSec) and
+  // default; the stored preference only ever wins when it respects the floor.
+  function cadence(prefsObj, id, def) {
+    const w = prefsObj.widgets && prefsObj.widgets[id];
+    const v = Number(w && w.refreshSeconds);
+    if (Number.isFinite(v) && v >= def.minSec && (def.options || []).some((o) => o === v)) return v;
+    return def.defaultSec;
+  }
+  function setCadence(prefsObj, id, seconds) {
+    prefsObj.widgets = prefsObj.widgets || {};
+    prefsObj.widgets[id] = Object.assign({}, prefsObj.widgets[id], { refreshSeconds: Number(seconds) });
+    savePrefs(prefsObj);
+  }
+
   sweepOldSchema();
 
   window.DashCache = {
     SCHEMA, swr, cacheGet, cacheSet, clear: cacheClearData,
     makeScheduler, makeBackoff,
-    loadPrefs, savePrefs, prefsDefaults, prefs,
+    loadPrefs, savePrefs, prefsDefaults, prefs, cadence, setCadence,
     reducedMotion, countTo,
     skeletonOn, skeletonOff,
     broadcast,
