@@ -1,4 +1,76 @@
-## [Unreleased]
+## [0.23.0] - 2026-12-01
+
+### 🪪 Fixed: custom Licencia plan slugs no longer drop the gateway to Community
+
+Activating a paid key on a plan whose slug the gateway didn't literally recognise
+(`llm-secure-owner`, `enterprise-annual`, `pro-monthly`) blew up while reading the response —
+*after* Licencia had already approved the key. The bad payload was reported as a networking fault
+("could not reach the licensing server"), and the gateway settled on Community. Silent downgrade:
+the sale was valid, the seat was consumed, and the box ran on community quotas while pointing at
+the licensor.
+
+- Every plan slug now maps onto a tier before validation: `community`, `free`, `starter`, `hobby`
+  and an empty value → community; anything containing `enterprise`, `owner`, `unlimited`,
+  `internal` or `business` → enterprise; anything containing `pro` → pro; any other paid slug → pro.
+  Enterprise keywords are matched first, so `enterprise-annual` never resolves to pro.
+- Unknown slugs resolve upward to pro rather than collapsing to community, and their real
+  entitlements still come from the response's explicit `features` and `limits`, so a new plan needs
+  no gateway release — granular control stays on the licensing server.
+- A response that is merely *odd* also stops failing: a missing or `null` `entitlements` block,
+  `features`/`limits`/`metered` sent as anything but an object and `softLimits` as anything but a
+  list are coerced to empty rather than raising, and unrecognised fields in the payload are
+  explicitly ignored. A genuinely malformed body says so ("unexpected response payload") instead of
+  claiming the server was unreachable. The same normalisation runs when an offline lease is loaded
+  from disk, so a cached paid lease no longer fails to restore either.
+- Nothing to do on the box: the corrected tier appears on the next check-in, or at once from
+  **Settings → License & Subscription → Refresh** (`POST /admin/license/refresh`). **If a key is
+  reported `valid` while the gateway sits in Community — `is_community=true` with
+  `tier="community"` in `GET /admin/license/status` — and its Licencia plan slug is not literally
+  `community`, `pro` or `enterprise`, that key was affected.**
+
+### 🪪 Fixed: the hardware fingerprint survives container rebuilds
+
+A redeployed container gets a new hostname and a new MAC, so the fingerprint the license is bound
+to changed on every rebuild: the new install burned the only activation on a `maxActivations=1`
+license, came back Community, and left a stale seat checked out against a container that no longer
+existed. The fingerprint is now stable across rebuilds, resolved in this order:
+
+- `LICENCIA_HARDWARE_ID` environment variable — if set, it wins outright. This is how you pin a
+  fingerprint deliberately, e.g. to take a seat over from a machine that no longer exists.
+- The ID written to the database (`SystemSettings` key `LICENCIA_HARDWARE_ID`) on first start and
+  reused from then on, so any deployment whose database survives a redeploy keeps the same seat.
+- Hostname + MAC hash, as before — computed on a fresh install and then persisted, so the fallback
+  is what gets remembered.
+
+No manual step. An existing single-seat box adopts its current fingerprint once and keeps it from
+that point on; a box that has already burned its seat still needs the stale activation released in
+Licencia (or the new **Replace existing seat** option) once.
+
+### 🪪 Added: seat transfer from the Upgrade dialog ("Replace existing seat")
+
+Upgrading a running gateway to a paid key failed whenever the plan still carried a seat, and Licencia
+answered "max activations reached". The gateway threw that message away, and its rollback re-validated
+the *old* key with a second request: if that call hiccuped, the live license came back Community, and
+the useful reason was overwritten on the way to the UI. The Upgrade dialog now has a
+**Replace existing seat** checkbox.
+
+- With it ticked, the request goes to Licencia's `POST /api/v1/licenses/reactivate` instead of
+  `/validate`, which transfers the plan's existing seat to this gateway rather than asking for an
+  extra activation.
+- A `MAX_ACTIVATIONS_REACHED` refusal is reported exactly as the server said it: its message and
+  code in the `400` body's `detail`, the code again in the `X-License-Error-Code` response header,
+  and the gateway's current fingerprint alongside it — so it can be compared with the seat Licencia
+  has on file. Other server messages are passed through too, code and reason included.
+- On that error the dialog pre-ticks **Replace existing seat** and tells the operator to click
+  **Validate & Upgrade** again, making a retry two clicks; the checkbox ticks itself back off after
+  a successful upgrade.
+- A failed attempt no longer touches the running license: the previously validated key, tier,
+  entitlements and lease stay exactly as they were, no second request goes to Licencia, and the
+  rejection reason still surfaces — the dialog prints it from the `400` response
+  (`detail` + `X-License-Error-Code`), and from Community it also lands in `last_error` /
+  `last_error_code`.
+- **Note:** a failed attempt still clears the offline lease file on disk. The live license keeps
+  running, but it needs one successful online check-in before it can ride out an outage offline.
 
 ### 🧰 Added: `LICENCIA_COMMUNITY_UNLIMITED` for self-hosted boxes
 

@@ -15,6 +15,21 @@ Licensing is decided in one place, `src/llm_gateway/licensing/gate.py`, from the
 | `pro` | paid key validated online | every gate below on by default |
 | `enterprise` | paid key validated online | every gate on, seat quotas ignored |
 
+A plan slug the gateway has no enum member for no longer fails validation.
+`normalize_license_tier()` (`licensing/models.py`) maps a missing/empty value and `community`,
+`free`, `starter`, `hobby` to `community`; any slug containing `enterprise`, `owner`, `unlimited`,
+`internal` or `business` to `enterprise` (`enterprise-annual`, `llm-secure-owner`); and every other
+paid slug — `pro`, `pro-monthly`, or one the gateway has never heard of — to `pro`. Unknown fields
+in the response are ignored instead of failing validation (`extra="ignore"` on
+`LicenciaEntitlements` and `LicenciaValidateResponse`). Before this, an unrecognised slug raised a
+`ValidationError`, which the client reported as an "unexpected response payload" and the box
+silently ran as Community.
+
+Note the security edge: `enterprise` short-circuits both `capability()` and `is_feature_enabled()`
+before the `features` blob is read, so a slug containing `owner`, `enterprise`, `internal`,
+`unlimited` or `business` turns on **every** gated capability whatever the server sends in
+`features`. Plan naming on the Licencia side is security-relevant, not cosmetic.
+
 ## Capability gates
 
 | Capability | What it unlocks | Gated surfaces | Community behaviour |
@@ -72,12 +87,58 @@ proxying down.
 | `LICENCIA_API_KEY` | — | provider credential; without it the gateway never contacts the licensor |
 | `LICENCIA_LICENSE_KEY` | — | optional seed key; the Upgrade UI stores the key in the DB instead |
 | `LICENCIA_LEASE_FILE` | `/tmp/gateway_license_lease.json` | offline-lease cache path |
+| `LICENCIA_HARDWARE_ID` | — | pins the seat fingerprint, overriding the value in the DB (see below) |
 
 Activate from **Settings > License & Subscription > Upgrade plan**: the key is validated online
-strictly (no lease fallback), on success it is saved to `SystemSettings` and survives restarts, on
-failure the previous key and tier are restored. The seat is pinned to a SHA-256 fingerprint of
-`hostname:MAC`, shown in the dialog as *Hardware fingerprint for activation*. On shutdown the
-gateway calls `deactivate` to release the seat.
+strictly (no lease fallback) and, on success, saved to `SystemSettings` so it survives restarts;
+what a failure does to the live tier is covered in *Upgrade failures and replace-seat*. The seat is
+pinned to the fingerprint described in the next section, shown in the dialog as *Hardware
+fingerprint for activation*. On shutdown the gateway calls `deactivate` to release the seat.
+
+## Hardware fingerprint
+
+`generate_hardware_id()` (`licensing/fingerprint.py`) resolves the seat identity in this order:
+
+1. env `LICENCIA_HARDWARE_ID`, when set — wins outright, nothing is read or written in the DB;
+2. the value persisted in `SystemSettings` under key `LICENCIA_HARDWARE_ID`;
+3. the ephemeral SHA-256 of `hostname:MAC`.
+
+On a normal startup `start_licensing()` reads that setting and, when it is missing, writes the
+fingerprint it computed (`_ensure_persisted_hardware_id()`) — so the id is picked once and then
+survives container rebuilds, which previously produced a fresh fingerprint and burned the single
+activation of a `maxActivations=1` license on the rebuild.
+
+Consequences worth knowing: a wiped or brand-new database starts a new fingerprint, and so does a
+changed hostname or MAC when the id is neither pinned nor persisted yet. For a deployment that
+moves between hosts, pin `LICENCIA_HARDWARE_ID` in compose/k8s env — that is the deterministic
+option. Either way, activate the value the UI prints (Settings > License & Subscription,
+*Hardware fingerprint for activation*), not one computed by hand. If that value changed under you,
+deactivate the stale seat in Licencia or upgrade with replace-seat, described next.
+
+## Upgrade failures and replace-seat
+
+`POST /admin/license/upgrade` takes `license_key` plus `replace_seat` (default `false`). With
+`replace_seat` the client posts the key to `{LICENCIA_URL}/api/v1/licenses/reactivate` instead of
+`/api/v1/licenses/validate`, which transfers the seat rather than asking for a second activation —
+use it after moving or redeploying a container, or when a stale seat holds the only activation. The
+UI exposes it as the **"Replace existing seat"** checkbox next to the key field in
+Settings > License & Subscription > Upgrade plan.
+
+A 4xx from Licencia surfaces the server's own `message` (plus its `code` as `[CODE]` and `reason` in
+parentheses) instead of the old generic "invalid key or bad/expired API credentials" guess — that
+wording survives only when the body carries no message. The machine-readable `code` also comes back
+as the `X-License-Error-Code` response header and is kept in `LicenseState.last_error_code`; a
+response without a `code` leaves both empty. When the code is `MAX_ACTIVATIONS_REACHED` the message
+names the current hardware fingerprint, tells the operator to release or replace the seat, and the UI
+ticks "Replace existing seat" on and asks for one more click of *Validate & Upgrade*.
+
+A failed upgrade attempt makes exactly one request (no second validation with the old key) and never
+downgrades a live license: the previous tier, key and entitlements stay exactly as they were, and
+the rejection reason travels in the `400` response (`detail` + `X-License-Error-Code`) rather than
+being stamped onto the still-valid live state. From Community or an expired lease there is nothing
+to preserve, so `LicenseState.last_error` / `last_error_code` (and therefore
+`GET /admin/license/status`) do carry the failure reason. The 4xx does still delete the cached lease
+file, so the next check-in needs the licensor reachable again.
 
 ## Check-ins and the offline lease
 
@@ -89,7 +150,7 @@ next check, not at boot. Every successful check rewrites `LICENCIA_LEASE_FILE`.
 | Licencia reply | Effect |
 | :--- | :--- |
 | `200` + `valid: true` | state updated, lease cached |
-| `200` + `valid: false`, or any other `4xx` | lease file **deleted**, plan drops to community — a revoked key can never be resurrected offline |
+| `200` + `valid: false`, or any other `4xx` | lease file **deleted**, plan drops to community — a revoked key can never be resurrected offline (the periodic check only; an upgrade attempt keeps its live tier) |
 | `429` | transient: the cached lease is kept |
 | `5xx`, timeout, DNS/refused | transient: the cached lease is kept |
 | no key / no API key configured | community, with the reason in `last_error` |
@@ -116,5 +177,6 @@ features.
 
 `tests/test_licensing_gate.py` (resolution rules, `403`s, `/metrics` never gated, Prometheus-only
 catalog), `tests/test_licencia_client.py`, `tests/test_licencia_lifecycle.py`,
-`tests/test_licencia_entitlements.py`, `tests/test_admin_license_api.py`. `tests/conftest.py`
+`tests/test_licencia_entitlements.py`, `tests/test_licencia_fingerprint.py`,
+`tests/test_admin_license_api.py`. `tests/conftest.py`
 unlocks every gate by default (enterprise), so gating tests pin community state explicitly.

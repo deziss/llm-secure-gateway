@@ -105,6 +105,7 @@ async def refresh_license(user = Depends(require_admin)):
 
 class LicenseUpgrade(BaseModel):
     license_key: str
+    replace_seat: bool = False
 
 @router.post("/license/upgrade")
 async def upgrade_license(
@@ -115,18 +116,22 @@ async def upgrade_license(
     """Validate a new (upgraded) license key online and adopt it, persisting the key
     in SystemSettings so the seat survives restarts without redeploying env vars."""
     client = get_licencia_client()
-    upgraded, state = await client.upgrade(update.license_key)
+    upgraded, state = await client.upgrade(update.license_key, replace_seat=update.replace_seat)
     if not upgraded:
         reason = getattr(state, "last_error", None)
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                (reason + " ") if reason else ""
-            ) + (
+        error_code = getattr(state, "last_error_code", None)
+        if reason:
+            detail = reason
+        else:
+            detail = (
                 "Could not validate the new license key. Verify the key, ensure the "
                 "licensing server is reachable, and confirm this gateway's hardware "
                 "fingerprint is activated against that plan."
-            ),
+            )
+        raise HTTPException(
+            status_code=400,
+            detail=detail,
+            headers={"X-License-Error-Code": error_code} if error_code else None,
         )
     # Persist the accepted key; start_licensing() applies it on next boot.
     new_key = update.license_key.strip()

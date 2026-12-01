@@ -397,12 +397,47 @@ async def test_rate_limited_429_keeps_offline_lease():
             mock_post.return_value = mock_resp_429
             state = await client.validate()
 
+        # Lease file must NOT be removed on rate limiting
+        assert os.path.exists(lease_path)
+    finally:
+        if os.path.exists(lease_path):
+            os.remove(lease_path)
+
+
+@pytest.mark.asyncio
+async def test_validate_accepts_custom_owner_plan_slug():
+    """Custom Licencia plan slugs like 'llm-secure-owner' must normalize cleanly
+    instead of triggering a Pydantic ValidationError."""
+    lease_path = "/tmp/test_owner_slug_lease.json"
+    try:
+        client = LicenciaClient(
+            url="http://mock-licencia",
+            api_key="lic_key",
+            license_key="LIC-NAQAQJG5-27NX26AA-QFTRKZ4Q-UEFQR7HN",
+            lease_file=lease_path,
+        )
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "valid": True,
+            "licenseId": "lic-owner-1",
+            "product": "llmgateway",
+            "entitlements": {
+                "product": "llmgateway",
+                "tier": "llm-secure-owner",
+                "features": {},
+                "limits": {},
+            },
+            "leaseToken": "lea.token",
+            "leaseExpiresAt": "2027-01-01T00:00:00Z",
+        }
+        with patch("llm_gateway.licensing.client.httpx.AsyncClient") as mock_http:
+            mock_http.return_value.__aenter__.return_value.post = AsyncMock(return_value=mock_resp)
+            state = await client.validate(lease_fallback=False)
         assert state.is_valid is True
         assert state.is_community is False
         assert state.tier == LicenseTier.ENTERPRISE
         assert client.is_feature_enabled("semantic_cache") is True
-        # Lease file must NOT be removed on rate limiting
-        assert os.path.exists(lease_path)
     finally:
         if os.path.exists(lease_path):
             os.remove(lease_path)
@@ -432,3 +467,64 @@ async def test_4xx_denial_clears_stale_check_in_interval_and_lease():
     assert state.tier == LicenseTier.COMMUNITY
     assert not os.path.exists(lease_path)
     assert client.check_in_interval_hours is None
+
+
+@pytest.mark.asyncio
+async def test_upgrade_400_max_activations_preserves_exact_error_without_double_validate():
+    """HTTP 400 MAX_ACTIVATIONS_REACHED must surface the real message and code,
+    and upgrade() must not issue a redundant second validate() call on failure."""
+    client = LicenciaClient(
+        url="http://mock-licencia",
+        api_key="lic_key",
+        license_key="",
+        lease_file="/tmp/test_max_act_lease.json",
+    )
+    mock_resp = MagicMock()
+    mock_resp.status_code = 400
+    mock_resp.json.return_value = {
+        "code": "MAX_ACTIVATIONS_REACHED",
+        "message": "Max activations (1) reached. Please deactivate another machine or reactivate this license.",
+    }
+    with patch("llm_gateway.licensing.client.httpx.AsyncClient") as mock_http:
+        post_mock = AsyncMock(return_value=mock_resp)
+        mock_http.return_value.__aenter__.return_value.post = post_mock
+        upgraded, state = await client.upgrade("LIC-NAQAQJG5-27NX26AA-QFTRKZ4Q-UEFQR7HN")
+    assert upgraded is False
+    assert post_mock.await_count == 1
+    assert state.last_error_code == "MAX_ACTIVATIONS_REACHED"
+    assert "Max activations (1) reached" in (state.last_error or "")
+    assert "invalid key or bad/expired" not in (state.last_error or "")
+
+
+@pytest.mark.asyncio
+async def test_upgrade_replace_seat_calls_reactivate_endpoint():
+    lease_path = "/tmp/test_reactivate_lease.json"
+    try:
+        client = LicenciaClient(
+            url="http://mock-licencia",
+            api_key="lic_key",
+            license_key="",
+            lease_file=lease_path,
+        )
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "valid": True,
+            "entitlements": {"product": "llmgateway", "tier": "enterprise"},
+            "leaseToken": "lea.tok",
+            "leaseExpiresAt": "2027-01-01T00:00:00Z",
+        }
+        with patch("llm_gateway.licensing.client.httpx.AsyncClient") as mock_http:
+            post_mock = AsyncMock(return_value=mock_resp)
+            mock_http.return_value.__aenter__.return_value.post = post_mock
+            upgraded, state = await client.upgrade(
+                "LIC-NAQAQJG5-27NX26AA-QFTRKZ4Q-UEFQR7HN",
+                replace_seat=True,
+            )
+        assert upgraded is True
+        assert state.tier == LicenseTier.ENTERPRISE
+        called_url = post_mock.call_args.args[0]
+        assert called_url.endswith("/api/v1/licenses/reactivate")
+    finally:
+        if os.path.exists(lease_path):
+            os.remove(lease_path)

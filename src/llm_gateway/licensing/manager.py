@@ -1,9 +1,44 @@
 import asyncio
 import logging
+import os
 from typing import Optional
 from .client import get_licencia_client
+from .fingerprint import generate_hardware_id, set_persisted_hardware_id
 
 logger = logging.getLogger(__name__)
+
+
+async def _ensure_persisted_hardware_id() -> None:
+    """Load or persist a stable hardware ID in SystemSettings so container rebuilds
+    do not burn new seats on maxActivations=1 licenses."""
+    if os.getenv("LICENCIA_HARDWARE_ID", "").strip():
+        return
+    try:
+        from sqlmodel import select
+        from ..database import get_session_context
+        from ..models import SystemSetting
+        async with get_session_context() as session:
+            result = await session.execute(
+                select(SystemSetting).where(SystemSetting.key == "LICENCIA_HARDWARE_ID")
+            )
+            setting = result.scalar_one_or_none()
+            if setting and setting.value.strip():
+                hw_id = setting.value.strip()
+                set_persisted_hardware_id(hw_id)
+                client = get_licencia_client()
+                client.state.hardware_id = hw_id
+                logger.info("Loaded persisted Licencia hardware fingerprint")
+                return
+            hw_id = generate_hardware_id()
+            session.add(SystemSetting(key="LICENCIA_HARDWARE_ID", value=hw_id))
+            await session.commit()
+            set_persisted_hardware_id(hw_id)
+            client = get_licencia_client()
+            client.state.hardware_id = hw_id
+            logger.info("Persisted new Licencia hardware fingerprint")
+    except Exception as exc:
+        logger.debug("Could not load/persist Licencia hardware fingerprint: %s", exc)
+
 
 async def _apply_stored_license_key() -> None:
     """Apply an admin-activated license key from SystemSettings, overriding env config.
@@ -28,9 +63,11 @@ async def _apply_stored_license_key() -> None:
         # DB may be unavailable or the table not yet migrated; env config still applies.
         logger.debug("No stored Licencia key applied at startup: %s", exc)
 
+
 async def start_licensing() -> None:
     """Validate license on gateway startup."""
     client = get_licencia_client()
+    await _ensure_persisted_hardware_id()
     await _apply_stored_license_key()
     try:
         state = await client.validate()

@@ -268,7 +268,7 @@ docker run -d --name gpu-agent --restart unless-stopped \
   --pid=host \
   -e GPU_AGENT_TOKEN=change-me \
   -p 9835:9835 \
-  <your-registry>/llm-gateway-gpu-agent:0.22.0
+  <your-registry>/llm-gateway-gpu-agent:0.23.0
 ```
 
 - `--pid=host` lets the agent map a GPU process ID to the container or server that owns it. Without

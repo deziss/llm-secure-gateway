@@ -105,3 +105,44 @@ def test_license_deactivate_endpoint():
         assert res.json()["success"] is True
         session.execute.assert_awaited_once()
         mock_client.deactivate.assert_called_once()
+
+
+def test_license_upgrade_endpoint_passes_replace_seat_and_exposes_error_code():
+    from llm_gateway.routers.settings import router
+    from fastapi import FastAPI
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from llm_gateway.database import get_session
+    app = FastAPI()
+    app.include_router(router)
+
+    from llm_gateway.routers.admin import require_admin
+    app.dependency_overrides[require_admin] = lambda: {"email": "admin@example.com"}
+    session = AsyncMock(spec=AsyncSession)
+
+    async def override_session():
+        yield session
+
+    app.dependency_overrides[get_session] = override_session
+
+    with patch("llm_gateway.routers.settings.get_licencia_client") as mock_get:
+        mock_client = MagicMock()
+        mock_client.upgrade = AsyncMock(
+            return_value=(
+                False,
+                LicenseState(
+                    last_error="Max activations (1) reached.",
+                    last_error_code="MAX_ACTIVATIONS_REACHED",
+                ),
+            )
+        )
+        mock_get.return_value = mock_client
+
+        client = TestClient(app)
+        res = client.post(
+            "/admin/license/upgrade",
+            json={"license_key": "LIC-TEST", "replace_seat": True},
+        )
+        assert res.status_code == 400
+        assert res.headers.get("X-License-Error-Code") == "MAX_ACTIVATIONS_REACHED"
+        assert "Max activations" in res.json()["detail"]
+        mock_client.upgrade.assert_awaited_once_with("LIC-TEST", replace_seat=True)

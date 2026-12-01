@@ -1,6 +1,6 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-0.22.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.23.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
@@ -228,7 +228,7 @@ export OLLAMA_HOST=http://localhost:6130
 
 # Verify gateway connectivity and version
 curl http://localhost:6130/api/version
-# Output: {"version": "0.22.0"}
+# Output: {"version": "0.23.0"}
 
 # Query aggregated models
 curl -H "Authorization: Bearer gw-live-your-key" http://localhost:6130/api/tags
@@ -426,7 +426,7 @@ as **Community**, which is a supported deployment, not a broken one.
 - Gated capabilities: `observability` and `alert_center` (whole admin API, reads included) plus write-only gates on `integrations`, `registration`, `invites` and `projects` — the invite list, existing projects and the Prometheus integration card stay readable. Locking any of them answers `403` naming the capability and the plan.
 - Never gated: proxy traffic, Prometheus scraping of `/metrics` (env-configured), API keys, the dashboard, the license endpoints themselves, sign-in.
 - Per capability: `enterprise` → on; an explicit `features` entry in the entitlements blob wins; `pro` → on; `community` → off. Unknown names and a broken licensing layer fail closed, so provisioning a customer's exact feature set never needs a gateway release.
-- `LICENCIA_URL` / `LICENCIA_API_KEY` / `LICENCIA_LICENSE_KEY` / `LICENCIA_LEASE_FILE`, or paste a key in **Settings > License & Subscription > Upgrade plan** (persisted in the DB). Check-ins follow the server's `checkInInterval`; `4xx` revokes and deletes the cached lease, while `429`/`5xx`/network errors ride the lease until grace expiry.
+- `LICENCIA_URL` / `LICENCIA_API_KEY` / `LICENCIA_LICENSE_KEY` / `LICENCIA_LEASE_FILE` / `LICENCIA_HARDWARE_ID`, or paste a key in **Settings > License & Subscription > Upgrade plan** (persisted in the DB). The seat fingerprint is persisted in the DB on first start (pin it with `LICENCIA_HARDWARE_ID`) so container rebuilds keep the same seat; unknown Licencia plan slugs normalize to a tier instead of dropping to Community, and **Replace existing seat** in the Upgrade dialog transfers a stuck activation. Check-ins follow the server's `checkInInterval`; a periodic `4xx` revokes and deletes the cached lease, while `429`/`5xx`/network errors ride the lease until grace expiry.
 
 Full gate matrix, resolution rules, lease semantics and seat quotas: **[docs/LICENSING.md](docs/LICENSING.md)**.
 

@@ -634,6 +634,7 @@ function initUpgradeLicenseModal() {
 
   const applyBtn = document.getElementById("btnApplyUpgradeKey");
   const keyInput = document.getElementById("upgradeLicenseKey");
+  const replaceSeatCheckbox = document.getElementById("upgradeReplaceSeat");
   if (!applyBtn || !keyInput) return;
 
   const submitUpgrade = async () => {
@@ -642,6 +643,7 @@ function initUpgradeLicenseModal() {
       showToast("License Upgrade", "Enter a license key first.", "warning");
       return;
     }
+    const replaceSeat = Boolean(replaceSeatCheckbox && replaceSeatCheckbox.checked);
     applyBtn.disabled = true;
     const originalHtml = applyBtn.innerHTML;
     applyBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i>Validating...';
@@ -650,17 +652,24 @@ function initUpgradeLicenseModal() {
       const res = await fetchWithCsrf("/admin/license/upgrade", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ license_key: licenseKey }),
+        body: JSON.stringify({ license_key: licenseKey, replace_seat: replaceSeat }),
         credentials: "include",
       });
       const body = await res.json().catch(() => ({}));
       if (res.ok) {
         const tierName = (body.tier || "").toUpperCase();
         showToast("License Upgraded", `Welcome to the ${tierName || "new"} tier! Entitlements are now active. This key persists across restarts.`);
+        if (replaceSeatCheckbox) replaceSeatCheckbox.checked = false;
         closeUpgradeLicenseModal();
         await loadLicenseStatus();
       } else {
-        showToast("Upgrade Failed", body.detail || "Could not validate the new license key.", "error");
+        const errCode = res.headers.get("X-License-Error-Code") || "";
+        if (errCode === "MAX_ACTIVATIONS_REACHED" && replaceSeatCheckbox && !replaceSeat) {
+          replaceSeatCheckbox.checked = true;
+          showToast("Seat Already Active", (body.detail || "Max activations reached.") + " 'Replace existing seat' has been checked — click Validate & Upgrade again to transfer the seat.", "warning");
+        } else {
+          showToast("Upgrade Failed", body.detail || "Could not validate the new license key.", "error");
+        }
       }
     } catch (err) {
       showToast("Upgrade Failed", "Network error while contacting the licensing server.", "error");
