@@ -23,12 +23,12 @@ Licencia entitlements blob without a gateway release, while sensible tier
 defaults keep a plain pro key fully working out of the box.
 """
 
-from typing import Dict
+from typing import Any, Dict, Optional
 
 from fastapi import HTTPException
 
 from .client import get_licencia_client
-from .models import LicenseTier
+from .models import LicenseState, LicenseTier
 
 # Capability name -> description for error messages. Order is cosmetic.
 GATED_FEATURES: Dict[str, str] = {
@@ -72,6 +72,41 @@ def capability(name: str) -> bool:
 def capabilities() -> Dict[str, bool]:
     """Snapshot of every gated capability, for template context and the UI bootstrap."""
     return {name: capability(name) for name in GATED_FEATURES}
+
+
+def _limit_or_none(raw: Any) -> Optional[int]:
+    """Resolve one raw license limit: ``None`` means unlimited.
+
+    The Licencia blob encodes unlimited as ``0`` (see ``LicenciaClient.get_limit``)
+    and enterprise plans return 0 for every axis; negative or non-numeric values
+    are treated the same way, so the UI can never be handed a literal ``0`` to
+    print as "0 max".
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def effective_limits(state: LicenseState) -> Dict[str, Optional[int]]:
+    """Display-ready quota map for the admin UI: ``None`` means unlimited.
+
+    Pure function on a ``LicenseState`` so it is unit-testable without the
+    licensing singleton. Community defaults (2 backends / 5 keys) stay numbers;
+    enterprise is unlimited on every axis.
+    """
+    if state.tier == LicenseTier.ENTERPRISE:
+        return {"max_backends": None, "max_keys": None}
+    # Absent keys must mirror entitlements.check_*_quota, which caps at these
+    # tier defaults — the display may never promise more than enforcement grants.
+    limits = state.limits if isinstance(state.limits, dict) else {}
+    return {
+        "max_backends": _limit_or_none(limits.get("max_backends", 2)),
+        "max_keys": _limit_or_none(limits.get("max_keys", 5)),
+    }
 
 
 def require_gate(name: str):

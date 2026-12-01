@@ -40,7 +40,8 @@ def test_license_status_endpoint():
             is_community=False,
             key_masked="LIC-1234...9999",
             hardware_id="test-hardware-id-1234",
-            limits={"max_backends": 10, "max_keys": 50},
+            # 0 is the blob's "unlimited" encoding; the UI must receive None, not 0.
+            limits={"max_backends": 10, "max_keys": 0},
             features={"audit_logs": True, "semantic_cache": True},
         )
         mock_get.return_value = mock_client
@@ -49,10 +50,95 @@ def test_license_status_endpoint():
         res = client.get("/admin/license/status")
         assert res.status_code == 200
         data = res.json()
+        # Backward-compatible raw dump is untouched.
         assert data["tier"] == "pro"
         assert data["key_masked"] == "LIC-1234...9999"
         assert data["hardware_id"] == "test-hardware-id-1234"
         assert data["limits"]["max_backends"] == 10
+        assert data["limits"]["max_keys"] == 0
+        # Display fields: null means unlimited.
+        assert data["effective_limits"] == {"max_backends": 10, "max_keys": None}
+
+def test_license_status_endpoint_enterprise_limits_unlimited():
+    from llm_gateway.routers.settings import router
+    from fastapi import FastAPI
+    app = FastAPI()
+    app.include_router(router)
+
+    from llm_gateway.routers.admin import require_admin
+    app.dependency_overrides[require_admin] = lambda: {"email": "admin@example.com"}
+
+    with patch("llm_gateway.routers.settings.get_licencia_client") as mock_get:
+        mock_client = MagicMock()
+        mock_client.state = LicenseState(
+            tier=LicenseTier.ENTERPRISE,
+            is_valid=True,
+            is_community=False,
+            key_masked="LIC-ENT...0001",
+            hardware_id="test-hardware-id-1234",
+            # Enterprise blobs return 0 (unlimited) or omit the keys entirely.
+            limits={"max_backends": 0, "max_keys": 0},
+        )
+        mock_get.return_value = mock_client
+
+        res = TestClient(app).get("/admin/license/status")
+        assert res.status_code == 200
+        assert res.json()["effective_limits"] == {"max_backends": None, "max_keys": None}
+
+def test_license_status_endpoint_capabilities_and_labels():
+    from llm_gateway.routers.settings import router
+    from fastapi import FastAPI
+    app = FastAPI()
+    app.include_router(router)
+
+    from llm_gateway.routers.admin import require_admin
+    app.dependency_overrides[require_admin] = lambda: {"email": "admin@example.com"}
+
+    caps = {
+        "observability": True,
+        "alert_center": True,
+        "integrations": True,
+        "registration": False,
+        "invites": False,
+        "projects": False,
+    }
+    with patch("llm_gateway.routers.settings.get_licencia_client") as mock_get, \
+         patch("llm_gateway.licensing.gate.capabilities", return_value=caps):
+        mock_client = MagicMock()
+        mock_client.state = LicenseState(tier=LicenseTier.PRO, is_valid=True, is_community=False)
+        mock_get.return_value = mock_client
+
+        res = TestClient(app).get("/admin/license/status")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["capabilities"] == caps
+        labels = data["capability_labels"]
+        assert len(labels) == 6
+        assert set(labels) == set(caps)
+        assert labels["observability"]
+
+def test_license_status_endpoint_capabilities_failure_degrades_empty():
+    """A broken licensing layer must not 500 the Settings page: capabilities -> {}."""
+    from llm_gateway.routers.settings import router
+    from fastapi import FastAPI
+    app = FastAPI()
+    app.include_router(router)
+
+    from llm_gateway.routers.admin import require_admin
+    app.dependency_overrides[require_admin] = lambda: {"email": "admin@example.com"}
+
+    def boom():
+        raise RuntimeError("licensing is down")
+
+    with patch("llm_gateway.routers.settings.get_licencia_client") as mock_get, \
+         patch("llm_gateway.licensing.gate.capabilities", boom):
+        mock_client = MagicMock()
+        mock_client.state = LicenseState(tier=LicenseTier.PRO, is_valid=True, is_community=False)
+        mock_get.return_value = mock_client
+
+        res = TestClient(app).get("/admin/license/status")
+        assert res.status_code == 200
+        assert res.json()["capabilities"] == {}
 
 def test_license_refresh_endpoint():
     from llm_gateway.routers.settings import router

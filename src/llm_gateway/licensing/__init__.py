@@ -10,7 +10,7 @@ from .models import (
 )
 from .client import LicenciaClient, get_licencia_client
 from .entitlements import check_backend_quota, check_key_quota, require_feature
-from .gate import GATED_FEATURES, capability, capabilities, require_gate
+from .gate import GATED_FEATURES, capability, capabilities, effective_limits, require_gate
 from .manager import start_licensing, stop_licensing, licencia_checkin_loop
 
 __all__ = [
@@ -29,6 +29,7 @@ __all__ = [
     "GATED_FEATURES",
     "capability",
     "capabilities",
+    "effective_limits",
     "require_gate",
     "start_licensing",
     "stop_licensing",

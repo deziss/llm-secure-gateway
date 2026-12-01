@@ -167,6 +167,12 @@ answer from a gate: `max_backends` (default 2 on community) when adding a model 
 `0` means unlimited. So API keys are never *capability*-gated, but on Community the global key
 count is still capped.
 
+`GET /admin/license/status` mirrors what enforcement will actually do, so Settings > License can
+never promise more: `effective_limits` resolves each quota to a number or `null` (unlimited),
+using the same 2/5 defaults the `402` checks use when the blob omits a key, and `capabilities`
+plus `capability_labels` report the six gate answers above, which is what the License tab's
+"Active Features" checklist renders.
+
 Self-hosted operators running many local engines on an **unlicensed** box can lift just these two
 seat quotas with `LICENCIA_COMMUNITY_UNLIMITED=true` (env, needs a container recreate). The flag
 applies only while no license key is configured — a paid, expired or revoked state (including a

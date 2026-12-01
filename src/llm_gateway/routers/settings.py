@@ -13,6 +13,7 @@ except (ImportError, ModuleNotFoundError):
         pass
 
 from .admin import require_admin
+from ..licensing import gate
 from ..licensing.client import get_licencia_client
 
 router = APIRouter(prefix="/admin", tags=["admin-settings"])
@@ -95,7 +96,18 @@ async def update_setting(
 @router.get("/license/status")
 async def get_license_status(user = Depends(require_admin)):
     client = get_licencia_client()
-    return client.state.model_dump()
+    payload = client.state.model_dump()
+    # Extra display fields on top of the backward-compatible LicenseState dump:
+    # the raw blob encodes unlimited as 0 and its legacy `features` map is not
+    # what the gateway actually gates, so the UI needs the resolved values.
+    payload["effective_limits"] = gate.effective_limits(client.state)
+    try:
+        payload["capabilities"] = gate.capabilities()
+    except Exception:
+        # Same contract as routers/ui.py: licensing problems cost the lock states only.
+        payload["capabilities"] = {}
+    payload["capability_labels"] = dict(gate.GATED_FEATURES)
+    return payload
 
 @router.post("/license/refresh")
 async def refresh_license(user = Depends(require_admin)):

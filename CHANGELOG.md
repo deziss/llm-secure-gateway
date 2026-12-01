@@ -1,3 +1,25 @@
+## [0.24.1] - 2026-12-01
+
+### 🪪 Fixed: License tab entitlements now tell the truth about your plan
+
+An Enterprise seat showed "Backends Quota **0 max**" and ticked ✗ on features the
+gateway actually gates. Two display contracts were wrong, and a display that lies
+about a paid plan is a support ticket waiting to happen.
+
+- **Quotas:** in this gateway a limit of `0` means *unlimited*, but Settings printed
+  it literally — Enterprise (and any `0` cap) read as "0 max". `GET /admin/license/status`
+  now returns `effective_limits` resolved the same way the `402` quota checks resolve
+  them — a number, or `null` for unlimited, falling back to the 2/5 tier defaults when
+  the entitlements blob omits a key — and the UI renders `null` as **Unlimited**. The
+  page can no longer promise unlimited where enforcement would reject the next backend
+  or key, nor the reverse.
+- **Active Features:** the checklist was four hardcoded legacy flags (`semantic_cache`,
+  `complexity_routing`, `live_traces`, `audit_logs`) that no gate in the product
+  consults — it disagreed with reality on every plan. The status endpoint returns the
+  six real gate answers (`capabilities` + `capability_labels`: observability, alert
+  center, integrations, registration, invites, projects), and the tab renders those,
+  so what you see is exactly what the license unlocks.
+
 ## [0.24.0] - 2026-12-01
 
 ### 🧭 New: Edge Connectivity shows who is actually calling

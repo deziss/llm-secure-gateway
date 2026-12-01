@@ -183,6 +183,57 @@ def test_broken_licensing_layer_fails_closed(monkeypatch):
     assert gate.capability("observability") is False
 
 
+# --------------------------------------------------------------------------- #
+# effective_limits(): the display mapping behind "0 max" disappearing from Settings
+# --------------------------------------------------------------------------- #
+def _state(tier: LicenseTier, limits: dict | None = None) -> LicenseState:
+    return LicenseState(tier=tier, is_valid=True, is_community=tier == LicenseTier.COMMUNITY,
+                        limits=limits if limits is not None else {})
+
+
+def test_effective_limits_enterprise_is_unlimited():
+    assert gate.effective_limits(_state(LicenseTier.ENTERPRISE, {"max_backends": 0, "max_keys": 0})) == {
+        "max_backends": None, "max_keys": None}
+    # Even a stale numeric blob cannot cap enterprise.
+    assert gate.effective_limits(_state(LicenseTier.ENTERPRISE, {"max_backends": 3})) == {
+        "max_backends": None, "max_keys": None}
+
+
+def test_effective_limits_zero_and_negative_mean_unlimited():
+    assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": 10, "max_keys": 0})) == {
+        "max_backends": 10, "max_keys": None}
+    assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": -1, "max_keys": 50})) == {
+        "max_backends": None, "max_keys": 50}
+
+
+def test_effective_limits_missing_keys_mirror_enforcement_defaults():
+    """check_backend_quota/check_key_quota cap at 2/5 when the blob omits limits;
+    the display must never promise unlimited where enforcement would 402."""
+    assert gate.effective_limits(_state(LicenseTier.PRO, {})) == {"max_backends": 2, "max_keys": 5}
+    assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": 4})) == {
+        "max_backends": 4, "max_keys": 5}
+    # explicit 0 stays unlimited — that is the blob saying "no cap"
+    assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": 0, "max_keys": 0})) == {
+        "max_backends": None, "max_keys": None}
+
+
+def test_effective_limits_community_defaults_stay_numeric():
+    """Rents client default blob: community must still show numbers, not 'Unlimited'."""
+    assert gate.effective_limits(_state(LicenseTier.COMMUNITY, {"max_backends": 2, "max_keys": 5})) == {
+        "max_backends": 2, "max_keys": 5}
+
+
+def test_effective_limits_ignores_garbage_values():
+    """LicenseState coerces limits, so the raw resolver is checked directly."""
+    assert gate._limit_or_none("many") is None
+    assert gate._limit_or_none(None) is None
+    assert gate._limit_or_none(True) is None  # a bool is never a quota
+    assert gate._limit_or_none(0) is None
+    assert gate._limit_or_none(-5) is None
+    assert gate._limit_or_none("7") == 7
+    assert gate._limit_or_none(3) == 3
+
+
 def test_poller_capability_shim_resolves():
     """The poller imports the gate safely and follows the active license."""
     from llm_gateway.observability.collect import poller

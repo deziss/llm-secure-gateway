@@ -470,41 +470,69 @@ async function loadLicenseStatus() {
       }
     }
 
-    // 5. Quotas
+    // 5. Quotas — the server pre-resolves the blob's "0 = unlimited" convention
+    // into nulls, so "0 max" can never be printed for an unlimited plan.
+    const eff = data.effective_limits;
     const limits = data.limits || {};
+    const quotaText = (has, value) => {
+      if (!has) return "—";
+      return value === null || value === undefined ? "Unlimited" : `${value} max`;
+    };
+
     const backendsQuotaEl = document.getElementById("licBackendsQuota");
     if (backendsQuotaEl) {
-      backendsQuotaEl.textContent = limits.max_backends !== undefined ? `${limits.max_backends} max` : "Unlimited";
+      backendsQuotaEl.textContent = eff
+        ? quotaText("max_backends" in eff, eff.max_backends)
+        : limits.max_backends !== undefined
+          ? quotaText(true, limits.max_backends === 0 ? null : limits.max_backends)
+          : "Unlimited";
     }
 
     const keysQuotaEl = document.getElementById("licKeysQuota");
     if (keysQuotaEl) {
-      keysQuotaEl.textContent = limits.max_keys !== undefined ? `${limits.max_keys} max` : "Unlimited";
+      keysQuotaEl.textContent = eff
+        ? quotaText("max_keys" in eff, eff.max_keys)
+        : limits.max_keys !== undefined
+          ? quotaText(true, limits.max_keys === 0 ? null : limits.max_keys)
+          : "Unlimited";
     }
 
-    // 6. Features Checklist
-    const features = data.features || {};
-    const featChecks = [
-      { id: "licFeatSemanticCache", enabled: Boolean(features.semantic_cache) },
-      { id: "licFeatComplexityRouting", enabled: Boolean(features.complexity_routing) },
-      { id: "licFeatLiveTraces", enabled: Boolean(features.live_traces) },
-      { id: "licFeatAuditLogs", enabled: Boolean(features.audit_logs) },
-    ];
+    // 6. Capabilities Checklist — the real gate list (licensing/gate.py), not the
+    // legacy `features` blob keys the gateway never checks.
+    const caps =
+      data.capabilities && typeof data.capabilities === "object" && Object.keys(data.capabilities).length > 0
+        ? data.capabilities
+        : null;
+    const featuresListEl = document.getElementById("licFeaturesList");
+    if (caps && featuresListEl) {
+      const labels = data.capability_labels || {};
+      featuresListEl.textContent = "";
+      Object.entries(caps).forEach(([key, enabled]) => {
+        const row = document.createElement("div");
+        row.className = "flex items-center gap-2";
 
-    featChecks.forEach(({ id, enabled }) => {
-      const container = document.getElementById(id);
-      if (!container) return;
-      const icon = container.querySelector(".feature-icon");
-      if (icon) {
-        if (enabled) {
-          icon.setAttribute("data-lucide", "check-circle-2");
-          icon.className = "w-4 h-4 text-ok feature-icon";
-        } else {
-          icon.setAttribute("data-lucide", "x-circle");
-          icon.className = "w-4 h-4 text-ink-muted feature-icon";
-        }
-      }
-    });
+        const icon = document.createElement("i");
+        icon.setAttribute(
+          "data-lucide",
+          enabled ? "check-circle-2" : "x-circle"
+        );
+        icon.className = `w-4 h-4 feature-icon ${enabled ? "text-ok" : "text-ink-muted"}`;
+
+        const label = document.createElement("span");
+        label.className = "text-ink";
+        label.textContent = labels[key] || key;
+
+        row.appendChild(icon);
+        row.appendChild(label);
+        featuresListEl.appendChild(row);
+      });
+    } else if (featuresListEl) {
+      featuresListEl.textContent = "";
+      const placeholder = document.createElement("span");
+      placeholder.className = "text-ink-muted";
+      placeholder.textContent = "—";
+      featuresListEl.appendChild(placeholder);
+    }
 
     if (window.lucide && typeof lucide.createIcons === "function") {
       lucide.createIcons();
