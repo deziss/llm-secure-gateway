@@ -392,27 +392,33 @@
   html.dash-compact #dashSummary { gap: 0.625rem; }
   html.dash-compact .dash-kpi-grid p[id^="stat-"] { font-size: 1.35rem; line-height: 1.75rem; }
 
-  /* Per-card refresh feedback. Each card now refreshes on its own cadence,
-     so the "data arrived" moment belongs to the card, not the page: a slow,
-     single flash of accent tint (exponential ease-out, ~800 ms) plus a live
-     dot that breathes while a stream is connected. */
+  /* Per-card refresh feedback. Each card refreshes on its own cadence, so
+     the "data arrived" moment belongs to the card, not the page. Instead of
+     tinting the whole card, a thin accent hairline sweeps across the top
+     edge once (~650 ms) and vanishes — quiet, directional, professional.
+     The live dot (below) carries the "a stream is connected" signal. */
   .dash-card,
-  .dash-kpi-grid > div { position: relative; transition: border-color 0.25s cubic-bezier(0.16, 1, 0.3, 1); }
-  .dash-card::after,
-  .dash-kpi-grid > div::after {
+  .dash-kpi-grid > div { position: relative; }
+  .dash-card::before,
+  .dash-kpi-grid > div::before {
     content: "";
     position: absolute;
-    inset: 0;
-    border-radius: inherit;
+    top: 0;
+    left: 0.75rem;
+    right: 0.75rem;
+    height: 2px;
+    border-radius: 2px;
+    background: linear-gradient(90deg, transparent, rgb(var(--accent) / 0.55), transparent);
     pointer-events: none;
-    background: rgb(var(--accent) / 0.07);
     opacity: 0;
+    transform: scaleX(0.2);
   }
-  .dash-card.dash-fresh::after,
-  .dash-kpi-grid > div.dash-fresh::after { animation: dash-fresh 0.8s cubic-bezier(0.16, 1, 0.3, 1); }
-  @keyframes dash-fresh {
-    0% { opacity: 1; }
-    100% { opacity: 0; }
+  .dash-card.dash-fresh::before,
+  .dash-kpi-grid > div.dash-fresh::before { animation: dash-sweep 0.65s cubic-bezier(0.25, 0.1, 0.25, 1); }
+  @keyframes dash-sweep {
+    0%   { opacity: 1; transform: scaleX(0.15); }
+    60%  { opacity: 1; transform: scaleX(1); }
+    100% { opacity: 0; transform: scaleX(1) translateY(-3px); }
   }
 
   /* Live indicator: dim while paused, breathing while streaming. */

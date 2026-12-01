@@ -15,11 +15,17 @@
   const DCW = () => window.DashWidgets;
 
   const fmtInt = new Intl.NumberFormat();
+  // Read theme tokens straight off the document so charts are correct even
+  // before dashboard-summary.js defines DashWidgets. (Delegating to DashWidgets
+  // here used to make the first-render charts fall back to a hard-coded indigo,
+  // which showed up as bright blue gridlines/bars in the dark theme.)
   const tokenColor = (name, alpha) => {
-    const W = DCW();
-    if (W) return W.getTokenColor(name, alpha);
-    return "rgb(99, 102, 241)";
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    if (!v) return "rgb(148, 163, 184)";
+    return `rgb(${v.split(/\s+/).join(", ")}${alpha !== undefined ? ", " + alpha : ""})`;
   };
+  // Gridlines read heavy in dark mode; keep them as quiet hairlines there.
+  const gridAlpha = () => (document.documentElement.classList.contains("dark") ? 0.3 : 0.6);
 
   // ── Live traffic chart (last 15 minutes) ──────────────────────────────
   let trafficChart = null;
@@ -50,7 +56,7 @@
         scales: {
           y: {
             beginAtZero: true,
-            grid: { color: tokenColor("--hairline", 0.6) },
+            grid: { color: tokenColor("--hairline", gridAlpha()) },
             ticks: { color: tokenColor("--ink-muted"), font: { size: 10 }, precision: 0 },
           },
           x: {
@@ -288,6 +294,7 @@
   function init24hChart() {
     const canvas = $("traffic24hChart");
     if (!canvas || !window.Chart) return;
+    const dark = document.documentElement.classList.contains("dark");
     chart24 = new Chart(canvas.getContext("2d"), {
       data: {
         labels: [],
@@ -306,7 +313,9 @@
             type: "line",
             label: "RPS",
             data: [],
-            borderColor: "rgb(56, 189, 248)",
+            // The sky-blue RPS overlay reads harsh at full strength on the
+            // dark background; the chart rebuilds on theme switch.
+            borderColor: dark ? "rgba(56, 189, 248, 0.55)" : "rgb(56, 189, 248)",
             backgroundColor: "rgba(56, 189, 248, 0.1)",
             tension: 0.3,
             pointRadius: 2,
@@ -325,7 +334,7 @@
         scales: {
           y: {
             beginAtZero: true,
-            grid: { color: tokenColor("--hairline", 0.6) },
+            grid: { color: tokenColor("--hairline", gridAlpha()) },
             ticks: { color: tokenColor("--ink-muted"), font: { size: 10 }, precision: 0 },
             title: { display: true, text: "Requests", color: tokenColor("--ink-muted"), font: { size: 10 } },
           },

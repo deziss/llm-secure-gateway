@@ -1,3 +1,30 @@
+## [0.24.3] - 2026-12-01
+
+### 🩹 Fixed: A database that hasn't migrated yet degrades instead of erroring
+
+On deployments where Postgres predates the telemetry-rollup migrations, `/overview`
+and `/traffic-24h` returned HTTP 500 (blank KPI cards) while `/spend` and
+`/top-models` kept working — only the rollup queries were unguarded. The rollup
+read/write paths in `dashboard.py` now catch the missing-schema error, log a
+one-time warning naming the migration job (`scripts/migrate.py` /
+`alembic upgrade head`), roll the transaction back cleanly and return empty
+rollups. Affected cards show "—" instead of the whole endpoint failing. Run the
+migration job on redeploy and the KPI and telemetry cards fill in as before.
+
+### 🎨 Fixed: Charts no longer paint indigo gridlines in dark mode
+
+`dashboard.js` builds its charts before `DashWidgets` exists (script order), so the
+token helper silently fell back to hard-coded indigo — blue gridlines and bars on
+the amber dark theme. `tokenColor()` now reads CSS variables directly
+(`getComputedStyle`), with an explicit grey fallback. Dark-mode y-gridlines render
+at 30% hairline alpha, and the 24h RPS line is dimmed to 55% sky-blue opacity.
+
+### ✨ Changed: The refresh cue is a hairline sweep, not a full-card flash
+
+The 0.8s accent tint that flood-lit a card on fresh data is replaced by a 2px
+accent hairline that sweeps along the card's top edge in 0.65s and fades. Same
+triggers (genuinely fresh data only), same preference and reduced-motion gating.
+
 ## [0.24.2] - 2026-12-01
 
 ### ⚡ Changed: The dashboard refreshes card by card, on schedules you control

@@ -7,6 +7,7 @@ slow it down. The live traffic numbers stay on the SSE stream in admin.py.
 """
 import hashlib
 import json
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -19,6 +20,8 @@ from ..database import get_session
 from ..models import APIKey, AuditLog, CachedResponse, LLMBackend, ModelTelemetryRollup, Owner, SpendRecord
 from ..services import ConfigService, get_config_service
 from .admin import require_manager
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin/dashboard", tags=["admin-dashboard"])
 
@@ -246,21 +249,56 @@ async def _backends(session: AsyncSession) -> list:
     return out
 
 
-async def _rollup_rows(session: AsyncSession, since: datetime, server: Optional[str], model: Optional[str]):
+_rollup_schema_warned = False
+
+
+async def _rollup_rows(session: AsyncSession, since: datetime, server: Optional[str], model: Optional[str],
+                       until: Optional[datetime] = None):
+    """Telemetry rollup rows in [since, until).
+
+    On a deployment whose database predates the rollup migrations, the
+    SELECT fails (missing table/columns). The dashboard should show empty
+    cards, not a 500 that also takes down the alert/cache/security/backend
+    cards sharing the overview endpoint — so degrade to an empty result and
+    log one warning pointing at the migration job.
+    """
+    global _rollup_schema_warned
     from ..observability.collect.poller import flush_telemetry_rollups
 
     try:
         await flush_telemetry_rollups(session)
     except Exception:
-        pass
+        # A failed statement aborts the open transaction on Postgres; roll
+        # back so the read below runs against a fresh one.
+        try:
+            await session.rollback()
+        except Exception:
+            pass
 
     stmt = select(ModelTelemetryRollup).where(ModelTelemetryRollup.bucket_time >= since)
+    if until is not None:
+        stmt = stmt.where(ModelTelemetryRollup.bucket_time < until)
     if server:
         stmt = stmt.where(ModelTelemetryRollup.server == server)
     if model:
         stmt = stmt.where(ModelTelemetryRollup.model == model)
     stmt = stmt.order_by(ModelTelemetryRollup.bucket_time.asc())
-    return (await session.execute(stmt)).scalars().all()
+    try:
+        return (await session.execute(stmt)).scalars().all()
+    except Exception:
+        if not _rollup_schema_warned:
+            _rollup_schema_warned = True
+            logger.warning(
+                "model_telemetry_rollups query failed; telemetry cards will be empty. "
+                "If this deployment's database predates the telemetry migrations, run the "
+                "migration job (scripts/migrate.py / `alembic upgrade head`).",
+                exc_info=True,
+            )
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        return []
 
 
 def _ttft_weighted(rows, field: str) -> Optional[float]:
@@ -368,10 +406,7 @@ async def _headline(session: AsyncSession, now: datetime, range_key: str) -> dic
     since = now - timedelta(hours=hours)
     prev = since - timedelta(hours=hours)
     cur_rows = await _rollup_rows(session, since, None, None)
-    prev_rows = (await session.execute(
-        select(ModelTelemetryRollup).where(
-            ModelTelemetryRollup.bucket_time >= prev, ModelTelemetryRollup.bucket_time < since)
-    )).scalars().all()
+    prev_rows = await _rollup_rows(session, prev, None, None, until=since)
 
     def totals(rows_):
         reqs = sum(r.requests for r in rows_)

@@ -357,8 +357,8 @@
     return !w || w.visible !== false;
   }
 
-  // One-shot accent tint when genuinely fresh (not cached, not stale) data
-  // lands on a card. ~800 ms, single shot — the card already transitioned.
+  // One-shot accent hairline sweep across the card's top edge when genuinely
+  // fresh (not cached, not stale) data lands. ~650 ms, single shot.
   function flash(id) {
     if (prefs.animations === false || DC.reducedMotion()) return;
     const node = widgetNode(id);

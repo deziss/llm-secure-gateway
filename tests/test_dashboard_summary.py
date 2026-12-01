@@ -171,3 +171,30 @@ async def test_per_card_cache_control_headers(session):
     req3, resp3 = fake_request(), Response()
     dashboard._cache_headers({"x": 1}, resp3, req3)
     assert resp3.headers["Cache-Control"] == dashboard._CACHE_CTRL
+
+
+async def test_dashboard_degrades_when_rollup_schema_missing(session):
+    """A deployment whose database predates the telemetry migrations must not
+    500: the rollup-backed numbers go empty while the rest of the cards, which
+    come from other tables, still render."""
+    from sqlalchemy import text
+
+    from llm_gateway.routers.dashboard import (
+        dashboard_overview,
+        dashboard_traffic_24h,
+    )
+
+    await _seed(session)
+    await session.execute(text("DROP TABLE model_telemetry_rollups"))
+    await session.commit()
+
+    service = AsyncMock()
+    service.get_setting = AsyncMock(return_value="true")
+
+    out = await dashboard_overview(session=session, service=service, user=None, range="1h")
+    assert out["headline"]["requests"] == 0 and out["headline"]["ttft_p50_ms"] is None
+    # Non-telemetry cards are unaffected.
+    assert out["month_cost_usd"] == 9.0 and out["backends"][0]["name"] == "b1"
+
+    traffic = await dashboard_traffic_24h(session=session, user=None, range="1h")
+    assert traffic["total_requests"] == 0 and traffic["hourly"]
