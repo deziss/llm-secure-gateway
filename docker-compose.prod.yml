@@ -11,8 +11,15 @@
 # receives requests and the other one keeps serving meanwhile):
 #
 #   docker compose -f docker-compose.prod.yml pull
+#   docker compose -f docker-compose.prod.yml run --rm migrate
 #   docker compose -f docker-compose.prod.yml up -d --no-deps --wait --wait-timeout 180 gateway-1
 #   docker compose -f docker-compose.prod.yml up -d --no-deps --wait --wait-timeout 180 gateway-2
+#
+# The `migrate` one-shot runs `alembic upgrade head` (scripts/migrate.py). It
+# also runs automatically before the gateways on a full `up -d`; skipping it
+# during a rolling deploy is what leaves the DB schema behind the code and
+# returns HTTP 500 on dashboard endpoints (e.g. missing
+# model_telemetry_rollups.* columns from migration 020).
 #
 # `--wait` only gates on healthchecks, which every long-running service below
 # therefore defines.
@@ -50,6 +57,25 @@ services:
       retries: 3
       start_period: 5s
     restart: unless-stopped
+
+  # ==========================================================================
+  # DB migration one-shot — runs `alembic upgrade head` before the gateways
+  # start. On rolling deploys (`up -d --no-deps gateway-N`) run it manually
+  # first: `docker compose -f docker-compose.prod.yml run --rm migrate`.
+  # ==========================================================================
+  migrate:
+    image: llm-secure-gateway:${GATEWAY_TAG:-local}
+    build:
+      context: .
+      target: runtime
+    container_name: llm-gateway-migrate
+    command: ["python", "scripts/migrate.py"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
   # ==========================================================================
   # Gateway instances (2 for zero-downtime deploys / HA)
@@ -114,6 +140,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     extra_hosts:
     - "host.docker.internal:host-gateway"
     # The runtime image is Debian slim: no curl/wget. Probe /health (which runs
@@ -142,6 +170,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     extra_hosts:
     - "host.docker.internal:host-gateway"
     # The runtime image is Debian slim: no curl/wget. Probe /health (which runs

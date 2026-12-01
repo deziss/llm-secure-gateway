@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### 🩹 Fixed: HA compose stack (`docker-compose.prod.yml`) never ran migrations
+
+The HA/production stack defined no `migrate` one-shot, unlike the single-node
+`deploy/docker-compose.yml`. Deploys that only did `pull` + rolling
+`up -d --no-deps gateway-N` left the Postgres schema behind the code — the
+exact setup where v0.24.3's dashboard 500s on
+`model_telemetry_rollups.prefix_hit_pct_sum does not exist` came from. The prod
+stack now has a `migrate` service (same image, `python scripts/migrate.py`)
+that both gateways `depends_on` with `service_completed_successfully`, and the
+header's rolling-deploy recipe runs `run --rm migrate` between `pull` and the
+first gateway swap.
+
 ### 🎨 Changed: RPS overlay on the 24-hour timeline is filled Phoenix red
 
 The RPS line on the dashboard's 24-Hour Inference Telemetry chart was a sky-blue
