@@ -1,4 +1,4 @@
-## [0.24.0] - 2026-12-02
+## [0.24.0] - 2026-12-01
 
 ### 🧭 New: Edge Connectivity shows who is actually calling
 
