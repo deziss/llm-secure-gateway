@@ -34,11 +34,15 @@ NOTES = {
         "server_tok_s": "Ollama reports no token rate; only loaded models and VRAM",
         "kv_cache_pct": "Ollama exposes no KV-cache metric",
         "itl_ms": "Inter-token latency needs server-side timing (vLLM or gateway SSE deltas)",
+        "eff_prefix_hit_pct": "Ollama publishes no prefix-cache counters, so reuse can't be measured here",
+        "eff_spec_accept_pct": "Ollama publishes no speculative-decoding counters",
     },
     "llamacpp": {
         "kv_cache_pct": "llama.cpp exposes no KV-cache metric (use the llama-server cache stats)",
         "itl_ms": "Inter-token latency needs vLLM, or gateway SSE deltas on streaming responses",
         "server_tok_s": "Instantaneous rate needs --metrics on llama-server",
+        "eff_prefix_hit_pct": "llama.cpp publishes its prompt-cache hits only on /slots, not as a measurable ratio",
+        "eff_spec_accept_pct": "llama.cpp exposes no speculative-decoding acceptance counters (--model-draft output is not exported)",
     },
     "vllm": {
         "itl_ms": "vLLM exposes no inter-token metric here; needs gateway SSE deltas",
@@ -53,18 +57,77 @@ NOTES = {
     },
 }
 
+# Prefix caching is on by default on vLLM v1; speculative decoding is opt-in.
+# Both publish counters under renamed names across versions, so every lookup
+# tries the current name and then the older/`_total` variant.
+_PREFIX_QUERIES = ("vllm:prefix_cache_queries", "vllm:prefix_cache_queries_total",
+                   "vllm:gpu_prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries")
+_PREFIX_HITS = ("vllm:prefix_cache_hits", "vllm:prefix_cache_hits_total",
+                "vllm:gpu_prefix_cache_hits_total", "vllm:gpu_prefix_cache_hits")
+_PREFIX_RATE = "vllm:gpu_prefix_cache_hit_rate"          # router gauge, 0..1
+_SPEC_DRAFTS = ("vllm:spec_decode_num_drafts", "vllm:spec_decode_num_drafts_total")
+_SPEC_DRAFT_TOKENS = ("vllm:spec_decode_num_draft_tokens", "vllm:spec_decode_num_draft_tokens_total")
+_SPEC_ACCEPTED = ("vllm:spec_decode_num_accepted_tokens", "vllm:spec_decode_num_accepted_tokens_total")
 
-def metric_notes(server_type: str | None, stat: dict | None = None) -> dict[str, str]:
-    """Per-field explanations of what this engine cannot report (empty when nothing to say)."""
+NOTE_PREFIX_UNSUPPORTED = ("This vLLM build publishes no vllm:prefix_cache_* counters, so prefix-cache "
+                           "reuse can't be measured (engine too old, or prefix caching disabled with "
+                           "--no-enable-prefix-caching)")
+NOTE_SPEC_OFF = ("Speculative decoding is off: the engine publishes no vllm:spec_decode_* counters. "
+                 "Launch it with --speculative-config to track acceptance here")
+NOTE_SPEC_NO_TRAFFIC = ("Speculative decoding is enabled but no draft has been scored yet, so there is "
+                        "no acceptance ratio to show")
+NOTE_PREFIX_IDLE = "Prefix caching is active but no cache lookup has been served since the engine started"
+# What the agent read off the engine's own command line, which turns a guess into a fact.
+NOTE_PREFIX_ON_NO_COUNTERS = ("Prefix caching is enabled at launch, but this vLLM build publishes no "
+                              "hit-rate counters (version skew)")
+NOTE_PREFIX_DISABLED = ("Prefix caching was disabled at launch (--no-enable-prefix-caching); "
+                        "no counters expected")
+NOTE_SPEC_ON_NO_COUNTERS = ("Speculative decoding is enabled at launch but the engine publishes no "
+                            "acceptance counters (flag/version mismatch)")
+
+
+def metric_notes(server_type: str | None, stat: dict | None = None,
+                 deploy: dict | None = None) -> dict[str, str]:
+    """Per-field explanations of what this engine cannot report (empty when nothing to say).
+
+    `deploy` carries what the agent read off the engine's command line (deploy_prefix_caching,
+    deploy_spec_decode). With it, a missing counter says whether the feature was never launched
+    rather than leaving the reader to wonder about the engine version; without it the wording
+    stays as hedged as it has to be.
+    """
     notes = dict(NOTES.get(server_type or "") or {})
-    if server_type == "llamacpp" and (stat or {}).get("gen_tok_s") is None:
+    stat = stat or {}
+    deploy = deploy or {}
+    prefix_deployed = deploy.get("deploy_prefix_caching")
+    spec_deployed = deploy.get("deploy_spec_decode")
+    if server_type == "llamacpp" and stat.get("gen_tok_s") is None:
         notes["server_tok_s"] = "Start llama-server with --metrics for token rates"
+    if server_type in ("vllm", "vllm-router"):
+        if not stat.get("eff_prefix_counters"):
+            if prefix_deployed is True:
+                notes["eff_prefix_hit_pct"] = NOTE_PREFIX_ON_NO_COUNTERS
+            elif prefix_deployed is False:
+                notes["eff_prefix_hit_pct"] = NOTE_PREFIX_DISABLED
+            else:
+                notes["eff_prefix_hit_pct"] = NOTE_PREFIX_UNSUPPORTED
+        elif stat.get("eff_prefix_hit_pct") is None:
+            notes["eff_prefix_hit_pct"] = NOTE_PREFIX_IDLE
+    if server_type in ("vllm", "vllm-router"):
+        if stat.get("eff_spec_enabled"):
+            if stat.get("eff_spec_accept_pct") is None:
+                notes["eff_spec_accept_pct"] = NOTE_SPEC_NO_TRAFFIC
+        elif spec_deployed is True:
+            notes["eff_spec_accept_pct"] = NOTE_SPEC_ON_NO_COUNTERS
+        else:
+            notes["eff_spec_accept_pct"] = NOTE_SPEC_OFF
     return notes
 
 # name -> (previous scrape time, generation counter, prompt counter)
 _prev_counters: dict[str, tuple[float, float | None, float | None]] = {}
 # (server, metric, label value) -> (previous scrape time, counter)
 _prev_series: dict[tuple[str, str, str], tuple[float, float]] = {}
+# efficiency series id -> {series key: previous counter value} (prefix/spec counters)
+_eff_prev: dict[str, dict[str, float]] = {}
 
 
 class ScrapeUnsupported(Exception):
@@ -127,6 +190,105 @@ def _series_rate(server: str, metric: str, label: str, now: float, value: float 
     return (value - prev[1]) / dt
 
 
+def _counter_delta(state_key: str, key: str, value: float | None) -> float | None:
+    """Increase of a monotonic counter since the previous scrape of this series.
+
+    ``key`` distinguishes series sharing one state entry (e.g. "pcq" vs "pch").
+    None on the first scrape (no baseline yet) and on counter resets (engine
+    restart), where the delta would be a lie.
+    """
+    if value is None or value != value:  # None or NaN
+        return None
+    state = _eff_prev.setdefault(state_key, {})
+    prev = state.get(key)
+    state[key] = value
+    if prev is None or value < prev:
+        return None
+    return value - prev
+
+
+def empty_eff() -> dict[str, Any]:
+    """Efficiency fields with unknown values; always present so the UI can tell
+    "engine cannot report" (notes) from "no traffic yet"."""
+    return {
+        "eff_prefix_hit_pct": None,       # since engine start, %
+        "eff_prefix_hit_pct_win": None,   # since previous scrape, %
+        "eff_prefix_queries_win": None,   # cache lookups in the window
+        "eff_prefix_counters": None,      # engine publishes prefix counters at all
+        "eff_spec_enabled": None,         # spec decoding counters exist (opt-in feature)
+        "eff_spec_accept_pct": None,      # accepted / draft tokens since start, %
+        "eff_spec_accept_pct_win": None,  # same over the scrape window, %
+        "eff_spec_tokens_per_draft": None,  # mean acceptance length (1 + accepted/drafts)
+        "eff_spec_drafts_win": None,      # drafting rounds in the window
+    }
+
+
+def _efficiency(state_key: str, queries: float | None, hits: float | None,
+                hit_rate: float | None, drafts: float | None,
+                draft_tokens: float | None, accepted: float | None) -> dict[str, Any]:
+    """Prefix-cache and speculative-decoding efficiency from engine counters.
+
+    Engines expose raw cumulative counters; what shows whether a deployed
+    optimization is paying off is the *ratio*, and the ratio over recent
+    traffic too — a cache warmed over weeks still has to earn its keep on
+    current requests (``*_win`` = since the previous scrape, unprefixed =
+    since engine start). Routers snapshot each engine's ratio as a gauge
+    (``hit_rate``, already per engine) alongside the cumulative counters.
+    """
+    eff = empty_eff()
+    # -- prefix caching ------------------------------------------------------
+    if hit_rate is not None and queries is None and hits is None:
+        # Gauge-only router snapshot: the engine's own cumulative ratio, 0..1.
+        eff["eff_prefix_counters"] = True
+        eff["eff_prefix_hit_pct"] = round(min(1.0, max(0.0, hit_rate)) * 100.0, 1)
+    if queries is not None or hits is not None:
+        eff["eff_prefix_counters"] = True
+        q = queries if queries is not None else 0.0
+        h = min(hits or 0.0, q) if queries is not None else (hits or 0.0)
+        if q > 0:
+            eff["eff_prefix_hit_pct"] = round(100.0 * min(max(h, 0.0), q) / q, 1)
+        if queries is not None and hits is not None:  # need both sides to trust a ratio
+            dq = _counter_delta(state_key, "pcq", queries)
+            dh = _counter_delta(state_key, "pch", hits)
+            if dq is not None and dh is not None and dq > 0:
+                eff["eff_prefix_hit_pct_win"] = round(100.0 * min(max(dh, 0.0), dq) / dq, 1)
+            if dq is not None:
+                eff["eff_prefix_queries_win"] = dq
+    # -- speculative decoding --------------------------------------------------
+    if drafts is None and draft_tokens is None and accepted is None:
+        return eff  # counters absent == feature off (opt-in); note explains it
+    eff["eff_spec_enabled"] = True
+    if draft_tokens and accepted is not None:
+        eff["eff_spec_accept_pct"] = round(100.0 * min(accepted, draft_tokens) / draft_tokens, 1)
+    if drafts and drafts > 0 and accepted is not None:
+        eff["eff_spec_tokens_per_draft"] = round(1.0 + min(accepted, drafts * 8) / drafts, 2)
+    d_dt = _counter_delta(state_key, "sd_dt", draft_tokens)
+    d_acc = _counter_delta(state_key, "sd_acc", accepted)
+    d_dft = _counter_delta(state_key, "sd_dft", drafts)
+    if d_dt is not None and d_acc is not None and d_dt > 0:
+        eff["eff_spec_accept_pct_win"] = round(100.0 * min(d_acc, d_dt) / d_dt, 1)
+    if d_dft is not None:
+        eff["eff_spec_drafts_win"] = d_dft
+        if d_dft > 0 and d_acc is not None:
+            eff["eff_spec_tokens_per_draft"] = round(1.0 + min(d_acc, d_dft * 8) / d_dft, 2)
+    return eff
+
+
+def _eff_from_samples(state_key: str, samples: list, **match: str) -> dict[str, Any]:
+    """Efficiency for one series set (one engine, or one model on an engine)."""
+    queries = next((promtext.total(samples, n, **match) for n in _PREFIX_QUERIES
+                    if promtext.total(samples, n, **match) is not None), None)
+    hits = next((promtext.total(samples, n, **match) for n in _PREFIX_HITS
+                 if promtext.total(samples, n, **match) is not None), None)
+    drafts = next((promtext.total(samples, n, **match) for n in _SPEC_DRAFTS
+                   if promtext.total(samples, n, **match) is not None), None)
+    draft_tokens = next((promtext.total(samples, n, **match) for n in _SPEC_DRAFT_TOKENS
+                         if promtext.total(samples, n, **match) is not None), None)
+    accepted = next((promtext.total(samples, n, **match) for n in _SPEC_ACCEPTED
+                     if promtext.total(samples, n, **match) is not None), None)
+    return _efficiency(state_key, queries, hits, None, drafts, draft_tokens, accepted)
+
+
 def _by_label(samples: list, name: str, label: str) -> dict[str, float]:
     """Sum one metric's samples per value of `label` (samples without the label are skipped)."""
     out: dict[str, float] = {}
@@ -134,6 +296,19 @@ def _by_label(samples: list, name: str, label: str) -> dict[str, float]:
         if smp.name == name and label in smp.labels:
             out[smp.labels[label]] = out.get(smp.labels[label], 0.0) + smp.value
     return out
+
+
+def _by_label_names(samples: list, names: tuple[str, ...], label: str) -> dict[str, float]:
+    """_by_label for renamed metric families: first name with any sample wins."""
+    for name in names:
+        found = _by_label(samples, name, label)
+        if found:
+            return found
+    return {}
+
+
+def _sum_all(by_url: dict[str, float]) -> float | None:
+    return sum(by_url.values()) if by_url else None
 
 
 def _alnum(text: str) -> str:
@@ -187,12 +362,20 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
     out_tok = _by_label(samples, "vllm:output_tokens_total", "server")
     in_tok = _by_label(samples, "vllm:input_tokens_total", "server")
     incoming = _by_label(samples, "vllm:num_incoming_requests_total", "model")
+    # Efficiency counters arrive per engine (server=<url>); the router also
+    # mirrors each engine's cumulative prefix hit ratio as a gauge.
+    pcq = _by_label_names(samples, _PREFIX_QUERIES, "server")
+    pch = _by_label_names(samples, _PREFIX_HITS, "server")
+    pcr = _by_label(samples, _PREFIX_RATE, "server")
+    sd_drafts = _by_label_names(samples, _SPEC_DRAFTS, "server")
+    sd_draft_tok = _by_label_names(samples, _SPEC_DRAFT_TOKENS, "server")
+    sd_accepted = _by_label_names(samples, _SPEC_ACCEPTED, "server")
 
     def _nonneg(v: float | None) -> float | None:
         return v if v is not None and v >= 0 else None  # the router reports -1 for "no data"
 
     engines = []
-    for url in sorted(set(running) | set(out_tok) | set(healthy)):
+    for url in sorted(set(running) | set(out_tok) | set(healthy) | set(pcq) | set(pcr)):
         engines.append({
             "url": url,
             "model": match_engine_model(url, models),
@@ -205,6 +388,8 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
             "itl_ms": _nonneg(itl.get(url)) * 1000.0 if _nonneg(itl.get(url)) is not None else None,
             "out_tok_s": _series_rate(name, "out", url, now, out_tok.get(url)),
             "in_tok_s": _series_rate(name, "in", url, now, in_tok.get(url)),
+            **_efficiency(f"{name}:e:{url}", pcq.get(url), pch.get(url), pcr.get(url),
+                          sd_drafts.get(url), sd_draft_tok.get(url), sd_accepted.get(url)),
         })
 
     # One engine and one model left over after name matching: they belong together.
@@ -223,6 +408,20 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
             return sum(vals) if vals else None
 
         itls = [e["itl_ms"] for e in mine if e["itl_ms"] is not None]
+        mestat = _efficiency(
+            f"{name}:m:{m}",
+            sum((pcq.get(e["url"]) or 0.0) for e in mine) if any(e["url"] in pcq for e in mine) else None,
+            sum((pch.get(e["url"]) or 0.0) for e in mine) if any(e["url"] in pch for e in mine) else None,
+            None,
+            sum((sd_drafts.get(e["url"]) or 0.0) for e in mine) if any(e["url"] in sd_drafts for e in mine) else None,
+            sum((sd_draft_tok.get(e["url"]) or 0.0) for e in mine) if any(e["url"] in sd_draft_tok for e in mine) else None,
+            sum((sd_accepted.get(e["url"]) or 0.0) for e in mine) if any(e["url"] in sd_accepted for e in mine) else None,
+        )
+        if mestat["eff_prefix_hit_pct"] is None:  # gauge-only router: plain mean of engine ratios
+            ratios = [e["eff_prefix_hit_pct"] for e in mine if e.get("eff_prefix_hit_pct") is not None]
+            if ratios:
+                mestat["eff_prefix_hit_pct"] = round(sum(ratios) / len(ratios), 1)
+                mestat["eff_prefix_counters"] = True
         model_stats[m] = {
             "rps": rps,
             "running": _int(_sum("running")),
@@ -231,11 +430,23 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
             "itl_ms": sum(itls) / len(itls) if itls else None,
             "kv_cache_pct": None,
             "engines": len(mine),
+            **mestat,
         }
 
     def _total(field: str) -> float | None:
         vals = [e[field] for e in engines if e[field] is not None]
         return sum(vals) if vals else None
+
+    total_eff = _efficiency(
+        f"{name}:total",
+        _sum_all(pcq), _sum_all(pch), None,
+        _sum_all(sd_drafts), _sum_all(sd_draft_tok), _sum_all(sd_accepted),
+    )
+    if total_eff["eff_prefix_hit_pct"] is None:  # gauge-only router: mean of engine ratios
+        ratios = [e["eff_prefix_hit_pct"] for e in engines if e.get("eff_prefix_hit_pct") is not None]
+        if ratios:
+            total_eff["eff_prefix_hit_pct"] = round(sum(ratios) / len(ratios), 1)
+            total_eff["eff_prefix_counters"] = True
 
     return {
         "kind": "vllm-router",
@@ -247,6 +458,7 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
         "loaded_models": [],
         "engines": engines,
         "model_stats": model_stats,
+        **total_eff,
     }
 
 
@@ -271,6 +483,7 @@ async def scrape_vllm(client: httpx.AsyncClient, target: dict, now: float) -> di
     run_by = _by_label(samples, "vllm:num_requests_running", "model_name")
     wait_by = _by_label(samples, "vllm:num_requests_waiting", "model_name")
     for m in sorted(set(run_by) | set(gen_by)):
+        estats = _eff_from_samples(f'{target["name"]}:m:{m}', samples, model_name=m)
         model_stats[m] = {
             "rps": _series_rate(target["name"], "success", m, now, req_by.get(m)),
             "running": _int(run_by.get(m)),
@@ -279,6 +492,7 @@ async def scrape_vllm(client: httpx.AsyncClient, target: dict, now: float) -> di
             "itl_ms": None,
             "kv_cache_pct": kv_by[m] * 100.0 if kv_by.get(m) is not None else None,
             "engines": 1,
+            **estats,
         }
     return {
         "kind": "vllm",
@@ -290,6 +504,7 @@ async def scrape_vllm(client: httpx.AsyncClient, target: dict, now: float) -> di
         "loaded_models": [],
         "engines": [],
         "model_stats": model_stats,
+        **_eff_from_samples(f'{target["name"]}:total', samples),
     }
 
 
@@ -364,6 +579,7 @@ def base_stat(target: dict) -> dict[str, Any]:
         "gpu_host": target.get("gpu_host"),
         "gpu_indices": target.get("gpu_indices"),
         "metric_notes": {},
+        **empty_eff(),
     }
 
 

@@ -300,3 +300,29 @@ def model_hints(argv: list[str]) -> list[str]:
         if name and name not in out:
             out.append(name)
     return out
+
+
+# Deployment-efficiency switches we can read straight off the command line. Observability
+# needs them because an absent counter means different things when the feature was never
+# launched versus when the engine simply doesn't publish it.
+SPEC_FLAGS = ("--speculative-config", "--speculative-model",
+              "--num-speculative-tokens", "--speculative-token-map")
+PREFIX_ON = "--enable-prefix-caching"
+PREFIX_OFF = ("--no-enable-prefix-caching", "--disable-prefix-caching")
+
+
+def deploy_flags(argv: list[str]) -> Optional[dict]:
+    """Efficiency settings stated on the command line: {"enable_prefix_caching": bool,
+    "speculative_decoding": True}. None when the argv states none of them."""
+    if not argv:
+        return None
+    flags: dict = {}
+    for entry in argv:
+        token = entry.split("=", 1)[0]
+        if token in PREFIX_OFF:  # Checked before the positive form: it is a substring.
+            flags["enable_prefix_caching"] = False
+        elif token == PREFIX_ON:
+            flags["enable_prefix_caching"] = True
+        if token in SPEC_FLAGS:
+            flags["speculative_decoding"] = True
+    return flags or None

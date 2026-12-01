@@ -159,6 +159,9 @@ async def anthropic_messages_endpoint(
         if isinstance(body, dict):
             body["model"] = resolved_model
 
+    from ..tracking import record_model
+    record_model(request.client.host if request.client else "unknown", model)
+
     owner_id, is_admin_ui = get_owner_id_from_request(request)
     
     enable_budget = await config_service.get_setting(session, "ENABLE_BUDGET_ENFORCEMENT", "true")
@@ -687,6 +690,9 @@ async def _proxy_request_core(
         model = clean_model
         if isinstance(body, dict):
             body["model"] = clean_model
+
+    from ..tracking import record_model
+    record_model(request.client.host if request.client else "unknown", model)
 
     owner_id, is_admin_ui = get_owner_id_from_request(request)
 

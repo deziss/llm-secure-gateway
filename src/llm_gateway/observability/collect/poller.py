@@ -416,6 +416,7 @@ async def poll_once(
 
     # Attribution is pure (no I/O). It mutates the process dicts shared with _hosts.
     gpu_mod.attribute_processes(targets, list(_hosts.values()))
+    gpu_mod.publish_deploy_flags(targets, list(_servers.values()))
     if "server" in want:
         record_poll_metrics()
 
@@ -448,6 +449,9 @@ def record_poll_metrics() -> None:
             continue
         model_stats = s_data.get("model_stats") or {}
         models = list(t.get("models") or [])
+        # Rollups keep the windowed efficiency ratio when the scraper could
+        # compute one (since previous scrape), else fall back to the engine's
+        # cumulative ratio; the historical average then tracks "recent effort".
         if model_stats:
             for m, mstat in model_stats.items():
                 store.record_server_scrape(
@@ -459,6 +463,8 @@ def record_poll_metrics() -> None:
                     server_running=mstat.get("running"),
                     server_waiting=mstat.get("waiting"),
                     kv_cache_pct=mstat.get("kv_cache_pct"),
+                    prefix_hit_pct=_first_num(mstat, "eff_prefix_hit_pct_win", "eff_prefix_hit_pct"),
+                    spec_accept_pct=_first_num(mstat, "eff_spec_accept_pct_win", "eff_spec_accept_pct"),
                 )
         elif models:
             for m in models:
@@ -471,7 +477,17 @@ def record_poll_metrics() -> None:
                     server_running=s_data.get("running"),
                     server_waiting=s_data.get("waiting"),
                     kv_cache_pct=s_data.get("kv_cache_pct"),
+                    prefix_hit_pct=_first_num(s_data, "eff_prefix_hit_pct_win", "eff_prefix_hit_pct"),
+                    spec_accept_pct=_first_num(s_data, "eff_spec_accept_pct_win", "eff_spec_accept_pct"),
                 )
+
+
+def _first_num(d: dict, *keys: str):
+    for k in keys:
+        v = d.get(k)
+        if v is not None:
+            return v
+    return None
 
 
 def _get_insert_stmt(session: AsyncSession, model_cls):
@@ -534,6 +550,10 @@ async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
                     "server_waiting_sum": ModelTelemetryRollup.server_waiting_sum + stmt.excluded.server_waiting_sum,
                     "kv_cache_pct_sum": ModelTelemetryRollup.kv_cache_pct_sum + stmt.excluded.kv_cache_pct_sum,
                     "server_scrape_count": ModelTelemetryRollup.server_scrape_count + stmt.excluded.server_scrape_count,
+                    "prefix_hit_pct_sum": ModelTelemetryRollup.prefix_hit_pct_sum + stmt.excluded.prefix_hit_pct_sum,
+                    "prefix_hit_count": ModelTelemetryRollup.prefix_hit_count + stmt.excluded.prefix_hit_count,
+                    "spec_accept_pct_sum": ModelTelemetryRollup.spec_accept_pct_sum + stmt.excluded.spec_accept_pct_sum,
+                    "spec_accept_count": ModelTelemetryRollup.spec_accept_count + stmt.excluded.spec_accept_count,
                 },
             )
             await sess.execute(stmt)

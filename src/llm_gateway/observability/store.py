@@ -100,6 +100,12 @@ class _MinuteBucket:
     server_waiting_sum: int = 0
     kv_cache_pct_sum: float = 0.0
     server_scrape_count: int = 0
+    # Efficiency ratios carry their own sample counts: engines without prefix
+    # counters (or spec decoding on) must not dilute the average.
+    prefix_hit_pct_sum: float = 0.0
+    prefix_hit_count: int = 0
+    spec_accept_pct_sum: float = 0.0
+    spec_accept_count: int = 0
 
 
 @dataclass
@@ -369,6 +375,8 @@ class LiveStats:
         server_running: Optional[int] = None,
         server_waiting: Optional[int] = None,
         kv_cache_pct: Optional[float] = None,
+        prefix_hit_pct: Optional[float] = None,
+        spec_accept_pct: Optional[float] = None,
         now: Optional[float | datetime] = None,
     ) -> None:
         with self._lock:
@@ -384,6 +392,12 @@ class LiveStats:
                 mb.server_waiting_sum += server_waiting
             if kv_cache_pct is not None:
                 mb.kv_cache_pct_sum += kv_cache_pct
+            if prefix_hit_pct is not None:
+                mb.prefix_hit_pct_sum += prefix_hit_pct
+                mb.prefix_hit_count += 1
+            if spec_accept_pct is not None:
+                mb.spec_accept_pct_sum += spec_accept_pct
+                mb.spec_accept_count += 1
             mb.server_scrape_count += 1
 
     # ------------------------------------------------------------------- reads
@@ -422,6 +436,10 @@ class LiveStats:
                 "server_waiting_sum": b.server_waiting_sum,
                 "kv_cache_pct_sum": b.kv_cache_pct_sum,
                 "server_scrape_count": b.server_scrape_count,
+                "prefix_hit_pct_sum": b.prefix_hit_pct_sum,
+                "prefix_hit_count": b.prefix_hit_count,
+                "spec_accept_pct_sum": b.spec_accept_pct_sum,
+                "spec_accept_count": b.spec_accept_count,
             })
         return out
 

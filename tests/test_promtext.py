@@ -210,3 +210,40 @@ def test_attribution_uses_engine_models_when_cmdline_is_opaque():
     gpus2, how2 = gpu.model_gpus(server, "other-model", hosts)
     assert how2 == "none" and gpus2 == []
     assert "No process for this model" in gpu.gpu_note(server, "other-model", hosts, "none")
+
+
+def test_attribution_attaches_engine_launch_flags_to_server():
+    """The agent's read of the vLLM command line lands on the server, so a dash in the efficiency
+    column can be explained by how the engine was launched. Two engines on one host are told
+    apart by the models they advertise; an agent that says nothing leaves the flags unknown."""
+    gpus = [gpu._gpu("gpu-a", 0, vendor="nvidia", mem_used_mib=1000, processes=[])]
+    hosts = [{"name": "gpu-a", "gpus": gpus, "engines": [
+        {"kind": "vllm", "pids": [10], "models": ["qwen3-30b-fp8"], "urls": ["http://127.0.0.1:8000"],
+         "deploy_flags": {"enable_prefix_caching": False, "speculative_decoding": True}},
+        {"kind": "ollama", "pids": [20], "models": ["llama3"], "urls": ["http://127.0.0.1:11434"],
+         "deploy_flags": None},
+    ]}]
+    targets = [{"name": "vllm-a", "models": ["Qwen3-30B-FP8"], "gpu_host": "gpu-a"},
+               {"name": "ollama-a", "models": ["llama3"], "gpu_host": "gpu-a"},
+               {"name": "remote-b", "models": ["qwen3-30b"], "gpu_host": "gpu-b"}]
+    gpu.attribute_processes(targets, hosts)
+    assert targets[0]["deploy_prefix_caching"] is False and targets[0]["deploy_spec_decode"] is True
+    assert targets[1]["deploy_prefix_caching"] is None and targets[1]["deploy_spec_decode"] is None
+    assert targets[2]["deploy_prefix_caching"] is None  # never matched an agent host
+
+    stores = [{"name": "vllm-a"}, {"name": "ollama-a"}, {"name": "remote-b"}]
+    gpu.publish_deploy_flags(targets, stores)
+    assert stores[0]["deploy_prefix_caching"] is False and stores[0]["deploy_spec_decode"] is True
+    assert stores[1]["deploy_prefix_caching"] is None and stores[2]["deploy_spec_decode"] is None
+
+
+def test_attribution_launch_flags_stay_unknown_when_ambiguous():
+    """A server with no model list on a host running several engines cannot be pinned to one
+    launch line, so its flags stay unknown rather than borrowed from a neighbour."""
+    hosts = [{"name": "gpu-a", "gpus": [], "engines": [
+        {"kind": "vllm", "pids": [1], "models": ["a"], "deploy_flags": {"enable_prefix_caching": False}},
+        {"kind": "vllm", "pids": [2], "models": ["b"], "deploy_flags": {"enable_prefix_caching": True}},
+    ]}]
+    targets = [{"name": "vllm-a", "models": [], "gpu_host": "gpu-a"}]
+    gpu.attribute_processes(targets, hosts)
+    assert targets[0]["deploy_prefix_caching"] is None

@@ -122,14 +122,30 @@ Liveness probe. No authentication required.
 Returns admin dashboard HTML (UI endpoint).
 
 ### `GET /admin/active-ips`
-List IP addresses active within the last 5 minutes.
+List IP addresses active within the last 5 minutes, with requester detail.
 
 **Response `200`**
 ```json
 [
-  { "ip": "192.168.1.10", "last_seen_seconds_ago": 12 }
+  {
+    "ip": "192.168.48.6",
+    "last_seen_seconds_ago": 12,
+    "real_ip": "203.0.113.9",
+    "ip_display": "203.0.113.9",
+    "user_agent": "OpenAI/Python 1.35.0",
+    "client_tool": "openai-python",
+    "request_count": 12,
+    "last_method": "POST",
+    "last_path": "/v1/chat/completions",
+    "models": ["qwen3-30b-fp8"]
+  }
 ]
 ```
+
+`real_ip` is the left-most `X-Forwarded-For` hop (or `X-Real-IP`) when the gateway sits
+behind a proxy, else `null` and `ip_display` falls back to `ip`. `client_tool` is sniffed
+from the User-Agent (`openai-python`, `curl`, `langchain`, `vscode/cursor`, browsers…) and
+is `null` when unrecognised. `models` holds up to the 3 most recent models the IP called.
 
 ### `GET /admin/metrics`
 System metrics snapshot.

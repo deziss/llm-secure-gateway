@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .collect import MIB, AmdCollector, NvidiaCollector
-from .engines import Discovery, budget_from_env, interval_from_env
+from .engines import VLLM, Discovery, budget_from_env, interval_from_env
 from .procs import Memo, enrich, model_hints, process_identity
 
 logger = logging.getLogger("llm_gpu_agent")
@@ -179,15 +179,25 @@ def metrics_text(doc: dict) -> str:
     emit("llm_gpu_process_memory_bytes", "GPU memory used by one process", proc_rows)
 
     engine_rows, model_rows = [], []
+    prefix_rows, spec_rows = [], []
     for e in doc.get("engines") or []:
         labels = {"host": host, "engine": e.get("name") or "", "url": (e.get("urls") or [""])[0]}
         engine_rows.append((dict(labels), 1))
+        if e.get("kind") == VLLM:
+            flags = e.get("deploy_flags") or {}
+            # vLLM has prefix caching on unless the command line says otherwise; speculating is opt-in.
+            prefix_rows.append((dict(labels), 0 if flags.get("enable_prefix_caching") is False else 1))
+            spec_rows.append((dict(labels), 1 if flags.get("speculative_decoding") else 0))
         for model in e.get("models") or []:
             per_model = dict(labels)
             per_model["model"] = model
             model_rows.append((per_model, 1))
     emit("llm_gpu_engine_info", "Inference engine detected on this host", engine_rows)
     emit("llm_gpu_engine_models", "Model served by a detected engine", model_rows)
+    emit("llm_gpu_engine_prefix_caching_enabled",
+         "vLLM prefix caching enabled at launch (1 on, 0 explicitly disabled)", prefix_rows)
+    emit("llm_gpu_engine_speculative_decoding_enabled",
+         "vLLM speculative decoding enabled at launch", spec_rows)
     return "\n".join(lines) + "\n"
 
 

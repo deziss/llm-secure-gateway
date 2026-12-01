@@ -34,6 +34,7 @@ from ..routers.admin import require_admin, require_manager
 from ..services.config_service import _backends_cache, _settings_cache
 from .collect import gpu as gpu_mod
 from .collect import poller
+from .collect import servers as servers_mod
 from .collect.groups import OVERRIDES_KEY, group_key, load_overrides, validate_overrides
 from .store import calculate_percentile
 from .traces import get_trace_buffer
@@ -96,6 +97,15 @@ def _mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def _first_num(d: dict, *keys: str):
+    """First non-None value among `keys` — windowed metric before cumulative."""
+    for k in keys:
+        v = d.get(k)
+        if v is not None:
+            return v
+    return None
+
+
 def merge_models(replica_rows: list[list[dict]]) -> list[dict]:
     """Sum counts and rates per (server, model) across replicas."""
     acc: dict[tuple[str, str], dict] = {}
@@ -128,6 +138,24 @@ def merge_models(replica_rows: list[list[dict]]) -> list[dict]:
         m["tok_s_decode_live"] = _mean(decode.get(("live",) + key, []))
         m["ttft_p50_ms"] = _mean(ttft.get(key, []))
     return list(acc.values())
+
+
+def _notes_with_deploy(srv: dict) -> dict:
+    """Stored notes, sharpened by what the agent read off the engine's command line.
+
+    Notes are built at scrape time, when the agent's deployment flags may not be known yet, so
+    they hedge about the engine version. Once the agent answers, the efficiency notes are
+    recomputed with the real launch settings; every other note is left exactly as scraped.
+    """
+    notes = srv.get("metric_notes") or {}
+    if srv.get("deploy_prefix_caching") is None and srv.get("deploy_spec_decode") is None:
+        return notes
+    recomputed = servers_mod.metric_notes(srv.get("server_type") or srv.get("kind"), srv, srv)
+    out = dict(notes)
+    for key in ("eff_prefix_hit_pct", "eff_spec_accept_pct"):
+        if key in recomputed:
+            out[key] = recomputed[key]
+    return out
 
 
 _GATEWAY_ZERO = {
@@ -166,6 +194,14 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
                 "server_rps": stats.get("rps"), "server_running": stats.get("running"),
                 "server_waiting": stats.get("waiting"), "server_tok_s": stats.get("out_tok_s"),
                 "kv_cache_pct": stats.get("kv_cache_pct"),
+                # Windowed ratio answers "is the optimization earning its keep
+                # right now"; the cumulative one only backs it up when the
+                # window has no traffic yet.
+                "eff_prefix_hit_pct": _first_num(stats, "eff_prefix_hit_pct_win", "eff_prefix_hit_pct"),
+                "eff_spec_accept_pct": _first_num(stats, "eff_spec_accept_pct_win", "eff_spec_accept_pct"),
+                "eff_prefix_hit_pct_cum": stats.get("eff_prefix_hit_pct"),
+                "eff_prefix_queries_win": stats.get("eff_prefix_queries_win"),
+                "eff_spec_tokens_per_draft": stats.get("eff_spec_tokens_per_draft"),
                 # The engine's own ITL wins; otherwise keep the gateway-measured one
                 # the live snapshot already computed (routers report none).
                 "itl_ms": stats.get("itl_ms") if stats.get("itl_ms") is not None else row.get("itl_ms"),
@@ -178,16 +214,24 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
                 "server_rps": None, "server_running": srv.get("running"),
                 "server_waiting": srv.get("waiting"), "server_tok_s": srv.get("gen_tok_s"),
                 "kv_cache_pct": srv.get("kv_cache_pct"), "itl_ms": row.get("itl_ms"), "engines": None,
+                "eff_prefix_hit_pct": _first_num(srv, "eff_prefix_hit_pct_win", "eff_prefix_hit_pct"),
+                "eff_spec_accept_pct": _first_num(srv, "eff_spec_accept_pct_win", "eff_spec_accept_pct"),
+                "eff_prefix_hit_pct_cum": srv.get("eff_prefix_hit_pct"),
+                "eff_prefix_queries_win": srv.get("eff_prefix_queries_win"),
+                "eff_spec_tokens_per_draft": srv.get("eff_spec_tokens_per_draft"),
                 "server_scope": "server",
             }
         else:
             server_side = {"server_rps": None, "server_running": None, "server_waiting": None,
                            "server_tok_s": None, "kv_cache_pct": None, "itl_ms": None, "engines": None,
+                           "eff_prefix_hit_pct": None, "eff_spec_accept_pct": None,
+                           "eff_prefix_hit_pct_cum": None, "eff_prefix_queries_win": None,
+                           "eff_spec_tokens_per_draft": None,
                            "server_scope": None}
         row.update(server_side)
         row["server_status"] = srv.get("status")
         # Blank cells are explained by the engine's own capabilities, not left to guesswork.
-        row["metric_notes"] = (srv.get("metric_notes") or {}) if srv else {}
+        row["metric_notes"] = _notes_with_deploy(srv) if srv else {}
         out.append(row)
     out.sort(key=lambda r: (str(r.get("server")), str(r.get("model"))))
     return out
@@ -273,6 +317,9 @@ def build_groups(models: list[dict], servers: list[dict], hosts: list[dict],
             "server_running": m.get("server_running"),
             "server_waiting": m.get("server_waiting"),
             "kv_cache_pct": m.get("kv_cache_pct"),
+            "eff_prefix_hit_pct": m.get("eff_prefix_hit_pct"),
+            "eff_spec_accept_pct": m.get("eff_spec_accept_pct"),
+            "eff_spec_tokens_per_draft": m.get("eff_spec_tokens_per_draft"),
             "server_scope": m.get("server_scope"),
             "gpus": gpu_mod.summarize(gpus, attribution),
             "gpu_attribution": attribution,
@@ -366,6 +413,10 @@ def _downsample_rollups(
         s_run = round(sum(r.server_running_sum for r in b_rows) / sc, 2) if sc > 0 else None
         s_wait = round(sum(r.server_waiting_sum for r in b_rows) / sc, 2) if sc > 0 else None
         kv = round(sum(r.kv_cache_pct_sum for r in b_rows) / sc, 2) if sc > 0 else None
+        pfx_c = sum(r.prefix_hit_count for r in b_rows)
+        pfx = round(sum(r.prefix_hit_pct_sum for r in b_rows) / pfx_c, 2) if pfx_c > 0 else None
+        spec_c = sum(r.spec_accept_count for r in b_rows)
+        spec = round(sum(r.spec_accept_pct_sum for r in b_rows) / spec_c, 2) if spec_c > 0 else None
 
         samp = sum(r.samples_count for r in b_rows)
         wait_avg = round(sum(r.waiting_sum for r in b_rows) / samp, 2) if samp > 0 else 0
@@ -386,6 +437,8 @@ def _downsample_rollups(
             "server_running": s_run,
             "server_waiting": s_wait,
             "kv_cache_pct": kv,
+            "eff_prefix_hit_pct": pfx,
+            "eff_spec_accept_pct": spec,
             "waiting": wait_avg,
             "generating": gen_avg,
         })
@@ -421,6 +474,10 @@ def _downsample_rollups(
     server_running_avg = round(sum(r.server_running_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
     server_waiting_avg = round(sum(r.server_waiting_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
     kv_cache_pct_avg = round(sum(r.kv_cache_pct_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
+    pfx_avg_c = sum(r.prefix_hit_count for r in rows)
+    prefix_hit_avg = round(sum(r.prefix_hit_pct_sum for r in rows) / pfx_avg_c, 2) if pfx_avg_c > 0 else None
+    spec_avg_c = sum(r.spec_accept_count for r in rows)
+    spec_accept_avg = round(sum(r.spec_accept_pct_sum for r in rows) / spec_avg_c, 2) if spec_avg_c > 0 else None
 
     summary = {
         "avg_rps": avg_rps,
@@ -439,6 +496,8 @@ def _downsample_rollups(
         "server_running_avg": server_running_avg,
         "server_waiting_avg": server_waiting_avg,
         "kv_cache_pct_avg": kv_cache_pct_avg,
+        "eff_prefix_hit_pct_avg": prefix_hit_avg,
+        "eff_spec_accept_pct_avg": spec_accept_avg,
     }
     return summary, points
 
@@ -494,6 +553,8 @@ async def history(
                     "server_running_avg": None,
                     "server_waiting_avg": None,
                     "kv_cache_pct_avg": None,
+                    "eff_prefix_hit_pct_avg": None,
+                    "eff_spec_accept_pct_avg": None,
                 }
                 dummy_series = [
                     {
@@ -528,20 +589,26 @@ async def history(
                 m["server_running_avg"] = mstat.get("running")
                 m["server_waiting_avg"] = mstat.get("waiting")
                 m["kv_cache_pct_avg"] = mstat.get("kv_cache_pct")
+                m["eff_prefix_hit_pct_avg"] = _first_num(mstat, "eff_prefix_hit_pct_win", "eff_prefix_hit_pct")
+                m["eff_spec_accept_pct_avg"] = _first_num(mstat, "eff_spec_accept_pct_win", "eff_spec_accept_pct")
             elif srv:
                 m["server_rps"] = None
                 m["server_tok_s"] = srv.get("gen_tok_s")
                 m["server_running_avg"] = srv.get("running")
                 m["server_waiting_avg"] = srv.get("waiting")
                 m["kv_cache_pct_avg"] = srv.get("kv_cache_pct")
+                m["eff_prefix_hit_pct_avg"] = _first_num(srv, "eff_prefix_hit_pct_win", "eff_prefix_hit_pct")
+                m["eff_spec_accept_pct_avg"] = _first_num(srv, "eff_spec_accept_pct_win", "eff_spec_accept_pct")
             # Explain dashes the engine cannot produce (router queue depth, KV cache...).
-            m["metric_notes"] = srv.get("metric_notes") or {}
+            m["metric_notes"] = _notes_with_deploy(srv)
             if "summary" in m:
                 m["summary"]["server_rps"] = m.get("server_rps")
                 m["summary"]["server_tok_s"] = m.get("server_tok_s")
                 m["summary"]["server_running_avg"] = m.get("server_running_avg")
                 m["summary"]["server_waiting_avg"] = m.get("server_waiting_avg")
                 m["summary"]["kv_cache_pct_avg"] = m.get("kv_cache_pct_avg")
+                m["summary"]["eff_prefix_hit_pct_avg"] = m.get("eff_prefix_hit_pct_avg")
+                m["summary"]["eff_spec_accept_pct_avg"] = m.get("eff_spec_accept_pct_avg")
 
         return {
             "timeframe": "1s",
@@ -591,7 +658,7 @@ async def history(
     for srv in snapshot.get("servers", []):
         s_name = srv.get("name")
         s_type = srv.get("server_type") or srv.get("kind", "unknown")
-        server_notes[s_name] = srv.get("metric_notes") or {}
+        server_notes[s_name] = _notes_with_deploy(srv)
         for mdl in srv.get("models", []):
             if (server is None or server == s_name) and (model is None or model == mdl):
                 key = (s_name, s_type, mdl)

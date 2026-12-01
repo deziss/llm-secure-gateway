@@ -77,3 +77,23 @@ def test_model_gpus_per_model_and_hidden_model():
     gpus, how = model_gpus(srv, "Qwen3-30B-A3B", [host])
     assert how == "process" and [g["index"] for g in gpus] == [0]
     assert model_gpus(srv, "elsewhere", [host]) == ([], "none")
+
+
+def test_rows_use_launch_flags_to_explain_missing_counters():
+    """A stored note was written before the agent answered; once it does, the row says what the
+    engine was actually launched with. With no flags known the scraped note is kept verbatim."""
+    from llm_gateway.observability.collect.servers import NOTE_PREFIX_DISABLED, NOTE_PREFIX_UNSUPPORTED
+
+    def row(deploy):
+        srv = {"name": "v1", "server_type": "vllm", "status": "ok", "models": ["m"],
+               "eff_prefix_counters": None,
+               "metric_notes": {"eff_prefix_hit_pct": NOTE_PREFIX_UNSUPPORTED, "itl_ms": "hedge"}}
+        srv.update(deploy)
+        return with_server_rows([], [srv])[0]
+
+    assert row({})["metric_notes"]["eff_prefix_hit_pct"] == NOTE_PREFIX_UNSUPPORTED
+    assert row({"deploy_prefix_caching": False, "deploy_spec_decode": None})[
+        "metric_notes"]["eff_prefix_hit_pct"] == NOTE_PREFIX_DISABLED
+    assert row({"deploy_prefix_caching": None, "deploy_spec_decode": None})[
+        "metric_notes"]["eff_prefix_hit_pct"] == NOTE_PREFIX_UNSUPPORTED
+    assert row({"deploy_prefix_caching": False})["metric_notes"]["itl_ms"] == "hedge"

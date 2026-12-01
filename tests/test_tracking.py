@@ -5,6 +5,7 @@ Updated to use _active_ips private state after refactor.
 import pytest
 import time
 import llm_gateway.tracking as tracking_mod
+from llm_gateway.tracking import _IpRecord
 
 
 class TestIPTracking:
@@ -20,8 +21,8 @@ class TestIPTracking:
         from llm_gateway.tracking import get_active_ips
 
         now = time.time()
-        tracking_mod._active_ips["192.168.1.1"] = now
-        tracking_mod._active_ips["192.168.1.2"] = now - 60
+        tracking_mod._active_ips["192.168.1.1"] = _IpRecord(now)
+        tracking_mod._active_ips["192.168.1.2"] = _IpRecord(now - 60)
 
         result = get_active_ips()
         assert len(result) == 2
@@ -33,8 +34,8 @@ class TestIPTracking:
         from llm_gateway.tracking import get_active_ips
 
         now = time.time()
-        tracking_mod._active_ips["recent.ip"] = now
-        tracking_mod._active_ips["old.ip"] = now - 400  # > 5 min
+        tracking_mod._active_ips["recent.ip"] = _IpRecord(now)
+        tracking_mod._active_ips["old.ip"] = _IpRecord(now - 400)  # > 5 min
 
         result = get_active_ips()
         assert len(result) == 1
@@ -43,7 +44,7 @@ class TestIPTracking:
     def test_get_active_ips_includes_last_seen(self):
         from llm_gateway.tracking import get_active_ips
 
-        tracking_mod._active_ips["test.ip"] = time.time() - 30
+        tracking_mod._active_ips["test.ip"] = _IpRecord(time.time() - 30)
 
         result = get_active_ips()
         assert len(result) == 1
@@ -69,7 +70,7 @@ class TestIPTracking:
         from llm_gateway.tracking import IPTrackingMiddleware
 
         middleware = IPTrackingMiddleware(app=MagicMock())
-        tracking_mod._active_ips["stale.ip"] = time.time() - 400
+        tracking_mod._active_ips["stale.ip"] = _IpRecord(time.time() - 400)
         tracking_mod._last_cleanup = 0.0  # force cleanup sweep
 
         request = MagicMock()

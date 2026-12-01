@@ -428,6 +428,10 @@ class ModelTelemetryRollup(SQLModel, table=True):
     server_waiting_sum: int = Field(default=0)
     kv_cache_pct_sum: float = Field(default=0.0)
     server_scrape_count: int = Field(default=0)
+    prefix_hit_pct_sum: float = Field(default=0.0)
+    prefix_hit_count: int = Field(default=0)
+    spec_accept_pct_sum: float = Field(default=0.0)
+    spec_accept_count: int = Field(default=0)
 
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
 

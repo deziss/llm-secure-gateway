@@ -4,17 +4,126 @@ _ACTIVE_WINDOW = 300      # seconds — IPs inactive longer than this are droppe
 _CLEANUP_INTERVAL = 60    # minimum seconds between cleanup sweeps
 _TRAFFIC_WINDOW = 30      # keep last 30 minutes of per-minute request counts
 
+_MAX_TRACKED_IPS = 10_000  # hard ceiling on tracked IPs (evict oldest beyond)
+_MAX_USER_AGENT = 200
+_MAX_PATH = 120
+_MAX_MODELS_PER_IP = 3
+
 # Class-level state so there is exactly one tracking dict regardless of how
 # many times the middleware class is instantiated (FastAPI wraps it).
-_active_ips: dict[str, float] = {}
+_active_ips: dict[str, "_IpRecord"] = {}
 _last_cleanup: float = 0.0
 
 # Rolling traffic counter: deque of (minute_timestamp, count) pairs
 _traffic_buckets: dict[int, int] = {}
 _traffic_last_prune: float = 0.0
 
+# Case-insensitive substring probes mapped to a canonical client label.
+# Order matters only for reporting: the first hit wins, so more specific
+# needles (tool SDKs) are listed before generic browser tokens.
+_CLIENT_TOOLS = (
+    ("python-httpx", "python-httpx"),
+    ("python-requests", "python-requests"),
+    ("openai/python", "openai-python"),
+    ("asyncopenai", "openai-python"),
+    ("langchain", "langchain"),
+    ("langsmith", "langchain"),
+    ("llama-index", "llama-index"),
+    ("llamaindex", "llama-index"),
+    ("ollama", "ollama"),
+    ("vscode", "vscode/cursor"),
+    ("continue", "continue"),
+    ("postman", "postman"),
+    ("go-http", "go-http"),
+    ("node-fetch", "node-fetch"),
+    ("axios", "axios"),
+    ("curl", "curl"),
+    ("wget", "wget"),
+    ("chrome", "chrome"),
+    ("chromium", "chrome"),
+    ("firefox", "firefox"),
+    ("safari", "safari"),
+)
 
-def _track_request(client_ip: str, path: str) -> None:
+
+def _client_tool(user_agent: str | None) -> str | None:
+    if not user_agent:
+        return None
+    ua = user_agent.lower()
+    for needle, label in _CLIENT_TOOLS:
+        if needle in ua:
+            return label
+    return None
+
+
+class _IpRecord:
+    """Per-IP sightings kept in memory for _ACTIVE_WINDOW seconds."""
+
+    __slots__ = ("last_seen", "count", "user_agent", "real_ip", "client_tool",
+                 "last_method", "last_path", "models")
+
+    def __init__(self, last_seen: float):
+        self.last_seen = last_seen
+        self.count = 0
+        self.user_agent: str | None = None
+        self.real_ip: str | None = None
+        self.client_tool: str | None = None
+        self.last_method: str | None = None
+        self.last_path: str | None = None
+        self.models: list[str] = []
+
+    def touch(self, method: str | None, path: str | None, headers: dict | None):
+        self.last_seen = time.time()
+        self.count += 1
+        if method:
+            self.last_method = method[:10]
+        if path:
+            self.last_path = path[:_MAX_PATH]
+        if headers:
+            ua = headers.get("user-agent")
+            if ua:
+                self.user_agent = ua[:_MAX_USER_AGENT]
+                self.client_tool = _client_tool(self.user_agent)
+            forwarded = headers.get("x-forwarded-for")
+            if forwarded and forwarded.split(",")[0].strip():
+                self.real_ip = forwarded.split(",")[0].strip()[:64]
+            elif headers.get("x-real-ip", "").strip():
+                self.real_ip = headers["x-real-ip"].strip()[:64]
+
+
+def _touch(client_ip: str, method: str | None = None, path: str | None = None,
+           headers: dict | None = None) -> "_IpRecord":
+    record = _active_ips.get(client_ip)
+    if record is None:
+        record = _IpRecord(0.0)
+        _active_ips[client_ip] = record
+    record.touch(method, path, headers)
+    return record
+
+
+def record_model(client_ip: str | None, model: str | None) -> None:
+    """Attach a model name to an IP's record (dedup, last 3 kept).
+
+    Safe to call from proxy handlers — never raises, never buffers bodies.
+    """
+    if not client_ip or not model or model == "unknown":
+        return
+    try:
+        record = _active_ips.get(client_ip)
+        if record is None:
+            record = _IpRecord(time.time())
+            _active_ips[client_ip] = record
+        name = model[:80]
+        if name in record.models:
+            record.models.remove(name)
+        record.models.append(name)
+        del record.models[:-_MAX_MODELS_PER_IP]
+    except Exception:
+        pass
+
+
+def _track_request(client_ip: str, path: str, method: str | None = None,
+                   headers: dict | None = None) -> None:
     """Record an IP sighting + per-minute proxy request count.
 
     Module-level so both the ASGI entrypoint and the legacy dispatch shim
@@ -24,7 +133,7 @@ def _track_request(client_ip: str, path: str) -> None:
     global _last_cleanup, _traffic_last_prune
 
     now = time.time()
-    _active_ips[client_ip] = now
+    _touch(client_ip, method=method, path=path, headers=headers)
 
     # Count only proxy requests (LLM traffic), not admin/auth/static/health
     is_proxy = not (
@@ -37,10 +146,16 @@ def _track_request(client_ip: str, path: str) -> None:
 
     if now - _last_cleanup >= _CLEANUP_INTERVAL:
         cutoff = now - _ACTIVE_WINDOW
-        stale = [ip for ip, ts in list(_active_ips.items()) if ts < cutoff]
+        stale = [ip for ip, rec in list(_active_ips.items())
+                 if rec.last_seen < cutoff]
         for ip in stale:
             del _active_ips[ip]
         _last_cleanup = now
+
+    if len(_active_ips) > _MAX_TRACKED_IPS:
+        by_age = sorted(_active_ips.items(), key=lambda kv: kv[1].last_seen)
+        for ip, _ in by_age[:len(_active_ips) - _MAX_TRACKED_IPS]:
+            del _active_ips[ip]
 
     # Prune old traffic buckets every 60s
     if now - _traffic_last_prune >= 60:
@@ -49,6 +164,18 @@ def _track_request(client_ip: str, path: str) -> None:
         for k in old_keys:
             del _traffic_buckets[k]
         _traffic_last_prune = now
+
+
+def _headers_from_scope(scope: dict) -> dict:
+    headers = {}
+    for raw_key, raw_value in scope.get("headers") or []:
+        try:
+            key = raw_key.decode("latin-1").lower()
+        except Exception:
+            continue
+        if key in ("user-agent", "x-forwarded-for", "x-real-ip") and key not in headers:
+            headers[key] = raw_value.decode("latin-1", "replace")
+    return headers
 
 
 class IPTrackingMiddleware:
@@ -64,7 +191,8 @@ class IPTrackingMiddleware:
 
         client = scope.get("client")
         client_ip = client[0] if client else "unknown"
-        _track_request(client_ip, scope["path"])
+        _track_request(client_ip, scope["path"], method=scope.get("method"),
+                       headers=_headers_from_scope(scope))
 
         await self.app(scope, receive, send)
 
@@ -72,19 +200,34 @@ class IPTrackingMiddleware:
     # dispatch-style.
     async def dispatch(self, request, call_next):
         client_ip = request.client.host if request.client else "unknown"
-        _track_request(client_ip, request.url.path)
+        headers = dict(request.headers) if request.headers else None
+        _track_request(client_ip, request.url.path,
+                       method=request.method, headers=headers)
         return await call_next(request)
 
 
 def get_active_ips() -> list[dict]:
-    """Return all IPs seen within the last 5 minutes."""
+    """Return all IPs seen within the last 5 minutes, with requester detail."""
     now = time.time()
     cutoff = now - _ACTIVE_WINDOW
-    return [
-        {"ip": ip, "last_seen_seconds_ago": int(now - ts)}
-        for ip, ts in _active_ips.items()
-        if ts >= cutoff
-    ]
+    result = []
+    for ip, rec in _active_ips.items():
+        if rec.last_seen < cutoff:
+            continue
+        real_ip = rec.real_ip or None
+        result.append({
+            "ip": ip,
+            "last_seen_seconds_ago": int(now - rec.last_seen),
+            "real_ip": real_ip,
+            "ip_display": real_ip or ip,
+            "user_agent": rec.user_agent,
+            "client_tool": rec.client_tool,
+            "request_count": rec.count,
+            "last_method": rec.last_method,
+            "last_path": rec.last_path,
+            "models": list(rec.models),
+        })
+    return result
 
 
 def get_traffic_history(minutes: int = 15) -> list[dict]:

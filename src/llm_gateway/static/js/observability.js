@@ -575,6 +575,8 @@
       const srvRun = summary.server_running_avg ?? m.server_running;
       const srvWait = summary.server_waiting_avg ?? m.server_waiting;
       const kvCache = summary.kv_cache_pct_avg ?? m.kv_cache_pct;
+      const prefixHit = summary.eff_prefix_hit_pct_avg ?? m.eff_prefix_hit_pct;
+      const specAccept = summary.eff_spec_accept_pct_avg ?? m.eff_spec_accept_pct;
       // Engine capability notes from the scraper: explains a dash instead of leaving one.
       const notes = m.metric_notes || {};
       const explain = (cell, field) => {
@@ -652,6 +654,13 @@
         : DASH;
       tr.appendChild(explain(td(run, "text-right tabular-nums"), "server_waiting"));
       tr.appendChild(explain(td(fmtPct(kvCache, 0), "text-right tabular-nums"), "kv_cache_pct"));
+      const prefixCell = explain(td(fmtPct(prefixHit, 1), "text-right tabular-nums"), "eff_prefix_hit_pct");
+      if (isNum(prefixHit) && prefixHit < 10) prefixCell.classList.add("text-warn");
+      tr.appendChild(prefixCell);
+      const specDetail = isNum(m.eff_spec_tokens_per_draft) ? ` · ${m.eff_spec_tokens_per_draft.toFixed(2)} tok/draft` : "";
+      const specCell = explain(td(fmtPct(specAccept, 1), "text-right tabular-nums"), "eff_spec_accept_pct");
+      if (specDetail && !specCell.title) specCell.title = "Mean tokens accepted per drafting round" + specDetail;
+      tr.appendChild(specCell);
       tr.appendChild(el("td", { cls: "px-3 py-1" }, [sparkline(sparkPoints)]));
 
       return tr;
@@ -878,6 +887,8 @@
           server_running: modelData?.server_running || 0,
           server_waiting: modelData?.server_waiting || 0,
           kv_cache_pct: modelData?.kv_cache_pct || 0,
+          eff_prefix_hit_pct: modelData?.eff_prefix_hit_pct ?? 0,
+          eff_spec_accept_pct: modelData?.eff_spec_accept_pct,
         });
       }
     }
@@ -1198,6 +1209,26 @@
               tension: 0.25,
               pointRadius: 2,
               yAxisID: "yPct",
+            },
+            // Same 0-100 axis as KV: all three measure engine memory/cache pressure.
+            {
+              label: "Prefix cache hit %",
+              data: timeseries.map((p) => (isNum(p.eff_prefix_hit_pct) ? Number(p.eff_prefix_hit_pct) : null)),
+              borderColor: "#0D9488",
+              backgroundColor: "transparent",
+              tension: 0.25,
+              pointRadius: 2,
+              yAxisID: "yPct",
+            },
+            {
+              label: "Spec accept %",
+              data: timeseries.map((p) => (isNum(p.eff_spec_accept_pct) ? Number(p.eff_spec_accept_pct) : null)),
+              borderColor: "#7C3AED",
+              borderDash: [4, 2],
+              backgroundColor: "transparent",
+              tension: 0.25,
+              pointRadius: 2,
+              yAxisID: "yPct",
             }
           ]
         },
@@ -1217,7 +1248,7 @@
               position: "right",
               grid: { drawOnChartArea: false },
               ticks: { color: "#F97316", font: { size: 10 } },
-              title: { display: true, text: "KV Cache %", color: "#F97316" }
+              title: { display: true, text: "KV / Prefix / Spec %", color: "#F97316" }
             }
           }
         }

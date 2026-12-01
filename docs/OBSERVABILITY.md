@@ -75,6 +75,36 @@ Clicking any model row on the **Observability** page opens a multi-chart diagnos
 3. **Token Volume**: Prompt vs. Completion token breakdown.
 4. **Server & GPU Telemetry**: Concurrency, KV cache usage, and VRAM attribution.
 
+### Deployment efficiency: prefix cache & speculative decoding
+
+Two **Prefix cache** and **Spec decode** columns answer "is the optimization this
+model was deployed with actually paying off?" — derived at scrape time from each
+engine's own counters (vLLM and vLLM routers; llama.cpp/Ollama explain they publish none):
+
+- **Prefix cache %** — prompt-prefix hit ratio vLLM is serving (from
+  `vllm:prefix_cache_queries/hits`, or the router's per-engine `gpu_prefix_cache_hit_rate`
+  gauge when counters are absent). A healthy chat workload usually sits at 30%+; near 0%
+  means keys aren't aligning (variable content early in the prompt) or prefix caching was
+  switched off. The live cell shows the ratio over the *last scrape window*, so it
+  reflects current traffic, not since-engine-start history; hovering a model row that
+  reports cumulative-only still shows that.
+- **Spec decode %** — accepted/draft token ratio when the engine runs with
+  `--speculative-config`. A dash is explained: either speculation is off (no counters)
+  or enabled but no drafting traffic yet. The tooltip adds mean acceptance length
+  (tokens accepted per drafting round, windowed) — the number that predicts speedup.
+- Both ratios also roll into minute history (`eff_prefix_hit_pct` / `eff_spec_accept_pct`
+  in the history API and the deep-dive chart), averaged over the scrapes that actually
+  reported them. Old rows pre-migration simply have no efficiency samples.
+- When a GPU **agent** is attached to the host, the gateway also knows what each engine
+  was *launched* with: the agent parses `--enable-prefix-caching`,
+  `--no-enable-prefix-caching` and the `--speculative-*` flags out of engine command
+  lines (`deploy_flags` in `/v1/gpu`, also exported as
+  `llm_gpu_engine_prefix_caching_enabled` / `llm_gpu_engine_speculative_decoding_enabled`
+  on the agent's `/metrics`). That turns a counters-less dash into a precise answer:
+  *"enabled at launch, but this vLLM build publishes no counters (version skew)"* vs.
+  *"disabled at launch (`--no-enable-prefix-caching`)"*, and flags a launch with
+  `--speculative-config` whose engine emits no acceptance counters.
+
 ## Turning it on
 
 | Variable | Default | What it does |
@@ -268,7 +298,7 @@ docker run -d --name gpu-agent --restart unless-stopped \
   --pid=host \
   -e GPU_AGENT_TOKEN=change-me \
   -p 9835:9835 \
-  <your-registry>/llm-gateway-gpu-agent:0.23.0
+  <your-registry>/llm-gateway-gpu-agent:0.24.0
 ```
 
 - `--pid=host` lets the agent map a GPU process ID to the container or server that owns it. Without
@@ -341,7 +371,6 @@ The OpenTelemetry resource attribute `service.instance.id` becomes the Prometheu
 | `llm_server_kv_cache_usage_ratio` | gauge | `server` | KV cache fill, 0 to 1 |
 | `llm_server_generation_tokens_per_second` | gauge | `server` | Server-reported decode speed |
 | `llm_server_up` | gauge | `server` | 1 when the last poll succeeded |
-
 ### GPUs (`llm_gpu_*`)
 
 | Metric | Type | Labels | Meaning |

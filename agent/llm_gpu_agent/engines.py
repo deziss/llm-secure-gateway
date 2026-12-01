@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
-from .procs import MAX_PARENT_DEPTH, Memo, model_hints, process_identity
+from .procs import MAX_PARENT_DEPTH, Memo, deploy_flags, model_hints, process_identity
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +76,10 @@ _METRICS_PATH: dict[str, Optional[str]] = {
     VLLM: "/metrics", LLAMACPP: "/metrics", SGLANG: "/metrics", TRTLLM: "/metrics",
     TGI: "/metrics", RAY: "/metrics", OPENAI_COMPATIBLE: "/metrics", OLLAMA: "/api/ps",
 }
+
+# Engines whose efficiency switches we know how to read off the command line. Others would
+# only ever produce None, and saying so would look like "feature off".
+DEPLOY_FLAG_KINDS = (VLLM,)
 
 # Ollama keeps its own registry; every other engine speaks the OpenAI model API.
 _MODELS_PATH: dict[str, str] = {OLLAMA: "/api/tags"}
@@ -450,6 +454,21 @@ def _cmdline_models(argvs: list[list[str]]) -> list[str]:
     return _clean(names, MAX_MODELS)
 
 
+def _deploy_flags(kind: Optional[str], argvs: list[list[str]]) -> Optional[dict]:
+    """Efficiency settings the group's command lines state, merged across every process in it.
+
+    Only engines whose flags we actually know about are reported; anything else leaves the field
+    None so the gateway says "unknown" rather than "not configured".
+    """
+    if kind not in DEPLOY_FLAG_KINDS:
+        return None
+    merged: dict = {}
+    for argv in argvs or []:
+        for key, value in (deploy_flags(argv) or {}).items():
+            merged[key] = value
+    return merged or None
+
+
 def _entry(
     kind: str,
     pids: list[int],
@@ -457,6 +476,7 @@ def _entry(
     models: list[str],
     source: Optional[str],
     runtime: Optional[str],
+    deploy: Optional[dict] = None,
 ) -> dict:
     """One engine record in exactly the shape the gateway reads."""
     reported = kind if kind in KINDS else OPENAI_COMPATIBLE
@@ -470,6 +490,7 @@ def _entry(
         "model_source": source if (models and source in ("api", "cmdline")) else None,
         "runtime": runtime,
         "metrics_path": _METRICS_PATH.get(reported),
+        "deploy_flags": deploy,
     }
 
 
@@ -780,4 +801,5 @@ class Discovery:
             return None  # a well-known port that answers nothing is not an engine
         if not ports and not models:
             return None  # no listener and no name: the gateway could learn nothing from it
-        return _entry(kind, pids, ports, models, source, runtime)
+        return _entry(kind, pids, ports, models, source, runtime,
+                      _deploy_flags(kind, group.get("argvs") or []))

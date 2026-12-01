@@ -212,6 +212,29 @@ def test_collect_once_enriches_processes(monkeypatch):
     assert doc["host"] == "gpu-a"
 
 
+@pytest.mark.parametrize("argv,expected", [
+    (["vllm", "serve", "M", "--enable-prefix-caching"], {"enable_prefix_caching": True}),
+    (["vllm", "serve", "M", "--no-enable-prefix-caching"], {"enable_prefix_caching": False}),
+    (["vllm", "serve", "M", "--disable-prefix-caching"], {"enable_prefix_caching": False}),
+    (["vllm", "serve", "M", "--enable-prefix-caching=True"], {"enable_prefix_caching": True}),
+    (["vllm", "serve", "M", "--speculative-config", '{"method":"ngram"}'],
+     {"speculative_decoding": True}),
+    (["vllm", "serve", "M", "--num-speculative-tokens=4"], {"speculative_decoding": True}),
+    (["vllm", "serve", "M"], None),
+    ([], None),
+])
+def test_deploy_flags_reads_efficiency_switches(argv, expected):
+    assert procs.deploy_flags(argv) == expected
+
+
+def test_deploy_flags_negated_form_beats_positive_substring():
+    """--no-enable-prefix-caching contains the positive flag; only whole-argv matching gets it right."""
+    argv = ["vllm", "serve", "M", "--no-enable-prefix-caching"]
+    assert procs.deploy_flags(argv)["enable_prefix_caching"] is False
+    both = ["vllm", "serve", "--enable-prefix-caching", "--speculative-model", "M", "draft"]
+    assert procs.deploy_flags(both) == {"enable_prefix_caching": True, "speculative_decoding": True}
+
+
 def test_metrics_text_names_labels_and_escaping():
     doc = {"host": 'h"1', "gpus": [{"index": 0, "uuid": "GPU-x", "name": "A100", "vendor": "nvidia",
                                     "util_pct": 81.0, "mem_used_mib": 1.0, "mem_total_mib": 2.0,
@@ -221,6 +244,25 @@ def test_metrics_text_names_labels_and_escaping():
     assert 'llm_gpu_utilization_ratio{host="h\\"1",gpu="0",uuid="GPU-x",name="A100",vendor="nvidia"} 0.81' in text
     assert "llm_gpu_memory_used_bytes{" in text and "llm_gpu_process_memory_bytes{" in text
     assert "llm_gpu_temperature_celsius{" in text and "llm_gpu_power_watts{" in text
+
+
+def test_metrics_text_exposes_deploy_efficiency_switches():
+    """Prefix caching reads 1 for vLLM unless explicitly disabled; speculation needs an explicit flag."""
+    doc = {"host": "gpu-a", "gpus": [], "engines": [
+        {"kind": "vllm", "name": "vllm-8000", "urls": ["http://127.0.0.1:8000"], "models": ["m"],
+         "deploy_flags": {"enable_prefix_caching": False, "speculative_decoding": True}},
+        {"kind": "vllm", "name": "vllm-8001", "urls": ["http://127.0.0.1:8001"], "models": [],
+         "deploy_flags": None},
+        {"kind": "ollama", "name": "ollama-11434", "urls": ["http://127.0.0.1:11434"],
+         "models": [], "deploy_flags": None}]}
+    text = app.metrics_text(doc)
+    assert 'llm_gpu_engine_prefix_caching_enabled{host="gpu-a",engine="vllm-8000",url="http://127.0.0.1:8000"} 0' in text
+    assert 'llm_gpu_engine_prefix_caching_enabled{host="gpu-a",engine="vllm-8001",url="http://127.0.0.1:8001"} 1' in text
+    assert 'llm_gpu_engine_speculative_decoding_enabled{host="gpu-a",engine="vllm-8000",url="http://127.0.0.1:8000"} 1' in text
+    spec_block = text.split("llm_gpu_engine_speculative_decoding_enabled{")[1]
+    assert 'engine="vllm-8001"' not in spec_block.split("\n")[0]
+    prefix_block = text.split("llm_gpu_engine_prefix_caching_enabled{")[1]
+    assert 'engine="ollama-11434"' not in prefix_block.split("\n# ")[0]
 
 
 # ----- HTTP: token required ------------------------------------------------- #

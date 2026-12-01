@@ -18,7 +18,8 @@ PROC_ROOT = "/nonexistent-for-engines-tests"  # keeps process_identity() off the
 VLLM_URL, OLLAMA_URL = "http://127.0.0.1:8000", "http://127.0.0.1:11434"
 OPENAI_BODY = {"data": [{"id": "qwen3-30b-fp8"}, {"id": "alias-one"}]}
 TAGS_BODY = {"models": [{"name": "qwen3:8b"}, {"name": "llama3:latest"}]}
-RECORD_KEYS = {"kind", "name", "pids", "ports", "urls", "models", "model_source", "runtime", "metrics_path"}
+RECORD_KEYS = {"kind", "name", "pids", "ports", "urls", "models", "model_source", "runtime",
+                "metrics_path", "deploy_flags"}
 VLLM_SERVER = {20: (["/usr/local/bin/vllm", "serve", "/models/qwen3"], 1, [8000])}
 
 
@@ -160,6 +161,9 @@ def test_entry_key_set_model_source_and_caps():
     assert engines._entry("vllm", [1], [8000], ["m"], "cmdline", None)["model_source"] == "cmdline"
     assert engines._entry("vllm", [1], [8000], [], "cmdline", None)["model_source"] is None
     assert engines._entry("vllm", [1], [8000], ["m"], "guessed", None)["model_source"] is None
+    assert rec["deploy_flags"] is None  # an unset deployment option is unknown, not "off"
+    assert engines._entry("vllm", [1], [8000], ["m"], "api", None,
+                          {"speculative_decoding": True})["deploy_flags"] == {"speculative_decoding": True}
     big = engines._entry("vllm", list(range(1, 200)), list(range(1000, 1200)),
                          [f"m{i}" for i in range(200)], "api", None)
     assert len(big["pids"]) == engines.MAX_PIDS and len(big["models"]) == engines.MAX_MODELS
@@ -173,7 +177,7 @@ def test_discover_record_uses_api_models_when_the_probe_answers():
     assert error is None and len(found) == 1
     assert found[0] == {"kind": "vllm", "name": "vllm-8000", "pids": [20], "ports": [8000], "urls": [VLLM_URL],
                         "models": ["qwen3-30b-fp8", "alias-one"], "model_source": "api",
-                        "runtime": None, "metrics_path": "/metrics"}
+                        "runtime": None, "metrics_path": "/metrics", "deploy_flags": None}
 
 
 def test_discover_model_source_falls_back_cmdline_then_none():
@@ -373,3 +377,21 @@ def test_readyz_is_200_for_a_fresh_sample_and_503_once_it_ages_out(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_discover_reports_deploy_flags_for_vllm_only():
+    """Locks deployment-efficiency surfacing: vLLM command lines become deploy_flags, and a
+    vLLM launched without them says nothing (None), never a fabricated default."""
+    off = ["/usr/local/bin/vllm", "serve", "/models/qwen3", "--no-enable-prefix-caching",
+           "--speculative-config", '{"method":"eagle","num_speculative_tokens":4}']
+    found, _ = discovery({20: (off, 1, [8000])}).discover()
+    assert found[0]["deploy_flags"] == {"enable_prefix_caching": False, "speculative_decoding": True}
+    # a worker in the same group that restates the flag positively cannot outvote the server:
+    # the last explicit statement in the group wins, and both pids stay in one record.
+    found, _ = discovery({20: (off, 1, [8000]), 21: (["VLLM::EngineCore"], 20, [])}).discover()
+    assert len(found) == 1 and found[0]["deploy_flags"]["enable_prefix_caching"] is False
+    plain, _ = discovery(VLLM_SERVER).discover()
+    assert plain[0]["deploy_flags"] is None
+    ollama, _ = discovery({10: (["ollama", "serve", "--enable-prefix-caching"], 1, [11434])},
+                          bodies={OLLAMA_URL + "/api/tags": TAGS_BODY}).discover()
+    assert ollama[0]["kind"] == "ollama" and ollama[0]["deploy_flags"] is None

@@ -94,10 +94,27 @@
       ipRowTemplate = $("ipRowTemplate");
     }
     const tr = ipRowTemplate ? ipRowTemplate.content.firstElementChild.cloneNode(true) : document.createElement("tr");
+    const cell = tr.querySelector("[data-ip-cell]");
     const addr = tr.querySelector("[data-ip-address]");
+    const meta = tr.querySelector("[data-ip-meta]");
     const time = tr.querySelector("[data-ip-time]");
     if (addr) addr.textContent = ip; // data-free of innerHTML; textContent only
-    return { tr, addr, time };
+    return { tr, cell, addr, meta, time };
+  }
+
+  function ipMetaText(entry) {
+    const parts = [];
+    const tool = entry.client_tool || (entry.user_agent ? "browser" : null);
+    if (tool) parts.push(tool);
+    const count = Number(entry.request_count) || 0;
+    if (count > 0) parts.push(count + " reqs");
+    const models = Array.isArray(entry.models) ? entry.models.filter(Boolean) : [];
+    if (models.length) {
+      let shown = models.slice(0, 2).join(", ");
+      if (models.length > 2) shown += "+";
+      parts.push(shown);
+    }
+    return parts.join(" · ");
   }
 
   function renderActiveIps(activeIps) {
@@ -116,6 +133,18 @@
         const emptyRow = $("ipEmptyRow");
         if (emptyRow && emptyRow.parentNode === body) body.removeChild(emptyRow);
         body.append(row.tr);
+      }
+      if (row.addr) {
+        row.addr.textContent = entry.ip_display || entry.ip;
+        if (row.cell) {
+          row.cell.title = (entry.real_ip && entry.real_ip !== entry.ip)
+            ? "Forwarded via " + entry.ip + " (X-Forwarded-For)" : "";
+        }
+      }
+      if (row.meta) {
+        const meta = ipMetaText(entry);
+        row.meta.textContent = meta;
+        row.meta.classList.toggle("hidden", !meta);
       }
       if (row.time) row.time.textContent = (Number(entry.last_seen_seconds_ago) || 0) + "s ago";
     }

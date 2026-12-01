@@ -16,6 +16,13 @@ instead. Those sources do not report per-process data.
 | `GET /metrics` | same | Prometheus text, `llm_gpu_*` with a `host` label |
 | `GET /healthz` | none | liveness only |
 
+Engine records in the snapshot carry `deploy_flags` for engines whose command line
+exposes deployment settings (vLLM: `enable_prefix_caching` from
+`--enable/--no-enable-prefix-caching`, `speculative_decoding` from `--speculative-config`
+and friends; `null` otherwise). `/metrics` exports the same as
+`llm_gpu_engine_prefix_caching_enabled` and `llm_gpu_engine_speculative_decoding_enabled`
+gauges, so the gateway can tell "no prefix-cache counters" from "prefix caching was off".
+
 The token is required. Process command lines are sensitive, so the agent refuses to start
 without `GPU_AGENT_TOKEN`. The gateway reads the same variable.
 

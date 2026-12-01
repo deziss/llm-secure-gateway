@@ -253,21 +253,73 @@ def _serves(p: dict, model: str) -> bool:
     return any(_same_model(candidate, model) for candidate in _proc_models(p))
 
 
+def _deploy_of_engine(engine: dict) -> dict:
+    """How this engine was launched, in the field names the gateway uses (empty when unstated)."""
+    flags = engine.get("deploy_flags") or {}
+    out: dict = {}
+    if flags.get("enable_prefix_caching") is not None:
+        out["deploy_prefix_caching"] = bool(flags["enable_prefix_caching"])
+    if flags.get("speculative_decoding") is not None:
+        out["deploy_spec_decode"] = bool(flags["speculative_decoding"])
+    return out
+
+
+def _deploy_for_target(target: dict, engines: list[dict]) -> dict:
+    """Deploy flags of the engine record that serves this server's models.
+
+    Two servers on one host are told apart by the models their engines advertise; when the
+    server names no models, a lone engine is still unambiguous, and several ones are not.
+    """
+    models = list(target.get("models") or [])
+    merged: dict = {}
+    for engine in engines:
+        if models:
+            served = engine.get("models") or []
+            if not any(_same_model(m, s) for m in models for s in served):
+                continue
+        elif len(engines) > 1:
+            continue
+        merged.update(_deploy_of_engine(engine))
+    return merged
+
+
+def publish_deploy_flags(targets: list[dict], servers: list[dict]) -> None:
+    """Copy what the agent read off the engine's command line onto the live server dicts.
+
+    The API reads the servers store, not the config targets, so the deployment flags have to be
+    handed over. The fields are always written: a dashboard must be able to tell "the agent told
+    us nothing" (None) from "the agent never answered" (field absent on an unreachable server).
+    """
+    by_name = {t.get("name"): t for t in targets}
+    for srv in servers:
+        t = by_name.get(srv.get("name")) or {}
+        srv["deploy_prefix_caching"] = t.get("deploy_prefix_caching")
+        srv["deploy_spec_decode"] = t.get("deploy_spec_decode")
+
+
 def attribute_processes(targets: list[dict], hosts: list[dict]) -> None:
     """Set process["server"] (and the engine facts behind it) in place.
 
     A process belongs to a server when a model it serves normalises to one of that server's
     models and the server is bound to the same host. Models come from the command line, or
     from the engine that owns the pid when the command line does not name the model.
+
+    Each server target also picks up how its engine was launched (deploy_prefix_caching,
+    deploy_spec_decode) from the same agent record, so a missing efficiency counter can be
+    explained by the command line instead of guessed at.
     """
     by_host: dict[str, list[dict]] = {}
     for t in targets:
+        t.setdefault("deploy_prefix_caching", None)
+        t.setdefault("deploy_spec_decode", None)
         name = effective_host(t, hosts)
         if name:
             by_host.setdefault(name, []).append(t)
     for host in hosts:
-        servers = by_host.get(host.get("name"), [])
+        servers_on_host = by_host.get(host.get("name"), [])
         by_pid = _engines_by_pid(host)
+        for t in servers_on_host:
+            t.update(_deploy_for_target(t, list(host.get("engines") or [])))
         for gpu_row in host.get("gpus") or []:
             for p in gpu_row.get("processes") or []:
                 p["server"] = None
@@ -279,7 +331,7 @@ def attribute_processes(targets: list[dict], hosts: list[dict]) -> None:
                     p["engine_url"] = (engine.get("urls") or [None])[0]
                 for name in _proc_models(p):
                     match = next(
-                        (t["name"] for t in servers
+                        (t["name"] for t in servers_on_host
                          if any(_same_model(name, m) for m in t.get("models") or [])), None)
                     if match:
                         p["server"] = match

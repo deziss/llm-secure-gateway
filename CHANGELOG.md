@@ -1,3 +1,61 @@
+## [0.24.0] - 2026-12-02
+
+### 🧭 New: Edge Connectivity shows who is actually calling
+
+The dashboard's Edge Connectivity panel listed socket IPs and a timestamp, which behind
+nginx or a docker bridge meant `127.0.0.1` and `192.168.48.6` instead of the real
+requester, and said nothing about *what* was calling. The tracker now keeps per-IP
+detail for the active window and the panel shows it.
+
+- **Real client IP** — the left-most `X-Forwarded-For` hop (or `X-Real-IP`) replaces the
+  socket address, with a "Forwarded via …" tooltip recording the path it took.
+- **Client tool detection** from the User-Agent: `openai-python`, `curl`, `langchain`,
+  `llama-index`, `ollama`, `vscode/cursor`, `postman`, browsers and more, shown in a
+  second line with the request count and the models each IP called (e.g.
+  `openai-python · 12 reqs · qwen3-30b-fp8`).
+- All of it rides on the existing `/admin/metrics`, `/admin/metrics/live` and SSE
+  payloads (`active_ips` gains `real_ip`, `ip_display`, `user_agent`, `client_tool`,
+  `request_count`, `last_method`, `last_path`, `models`), and memory stays bounded:
+  capped strings, 3 models and 10,000 IPs maximum with oldest-first eviction.
+
+### 🛰️ New: the GPU agent reports what each engine was *launched* with
+
+Pairing "is prefix caching paying off" with "was it even turned on" — the agent now
+parses deployment settings from engine command lines and the gateway uses them to
+explain efficiency cells that have no counters.
+
+- The agent's engine records carry `deploy_flags` (vLLM: `enable_prefix_caching` from
+  `--enable/--no-enable-prefix-caching`, `speculative_decoding` from `--speculative-config`
+  and friends), and `/metrics` exports `llm_gpu_engine_prefix_caching_enabled` and
+  `llm_gpu_engine_speculative_decoding_enabled` gauges for plain Prometheus scrapes.
+- The gateway attributes those flags to model servers (same process/model matching as
+  GPU attribution) and sharpens the metric notes: counters absent with the flag **on**
+  now reads "enabled at launch, but this vLLM build publishes no counters (version
+  skew)" — distinct from "prefix caching was disabled at launch
+  (`--no-enable-prefix-caching`)", and a speculative-config launch with no acceptance
+  counters is called out as a flag/version mismatch.
+
+### 🚀 New: prefix-cache and speculative-decoding efficiency in Observability
+
+You can turn on prefix caching or launch an engine with `--speculative-config`, but nothing
+told you whether it was paying off after deployment. The model-server scraper now derives the
+efficiency ratios from each engine's own counters, live and in history.
+
+- **Prefix cache %** per model and per router engine — hit ratio from `vllm:prefix_cache_*`
+  counters (all historical name variants, both plain engines and production-stack routers,
+  including gauge-only routers that expose only `gpu_prefix_cache_hit_rate`). Live cells show
+  the ratio over the last scrape window so the number tracks *current* traffic, with the
+  since-engine-start cumulative ratio behind it; counter resets never produce a bogus window.
+- **Spec decode %** — accepted/draft token ratio plus mean acceptance length (tokens per
+  drafting round) in the tooltip, windowed first, cumulative as backup. Only appears when the
+  engine publishes `vllm:spec_decode_*` counters, and a dash is explained: speculation off,
+  or enabled with no drafting traffic yet.
+- Both ratios roll into minute telemetry (new `prefix_hit_*` / `spec_accept_*` rollup columns
+  with their own sample counts — engines that report none don't dilute the average), flow
+  through the history API, and join the KV-cache axis of the model deep-dive chart.
+- vLLM, vLLM routers, llama.cpp and Ollama each get `metric_notes` explanations for every
+  efficiency cell they cannot produce, so a blank is never a mystery.
+
 ## [0.23.0] - 2026-12-01
 
 ### 🪪 Fixed: custom Licencia plan slugs no longer drop the gateway to Community
