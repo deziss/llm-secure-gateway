@@ -1,3 +1,15 @@
+## [Unreleased]
+
+### 🧹 Removed: "Tokens / sec by model" card grid from Observability → Models
+
+The per-model card grid repeated columns the model table already renders on the same
+screen — `tok/s live`, `Δ events/s` and `tok/s total` (window average) — one entry per
+model, doubling the page height for zero new information. The grid and its renderer are
+gone; the table remains the single source, and the header still carries the fleet-wide
+**LIVE** (instantaneous tok/s) and **AVG** chips. No behaviour was lost: live rate,
+decode rate and delta-events-per-second are all still visible per model in the table,
+with their tooltips intact.
+
 ## [0.24.3] - 2026-12-01
 
 ### 🩹 Fixed: A database that hasn't migrated yet degrades instead of erroring
