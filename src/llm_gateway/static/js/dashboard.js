@@ -313,12 +313,14 @@
             type: "line",
             label: "RPS",
             data: [],
-            // The sky-blue RPS overlay reads harsh at full strength on the
-            // dark background; the chart rebuilds on theme switch.
-            borderColor: dark ? "rgba(56, 189, 248, 0.55)" : "rgb(56, 189, 248)",
-            backgroundColor: "rgba(56, 189, 248, 0.1)",
+            // Phoenix red (--accent-2) with a filled area, dimmed a touch in
+            // dark mode where the bright red glares on the charcoal canvas.
+            borderColor: dark ? tokenColor("--accent-2", 0.7) : tokenColor("--accent-2"),
+            backgroundColor: tokenColor("--accent-2", dark ? 0.12 : 0.1),
+            fill: true,
             tension: 0.3,
             pointRadius: 2,
+            pointBackgroundColor: tokenColor("--accent-2"),
             yAxisID: "yRps",
           },
         ],

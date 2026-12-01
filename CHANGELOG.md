@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### 🎨 Changed: RPS overlay on the 24-hour timeline is filled Phoenix red
+
+The RPS line on the dashboard's 24-Hour Inference Telemetry chart was a sky-blue
+outline floating over the amber bars. It now uses the brand's ember red
+(`--accent-2`, #DC2626 light / #EF4444 dark) as a **filled sparkline** — a soft
+translucent area under the curve, dimmed slightly in dark mode so it doesn't
+glare on the charcoal canvas. The chart still rebuilds on theme switch, so both
+themes pick up the right red and fill strength.
+
 ### 🧹 Removed: "Tokens / sec by model" card grid from Observability → Models
 
 The per-model card grid repeated columns the model table already renders on the same
