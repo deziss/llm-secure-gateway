@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.24.4] - 2026-12-01
+
 ### 🩹 Fixed: HA compose stack (`docker-compose.prod.yml`) never ran migrations
 
 The HA/production stack defined no `migrate` one-shot, unlike the single-node
