@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+## [0.24.5] - 2026-12-01
+
+### 🩹 Fixed: Telemetry rollups are persisted at-least-once — a failed DB flush no longer erases that minute
+
+The dashboard's "24-Hour Inference Telemetry" chart goes completely blank on the 1h
+timeframe (Requests = 0, "▼ 100% vs prev 1h") while "Tokens Today" is fine. That
+pattern means the last ~60 minutes of `model_telemetry_rollups` rows never landed.
+The rollup pipeline was lossy: the poller **cleared the in-memory minute buckets
+before** the database write, and every flush error was swallowed at debug level, so
+while the gateway was running against an unmigrated schema (pre-v0.24.4), every tick
+destroyed the minute it had just drained. Tearing the gateway down for a rebuild
+discarded the current minute too — there was no shutdown flush.
+
+Rollup persistence is now at-least-once. `flush_telemetry_rollups()` snapshots the
+pending counters, upserts them, and only then confirms them as stored; on any failure
+— including cancellation during shutdown — the counters are released back and retried
+on the next tick. The DB upsert stays additive, and each bucket remembers what is
+already confirmed, so retries write a delta, never a double count. A best-effort
+flush runs on graceful shutdown, so a `docker compose up -d` no longer loses the
+partial minute. Persistent flush failures now surface as a rate-limited **warning**
+instead of a debug line:
+
+```
+observability: rollup flush failed (telemetry cards may be empty; data is
+retried until it lands): …
+```
+
+Already-destroyed minutes can't be recovered; after deploying 0.24.5 the 1m/1h
+window fills again as fresh traffic is durably recorded.
+
 ## [0.24.4] - 2026-12-01
 
 ### 🩹 Fixed: HA compose stack (`docker-compose.prod.yml`) never ran migrations
