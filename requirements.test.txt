@@ -151,7 +151,7 @@ opentelemetry-exporter-otlp-proto-common==1.45.2
     #   opentelemetry-exporter-otlp-proto-http
 opentelemetry-exporter-otlp-proto-grpc==1.45.2
     # via opentelemetry-exporter-otlp
-opentelemetry-exporter-otlp-proto-http==1.45.2
+opentelemetry-exporter-otlp-proto-http==1.45.3
     # via
     #   arize-phoenix-otel
     #   opentelemetry-exporter-otlp
