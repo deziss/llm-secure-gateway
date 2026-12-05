@@ -245,6 +245,12 @@
         catch (e) { throw e; }
       };
       tasks.push(task);
+      // Tasks added after start() (dashboard.js registers its transport tasks
+      // later on) must arm their own timer, or they sit idle until some
+      // focus/visibility change revalidates the whole scheduler.
+      if (running && liveEnabled && !document.hidden && navigator.onLine) {
+        task.timer = setTimeout(() => tickTask(task), task.firstDelayMs != null ? task.firstDelayMs : task.intervalMs());
+      }
       return task;
     }
     function revalidateNow() {
