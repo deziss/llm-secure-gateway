@@ -171,7 +171,7 @@ opentelemetry-instrumentation-asyncio==0.66b2
     # via llm-gateway (pyproject.toml)
 opentelemetry-instrumentation-fastapi==0.66b2
     # via llm-gateway (pyproject.toml)
-opentelemetry-proto==1.45.2
+opentelemetry-proto==1.45.3
     # via
     #   arize-phoenix-otel
     #   opentelemetry-exporter-otlp-proto-common
