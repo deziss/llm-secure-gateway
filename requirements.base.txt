@@ -177,7 +177,7 @@ opentelemetry-proto==1.45.2
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-sdk==1.45.2
+opentelemetry-sdk==1.45.3
     # via
     #   llm-gateway (pyproject.toml)
     #   arize-phoenix-otel
