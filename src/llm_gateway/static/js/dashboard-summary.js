@@ -121,8 +121,8 @@
   // /overview poll, the money/tokens numbers ride the daily /spend poll.
   function renderSpendKpis(spend) {
     const m = spend.month, t = spend.today, prev = spend.prev_month_to_date;
-    setText("stat-spend-month", money(m.cost_usd));
-    setText("stat-spend-today", money(t.cost_usd));
+    setNum("stat-spend-month", m.cost_usd, money);
+    setNum("stat-spend-today", t.cost_usd, money);
 
     const delta = $("stat-spend-delta");
     if (delta) {
@@ -137,9 +137,9 @@
     }
 
     const total = t.input_tokens + t.output_tokens;
-    setText("stat-tokens-today", compact.format(total));
-    setText("stat-tokens-in", compact.format(t.input_tokens));
-    setText("stat-tokens-out", compact.format(t.output_tokens));
+    setNum("stat-tokens-today", total, compact.format);
+    setNum("stat-tokens-in", t.input_tokens, compact.format);
+    setNum("stat-tokens-out", t.output_tokens, compact.format);
     const inBar = $("stat-tokens-in-bar"), outBar = $("stat-tokens-out-bar");
     if (inBar) inBar.style.width = total ? (t.input_tokens / total) * 100 + "%" : "0%";
     if (outBar) outBar.style.width = total ? (t.output_tokens / total) * 100 + "%" : "0%";

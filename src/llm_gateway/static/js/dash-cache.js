@@ -321,12 +321,26 @@
       el.textContent = final;
       return;
     }
+    // Interpolated values are integers when both ends are (a counter must
+    // never tween through decimals like "249.081"), and never get extra
+    // decimals the final format wouldn't show (currency, one-decimal
+    // "33.4K" — Intl's default is 3 fractional digits, so e.g. "$0.9974"
+    // would flash where the final value is "$1").
+    let interp = format;
+    if (Number.isInteger(from) && Number.isInteger(to)) {
+      interp = (v) => format(Math.round(v));
+    } else {
+      const digits = (final.match(/[.,]\d+/) || [""])[0].replace(/[.,]/, "").length;
+      interp = (v) => format(parseFloat(v.toFixed(digits)));
+    }
     const ms = opts.ms || 450;
     const t0 = performance.now();
     const ease = (t) => 1 - Math.pow(1 - t, 3);
     (function step(now) {
       const p = Math.min((now - t0) / ms, 1);
-      el.textContent = format(from + (to - from) * ease(p));
+      // Snap the last frame to the exact final string (format(to)); interp
+      // is an approximation of the format's rounding.
+      el.textContent = p < 1 ? interp(from + (to - from) * ease(p)) : final;
       if (p < 1) requestAnimationFrame(step);
     })(t0);
   }

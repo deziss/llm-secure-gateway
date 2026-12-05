@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- Dashboard KPI count-up no longer paints decimal numbers mid-animation.
+  `DC.countTo` now rounds every frame of an integer-to-integer tween (the
+  Requests card froze on values like `249.081` because the raw float was
+  formatted with the locale default of up to 3 fraction digits), clamps
+  fractional tweens (money, compact) to the final value's decimal count, and
+  snaps the last frame to the exact formatted value. Spend and Today-tokens
+  KPIs rotate through the same `setNum` path and are covered by the new
+  `tests/test_js_count_to.py`.
 - Release pages no longer repeat the release title inside the body: GitHub
   renders the release name as the page heading, so `scripts/release_notes.py`
   drops the leading `# title` and italic summary echo (highlights now lead).
