@@ -235,3 +235,15 @@ def test_modal_panels_do_not_swallow_clicks():
         if "event.stopPropagation()" in p.read_text(encoding="utf-8")
     ]
     assert offenders == [], f"stopPropagation on modal panels breaks delegated actions: {offenders}"
+
+
+def test_pricing_modal_offers_connected_servers_and_models():
+    """The Add/Override Model Rate form must surface the servers the gateway is actually
+    connected to: a datalist of their model names, a panel that lists them, and the JS
+    that loads /admin/backends to populate both."""
+    src = (TEMPLATES / "spend.html").read_text(encoding="utf-8")
+    assert 'list="pricingModelList"' in src
+    assert 'id="pricingModelList"' in src
+    assert 'id="connectedServersBox"' in src
+    assert "loadConnectedServersForPricing" in src
+    assert "/admin/backends" in src

@@ -8,6 +8,16 @@
   snaps the last frame to the exact formatted value. Spend and Today-tokens
   KPIs rotate through the same `setNum` path and are covered by the new
   `tests/test_js_count_to.py`.
+- The pricing "Add / Override Model Rate" form now surfaces connected servers
+  and their models: it fetches `/admin/backends` once and turns it into (1) an
+  autocomplete `<datalist>` on the Model field, filtered to the selected
+  provider, (2) a "Connected servers" panel listing each running server with
+  clickable model chips that fill Model + Provider, and (3) a "Connected
+  servers" optgroup in the Provider dropdown for engine types the static list
+  omitted. `google`-type backends map to the `gemini` pricing key, and editing
+  a rule whose provider is unknown (or `*`) adds a fallback option instead of
+  silently switching providers. Guarded by
+  `tests/test_admin_ui.py::test_pricing_modal_offers_connected_servers_and_models`.
 - Release pages no longer repeat the release title inside the body: GitHub
   renders the release name as the page heading, so `scripts/release_notes.py`
   drops the leading `# title` and italic summary echo (highlights now lead).

@@ -201,14 +201,17 @@
             type="text"
             id="formPricingModel"
             required
+            list="pricingModelList"
             placeholder="e.g. gpt-4o, claude-3-5-sonnet"
             class="w-full px-3 py-2 bg-surface-inset border border-hairline rounded-control text-ink text-sm focus:outline-none focus:border-accent font-mono"
           />
+          <datalist id="pricingModelList"></datalist>
         </div>
         <div>
           <label class="block text-caption font-medium text-ink-muted mb-1">Provider *</label>
           <select
             id="formPricingProvider"
+            onchange="fillModelDelist(this.value)"
             class="w-full px-3 py-2 bg-surface-inset border border-hairline rounded-control text-ink text-sm focus:outline-none focus:border-accent"
           >
             <option value="*">* (All Providers / Generic)</option>
@@ -225,6 +228,9 @@
           </select>
         </div>
       </div>
+
+      <!-- Connected servers + their models (filled by loadConnectedServersForPricing) -->
+      <div id="connectedServersBox" class="hidden p-3 bg-surface-inset border border-hairline rounded-panel max-h-40 overflow-y-auto"></div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
@@ -327,6 +333,122 @@
 
 <script>
 let allPricingRules = [];
+// Connected model servers + their models, used to prefill the pricing modal:
+// provider options, model suggestions, and a click-to-fill server panel.
+const _connected = { list: [], byProvider: new Map(), all: [] };
+
+// Provider value used by pricing lookup: BackendType "google" is stored and
+// matched as catalog alias "gemini" (see spend_service._get_model_cost).
+function _providerValue(backendType) {
+  const t = String(backendType || "").toLowerCase();
+  return t === "google" ? "gemini" : t;
+}
+
+async function loadConnectedServersForPricing() {
+  try {
+    const res = await fetch('/admin/backends?limit=1000', { credentials: 'same-origin' });
+    if (!res.ok) return;
+    for (const b of await res.json()) {
+      const p = _providerValue(b.backend_type || b.server_type);
+      const models = (b.models || []).filter(Boolean);
+      _connected.list.push({ name: b.name || p, provider: p, models });
+      if (!p) continue;
+      if (!_connected.byProvider.has(p)) _connected.byProvider.set(p, { servers: new Set(), models: [] });
+      const e = _connected.byProvider.get(p);
+      e.servers.add(b.name || p);
+      for (const m of models) {
+        if (!e.models.includes(m)) e.models.push(m);
+        if (!_connected.all.includes(m)) _connected.all.push(m);
+      }
+    }
+    populateProviderOptions();
+    renderConnectedServers();
+    fillModelDelist(document.getElementById('formPricingProvider').value);
+  } catch (e) {
+    /* modal still works with the static provider list */
+  }
+}
+
+function renderConnectedServers() {
+  const box = document.getElementById('connectedServersBox');
+  if (!box || !_connected.list.length) return;
+  box.innerHTML = `
+    <p class="text-caption font-medium text-ink-muted mb-1.5">Connected servers — click a model to fill the form</p>
+    <div class="space-y-1.5">
+      ${_connected.list.map((s, i) => `
+        <div class="text-caption">
+          <button type="button" data-srv="${i}" class="font-semibold text-ink hover:text-accent transition-colors">${window.escapeHtml(s.name)}</button>
+          <span class="text-ink-muted">${s.models.length ? '' : '(no models synced)'}</span>
+          <span class="flex flex-wrap gap-1 mt-0.5">
+            ${s.models.map((m, j) => `<button type="button" data-srv="${i}" data-model="${window.escapeHtml(m)}" class="px-1.5 py-0.5 rounded text-[11px] font-mono bg-surface-inset border border-hairline text-ink-muted hover:text-accent hover:border-accent transition-colors">${window.escapeHtml(m)}</button>`).join('')}
+          </span>
+        </div>`).join('')}
+    </div>`;
+  box.classList.remove('hidden');
+  box.onclick = (ev) => {
+    const btn = ev.target.closest('[data-srv]');
+    if (!btn) return;
+    const s = _connected.list[+btn.dataset.srv];
+    if (!s) return;
+    const sel = document.getElementById('formPricingProvider');
+    if (btn.dataset.model) {
+      const inp = document.getElementById('formPricingModel');
+      inp.value = btn.dataset.model;
+      setProviderValue(s.provider);
+      updatePricingPreview();
+    } else if (sel && Array.from(sel.options).some(o => o.value === s.provider)) {
+      setProviderValue(s.provider);
+    }
+  };
+}
+
+function populateProviderOptions() {
+  const sel = document.getElementById('formPricingProvider');
+  if (!sel) return;
+  const statics = new Set(Array.from(sel.options).map(o => o.value));
+  const dynamic = Array.from(_connected.byProvider.keys())
+    .filter(v => !statics.has(v))
+    .sort();
+  if (!dynamic.length) return;
+  const group = document.createElement('optgroup');
+  group.label = 'Connected servers';
+  for (const v of dynamic) {
+    const e = _connected.byProvider.get(v);
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = `${v} — ${Array.from(e.servers).join(", ")} (${e.models.length} model${e.models.length === 1 ? "" : "s"})`;
+    group.appendChild(o);
+  }
+  // Keep "Custom" last so the group sits with the rest of the provider list.
+  const custom = Array.from(sel.options).find(o => o.value === 'custom');
+  sel.insertBefore(group, custom || null);
+}
+
+// Model-name suggestions: all known models, or only what the selected
+// provider's servers serve.
+function fillModelDelist(provider) {
+  const dl = document.getElementById('pricingModelList');
+  if (!dl) return;
+  const p = (provider || '').toLowerCase();
+  const models = p && p !== '*' && _connected.byProvider.has(p)
+    ? _connected.byProvider.get(p).models
+    : _connected.all;
+  dl.innerHTML = models.map(m => `<option value="${window.escapeHtml(m)}"></option>`).join('');
+}
+
+function setProviderValue(value) {
+  const sel = document.getElementById('formPricingProvider');
+  if (!sel) return;
+  const v = value || '*';
+  if (!Array.from(sel.options).some(o => o.value === v)) {
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = `${v} (existing rule)`;
+    sel.insertBefore(o, sel.querySelector('optgroup'));
+  }
+  sel.value = v;
+  fillModelDelist(v);
+}
 
 async function loadSpendData() {
   try {
@@ -488,7 +610,7 @@ function openAddPricingModal() {
   document.getElementById('editPricingId').value = '';
   document.getElementById('formPricingModel').value = '';
   document.getElementById('formPricingModel').disabled = false;
-  document.getElementById('formPricingProvider').value = '*';
+  setProviderValue('*');
   document.getElementById('formPricingInput1M').value = '';
   document.getElementById('formPricingOutput1M').value = '';
   document.getElementById('formPricingCached1M').value = '';
@@ -502,7 +624,7 @@ function openEditPricingModal(rule) {
   document.getElementById('editPricingId').value = rule.id || '';
   document.getElementById('formPricingModel').value = rule.model;
   document.getElementById('formPricingModel').disabled = true;
-  document.getElementById('formPricingProvider').value = rule.provider || '*';
+  setProviderValue(rule.provider || '*');
   document.getElementById('formPricingInput1M').value = rule.input_cost_per_1m;
   document.getElementById('formPricingOutput1M').value = rule.output_cost_per_1m;
   document.getElementById('formPricingCached1M').value = (rule.cached_input_cost_per_1m != null) ? rule.cached_input_cost_per_1m : '';
@@ -630,6 +752,7 @@ async function syncPricingCatalog() {
 
 document.addEventListener('DOMContentLoaded', () => {
   loadSpendData();
+  loadConnectedServersForPricing();
   const pricingTbody = document.getElementById('pricingTbody');
   if (pricingTbody) {
     pricingTbody.addEventListener('click', (e) => {
