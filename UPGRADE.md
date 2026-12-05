@@ -1,5 +1,29 @@
 # Upgrade Guide
 
+## Upgrading to v0.24.x: efficiency rollups + at-least-once telemetry
+
+Migrations `018` (key rotation), `019` (prompt exemplars) and `020`
+(`prefix_hit_pct_sum` / `eff_prefix_hit_pct` / `eff_spec_accept_pct` columns on
+`model_telemetry_rollups`) apply automatically at startup via the compose `migrate`
+service. Notes:
+
+- **The HA stack (`docker-compose.prod.yml`) has a `migrate` one-shot only since
+  v0.24.4.** If you are upgrading an older HA deploy, pull the new compose file *and*
+  run `docker compose run --rm migrate` before swapping gateway images — a gateway
+  newer than the schema degrades (telemetry/chart cards show dashes, `/overview`
+  rolls back its rollup read) but never 500s.
+- **Telemetry rollup persistence is at-least-once since v0.24.5** — see
+  `docs/OBSERVABILITY.md` § Rollup & Persistence Lifecycle. Nothing to do, but two
+  operational notes: in-flight rollups now survive failed DB flushes and graceful
+  restarts, and a *persistent* flush failure now logs a warning at most once every
+  5 minutes ("rollup flush failed … data is retried until it lands"). If you see it,
+  fix the DB/migration issue; the buffered minutes catch up automatically (they age
+  out after 1 hour of continuous failure).
+- The dashboard now refreshes **per card** on its own cadence (10 s floor for KPIs
+  up to daily for spend) instead of one 30 s whole-page poll — see the dashboard
+  endpoints table in `docs/API_REFERENCE.md`. No server configuration; cadences are
+  per-browser preferences set in the dashboard's Customise menu.
+
 ## Upgrading to v0.19.0: governance hardening + async hot path
 
 Migrations `016` (observability retention) and `017` (`policy_profiles`) apply automatically at startup (compose `migrate` service). Notes:

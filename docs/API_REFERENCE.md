@@ -121,6 +121,23 @@ Liveness probe. No authentication required.
 ### `GET /admin/dashboard`
 Returns admin dashboard HTML (UI endpoint).
 
+### Dashboard data endpoints
+
+The dashboard page asks for each card on **its own schedule** instead of pulling one
+big payload every 30 s, so these endpoints exist separately. Each card's refresh
+cadence is configurable in the dashboard's **Customise** menu and is floored by a
+server-defined minimum; all responses carry `Cache-Control` / `ETag` validators, and
+`/spend` is additionally long-cached because it only buckets by day.
+
+| Endpoint | Feeds | Default / minimum cadence |
+|---|---|---|
+| `GET /admin/dashboard/overview?range={1h\|24h\|7d\|30d}` | KPI headline, alerts, cache, security, model-server cards | 30 s / 10 s |
+| `GET /admin/dashboard/traffic-24h?range={1h\|24h\|7d\|30d}` | 24-Hour Inference Telemetry timeline (`range` defaults to `24h`; the path name is historical) | 120 s / 60 s |
+| `GET /admin/dashboard/top-models` | Top-5 models this month | 600 s / 300 s |
+| `GET /admin/dashboard/spend` | 14-Day Spend Trajectory + money tiles (daily buckets, long-cached) | 86 400 s / 3 600 s |
+| `GET /admin/dashboard/summary?range=…` | All of the above in one payload — kept for compatibility, no longer used by the dashboard | — |
+| `GET /admin/metrics/live` and `GET /admin/metrics/stream` | **Live Traffic** card + active-IP table: instantaneous token rates and edge IPs. `stream` is an SSE push that emits every second the moment the poller records data; `live` is the same payload over one-shot polling for non-SSE clients | push (SSE, 1 s), 1 s floor |
+
 ### `GET /admin/active-ips`
 List IP addresses active within the last 5 minutes, with requester detail.
 

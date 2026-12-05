@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
 """Generate a GitHub Release title + body for a version tag.
 
-Reads CHANGELOG.md, extracts the section for the tag version, and builds:
+Reads CHANGELOG.md, extracts the section for the tag version, and builds a
+release page with three parts:
 
-- TITLE: "vX.Y.Z — <one-line themes>" from the annotated tag message when
-  available ("Release vX.Y.Z - a, b, c"), else from the section's ### headings.
-- BODY: a short highlighted **"What's inside"** bullet summary (one bullet per
-  feature area, from the section's ### headings), followed by the full
-  changelog section.
+- TITLE: "vX.Y.Z — <short summary>". Preferred source is the section's
+  "Release Notes: <summary>" line; then the annotated tag message
+  ("Release vX.Y.Z - <summary>"); then the section's ### headings.
+- HIGHLIGHTS: one bullet per change ("**Fixed** <theme>"), built from the
+  section's ### headings so the summary always matches the details.
+- DETAILS: the changelog section rewritten for readability — bullet lists are
+  reflowed into prose paragraphs, nested bullets are flattened inline.
+
+CHANGELOG convention for a new section:
+
+    ## [X.Y.Z] - YYYY-MM-DD
+
+    Release Notes: <one-line summary used as the release title>.
+
+    ### 🩹 Fixed: <short theme>
+
+    - <one sentence: what broke and what it looked like>
+    - <one sentence: the fix>
+    - <optional one sentence: how it was verified>
 
 Usage:
     python3 scripts/release_notes.py v0.17.0 [--title-out T --body-out B]
@@ -24,8 +39,23 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 CHANGELOG = REPO / "CHANGELOG.md"
-MAX_HIGHLIGHTS = 8
-MAX_HIGHLIGHT_CHARS = 140
+MAX_HIGHLIGHT_CHARS = 110
+MAX_TITLE_CHARS = 110
+
+# "Fixed: something" -> category "Fixed", theme "something".
+_CATEGORY_RE = re.compile(
+    r"^(Added|Changed|Deprecated|Removed|Fixed|Security|Improved|Docs)\s*[:–—-]\s*",
+    re.IGNORECASE,
+)
+_EMOJI_CATEGORY = {
+    "🚀": "Added", "✨": "Added", "🆕": "Added",
+    "🐛": "Fixed", "🩹": "Fixed", "🔧": "Fixed",
+    "⚡": "Improved", "🎨": "Improved", "♻️": "Improved",
+    "📚": "Docs", "📝": "Docs",
+    "🔒": "Security", "🛡️": "Security",
+    "⚠️": "Changed", "🔄": "Changed", "💥": "Changed",
+    "🗑️": "Removed",
+}
 
 
 def _repo_rel(repo_root: Path | None) -> Path:
@@ -57,44 +87,174 @@ def tag_message(tag: str, repo_root: Path | None = None) -> str:
         return ""
 
 
+def _strip_emoji(heading: str) -> str:
+    return re.sub(r"^[^\w]+", "", heading).strip(" —-")
+
+
 def _theme_from_heading(heading: str) -> str:
     """'🤖 Agent Intelligence (Phase 3)' -> 'Agent Intelligence'."""
-    h = re.sub(r"^[^\w]+", "", heading)            # drop leading emoji/symbol chars
+    h = _strip_emoji(heading)
     h = re.sub(r"\s*\((Phase|Release)[^)]*\)\s*$", "", h, flags=re.IGNORECASE)
     return h.strip(" —-")
 
 
-def build_title(version: str, section: str, msg: str) -> str:
-    themes = [h for h in (_theme_from_heading(x) for x in headings_of(section)) if h]
-    themes_txt = ", ".join(themes[:3]) if themes else ""
-    m = re.match(rf"^\s*Release\s+{re.escape('v' + version)}\s*[-–—:]\s*(.+)$", msg, re.IGNORECASE)
+def _category_of(heading: str) -> tuple[str, str]:
+    """Return (category, theme) for a '### ' heading.
+
+    The category comes from an explicit "Fixed:" style prefix when present,
+    otherwise from the leading emoji, otherwise "Update". The theme is the
+    heading without the emoji and category prefix.
+    """
+    stripped = _strip_emoji(heading)
+    m = _CATEGORY_RE.match(stripped)
     if m:
-        themes_txt = m.group(1).strip() or themes_txt
-    return f"v{version} — {themes_txt}" if themes_txt else f"v{version}"
+        category = m.group(1).capitalize()
+        theme = stripped[m.end():].strip()
+    else:
+        emoji = re.match(r"^\s*(\S+)", heading)
+        category = _EMOJI_CATEGORY.get(emoji.group(1) if emoji else "", "Update")
+        theme = stripped
+    return category, (theme or stripped)
+
+
+def release_notes_line(section: str) -> str:
+    """The section's 'Release Notes: ...' summary line ('' when absent).
+
+    The summary may wrap across lines; it runs until the first blank line or
+    the first '###' heading.
+    """
+    lines = section.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("Release Notes:"):
+            parts = [line.split(":", 1)[1].strip()]
+            for nxt in lines[i + 1:]:
+                if not nxt.strip() or nxt.lstrip().startswith("#"):
+                    break
+                parts.append(nxt.strip())
+            return " ".join(p for p in parts if p).strip()
+    return ""
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(" ", 0, limit - 1)
+    return (text[:cut] if cut > 40 else text[: limit - 1]).rstrip(" ,;:") + "…"
+
+
+def build_title(version: str, section: str, msg: str) -> str:
+    summary = release_notes_line(section)
+    if not summary:
+        m = re.match(rf"^\s*Release\s+{re.escape('v' + version)}\s*[-–—:]\s*(.+)$",
+                     msg, re.IGNORECASE)
+        if m:
+            summary = m.group(1).strip()
+    if not summary:
+        themes = [_category_of(h)[1] for h in headings_of(section)]
+        themes = [t for t in themes if t]
+        summary = themes[0] if len(themes) == 1 else ", ".join(themes[:3])
+    summary = _clip(summary.rstrip("."), MAX_TITLE_CHARS)
+    return f"v{version} — {summary}" if summary else f"v{version}"
+
+
+def build_highlights(section: str) -> list[str]:
+    """One 'Label theme' bullet per '###' heading (deduped, order preserved)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for h in headings_of(section):
+        category, theme = _category_of(h)
+        line = f"**{category}** {_clip(theme, MAX_HIGHLIGHT_CHARS)}".strip()
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
+    return out
+
+
+def _reflow_block(lines: list[str]) -> str:
+    """Rewrite one block of changelog text for the release page.
+
+    Blank-line-separated chunks (prose, '- ' bullets with folded sub-bullets
+    and wrapped lines) each become a single flowing paragraph; fenced code and
+    tables pass through untouched.
+    """
+    out: list[str] = []
+    para: list[str] = []
+    in_fence = False
+
+    def flush() -> None:
+        if para:
+            out.append(" ".join(para))
+            para.clear()
+
+    for raw in lines:
+        line = raw.rstrip()
+        if line.lstrip().startswith("```"):
+            if in_fence:
+                out.append("\n".join(para + [line]) if para else line)
+                para.clear()
+            else:
+                flush()
+                para.append(line)
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            para.append(line)
+            continue
+        stripped = line.strip()
+        if not stripped:
+            flush()
+            continue
+        if stripped.startswith("|"):
+            flush()
+            out.append(line)
+            continue
+        para.append(re.sub(r"^[-*]\s+", "", stripped))
+    flush()
+    return "\n\n".join(out).strip("\n")
+
+
+def _reflow_details(section: str) -> str:
+    """Split a section at '###' headings and reflow each block's body."""
+    parts = re.split(r"(^###\s+.+$)", section, flags=re.MULTILINE)
+    out: list[str] = []
+    preamble = re.sub(r"^Release Notes:\s*(?:.*(?:\n|$))*?\n", "",
+                      parts[0], flags=re.MULTILINE)
+    pre = _reflow_block(preamble.splitlines())
+    if pre:
+        out.append(pre)
+    for i in range(1, len(parts), 2):
+        body = parts[i + 1] if i + 1 < len(parts) else ""
+        out.append(parts[i])                       # keep the '###' heading
+        block = _reflow_block(body.splitlines())
+        if block:
+            out.append(block)
+    text = "\n\n".join(p for p in out if p.strip())
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def build_body(version: str, section: str, title: str) -> str:
-    heads = headings_of(section)
+    highlights = build_highlights(section)
     lines = [f"# {title}", ""]
-    if heads:
-        lines.append("**What's inside**")
-        lines.append("")
-        for h in heads[:MAX_HIGHLIGHTS]:
-            theme = _theme_from_heading(h)
-            lines.append(f"- ✅ **{theme}**")
-        if len(heads) > MAX_HIGHLIGHTS:
-            lines.append(f"- ✅ …and {len(heads) - MAX_HIGHLIGHTS} more areas — see details below")
+    summary = release_notes_line(section)
+    if summary:
+        lines += [f"_{summary.rstrip('.')}_", ""]
+    if highlights:
+        lines += ["**Highlights**", ""]
+        lines += [f"- {h}" for h in highlights[:12]]
+        if len(highlights) > 12:
+            lines.append(f"- …and {len(highlights) - 12} more — see details below")
         lines += ["", "---", ""]
-    lines.append(section)
+    lines.append(_reflow_details(section))
+    # The image is tagged from the semver without the leading "v"
+    # (docker-publish.yml: type=semver,pattern={{version}}), so the pull
+    # reference must omit it too or `docker pull` fails with "not found".
     lines += ["", "## Installation", "",
               "```bash",
-              f"docker pull ghcr.io/deziss/llm-secure-gateway:v{version}",
+              f"docker pull ghcr.io/deziss/llm-secure-gateway:{version}",
               "```", "",
-              f"See `UPGRADE.md` for migration notes; release details are in `CHANGELOG.md`."]
+              "See `UPGRADE.md` for migration notes; release details are in `CHANGELOG.md`."]
     body = "\n".join(lines)
-    # Safety: keep individual highlight lines from exploding (long headings).
-    return "\n".join(l if len(l) <= MAX_HIGHLIGHT_CHARS * 4 else l[:MAX_HIGHLIGHT_CHARS * 4] + "…"
-                     for l in body.splitlines())
+    return re.sub(r"\n{3,}", "\n\n", body).strip() + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
