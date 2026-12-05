@@ -153,7 +153,17 @@ async def delete_backend(
     session: AsyncSession = Depends(get_session),
     user = Depends(require_manager)
 ) -> dict:
-    success = await service.delete_backend(session, name)
+    try:
+        success = await service.delete_backend(session, name)
+    except IntegrityError:
+        # Any FK we didn't think to clean up (a newer dependent table, etc.)
+        # should read as a conflict with a real reason, not a 500.
+        await session.rollback()
+        logger.exception("Failed to delete backend %s (referenced elsewhere)", name)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Backend '{name}' is still referenced by other records and could not be deleted.",
+        )
     if not success:
         raise HTTPException(status_code=404, detail="Backend not found")
     await session.commit()

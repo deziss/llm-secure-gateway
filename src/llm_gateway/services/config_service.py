@@ -1,8 +1,8 @@
 from typing import Dict, List, Optional
-from sqlmodel import select
+from sqlmodel import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import LLMBackend, SystemSetting
+from ..models import LLMBackend, SystemSetting, OwnerPermission, ModelAlias
 from ..cache import TTLCache
 
 # Settings change at most a few times per day — 30s TTL avoids 2-3 DB
@@ -68,11 +68,18 @@ class ConfigService:
 
     async def delete_backend(self, session: AsyncSession, name: str) -> bool:
         backend = await self.get_backend(session, name)
-        if backend:
-            await session.delete(backend)
-            _backends_cache.clear()
-            return True
-        return False
+        if not backend:
+            return False
+        # Owner permissions and aliases point at the backend via FK but aren't
+        # wired with ON DELETE CASCADE, so removing the parent first raises a
+        # ForeignKeyViolation (the UI showed "Failed to delete backend").
+        # Permissions gate a server that no longer exists, and aliases would
+        # resolve to a dead upstream, so drop them with the backend.
+        await session.execute(delete(OwnerPermission).where(OwnerPermission.backend_name == name))
+        await session.execute(delete(ModelAlias).where(ModelAlias.backend_name == name))
+        await session.delete(backend)
+        _backends_cache.clear()
+        return True
 
 
 config_service = ConfigService()
