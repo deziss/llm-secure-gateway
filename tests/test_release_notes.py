@@ -58,13 +58,15 @@ def test_title_clip_is_word_bounded():
     assert title.endswith("…")
 
 
-def test_body_has_summary_highlights_and_reflowed_details():
+def test_body_has_highlights_and_reflowed_details_no_title_echo():
     s = rn.extract_section(MD, "1.2.0")
     title = rn.build_title("1.2.0", s, "")
-    body = rn.build_body("1.2.0", s, title)
-    assert body.startswith(f"# {title}")
-    assert "_Widgets everywhere, plus the fixes people kept asking for_" in body
-    assert "**Highlights**" in body
+    body = rn.build_body("1.2.0", s)
+    # GitHub renders the release name as the page H1; the body must not repeat it.
+    assert not body.startswith("#")
+    assert title not in body
+    assert "_Widgets everywhere, plus the fixes people kept asking for_" not in body
+    assert body.startswith("**Highlights**")
     assert "- **Added** Widgets for everyone" in body
     assert "- **Fixed** Fixes section" in body
     # Bullets and wrapped prose became flowing paragraphs; section included.
@@ -92,6 +94,12 @@ def test_category_from_prefix_and_emoji():
     assert rn._category_of("📚 Docs: something") == ("Docs", "something")
     assert rn._category_of("🚀 Blazing fast routing") == ("Added", "Blazing fast routing")
     assert rn._category_of("Mystery heading") == ("Update", "Mystery heading")
+
+
+def test_highlights_skip_headings_that_only_restate_the_kind():
+    s = "### ✨ New\n\n- did a thing\n\n### 🔒 Security\n\n- patched a thing\n"
+    hl = rn.build_highlights(s)
+    assert hl == ["**Added**", "**Security**"]
 
 
 def test_cli_writes_files(tmp_path):

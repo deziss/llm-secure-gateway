@@ -11,6 +11,8 @@ release page with three parts:
   section's ### headings so the summary always matches the details.
 - DETAILS: the changelog section rewritten for readability — bullet lists are
   reflowed into prose paragraphs, nested bullets are flattened inline.
+The body never repeats the title: GitHub renders the release name as the
+page heading, so a leading "# title" (or italic echo of it) is a duplicate.
 
 CHANGELOG convention for a new section:
 
@@ -41,6 +43,9 @@ REPO = Path(__file__).resolve().parents[1]
 CHANGELOG = REPO / "CHANGELOG.md"
 MAX_HIGHLIGHT_CHARS = 110
 MAX_TITLE_CHARS = 110
+# Heading text that only restates the change kind ("### New") is no theme.
+_CATEGORY_WORDS = {"added", "changed", "deprecated", "removed", "fixed",
+                   "security", "improved", "docs", "update", "new"}
 
 # "Fixed: something" -> category "Fixed", theme "something".
 _CATEGORY_RE = re.compile(
@@ -150,8 +155,8 @@ def build_title(version: str, section: str, msg: str) -> str:
         if m:
             summary = m.group(1).strip()
     if not summary:
-        themes = [_category_of(h)[1] for h in headings_of(section)]
-        themes = [t for t in themes if t]
+        themes = (_category_of(h)[1] for h in headings_of(section))
+        themes = [t for t in themes if t and t.strip().lower() not in _CATEGORY_WORDS]
         summary = themes[0] if len(themes) == 1 else ", ".join(themes[:3])
     summary = _clip(summary.rstrip("."), MAX_TITLE_CHARS)
     return f"v{version} — {summary}" if summary else f"v{version}"
@@ -163,7 +168,14 @@ def build_highlights(section: str) -> list[str]:
     seen: set[str] = set()
     for h in headings_of(section):
         category, theme = _category_of(h)
-        line = f"**{category}** {_clip(theme, MAX_HIGHLIGHT_CHARS)}".strip()
+        # A bare "### ✨ New" heading restates the change kind; when it states a
+        # different kind ("🔒 Security" under emoji 'Update'), adopt it instead.
+        if (t := theme.strip().lower()) in _CATEGORY_WORDS:
+            kind = {"new": "Added", "docs": "Docs"}.get(t, t.capitalize())
+            category, line = kind, (f"**{kind}**" if kind != "Update" else f"**{category}**")
+        else:
+            line = f"**{category}** {_clip(theme, MAX_HIGHLIGHT_CHARS)}"
+        line = line.strip()
         if line not in seen:
             seen.add(line)
             out.append(line)
@@ -232,12 +244,11 @@ def _reflow_details(section: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def build_body(version: str, section: str, title: str) -> str:
+def build_body(version: str, section: str) -> str:
+    """Release body. GitHub already renders the release name as the page H1,
+    so the body must not repeat the title (or an italic echo of it)."""
     highlights = build_highlights(section)
-    lines = [f"# {title}", ""]
-    summary = release_notes_line(section)
-    if summary:
-        lines += [f"_{summary.rstrip('.')}_", ""]
+    lines: list[str] = []
     if highlights:
         lines += ["**Highlights**", ""]
         lines += [f"- {h}" for h in highlights[:12]]
@@ -293,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     title = build_title(version, section, tag_message(tag, args.repo))
-    body = build_body(version, section, title)
+    body = build_body(version, section)
     if args.title_out:
         args.title_out.write_text(title, encoding="utf-8")
     if args.body_out:

@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+- Release pages no longer repeat the release title inside the body: GitHub
+  renders the release name as the page heading, so `scripts/release_notes.py`
+  drops the leading `# title` and italic summary echo (highlights now lead).
+  Existing releases were re-formatted in place.
+
 ## [0.24.6] - 2026-12-05
 
 Release Notes: Reliability patch: server deletes no longer 500, dashboard auto-refresh, copy-pasteable install commands.
