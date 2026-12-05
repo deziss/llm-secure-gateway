@@ -1,8 +1,57 @@
 ## [Unreleased]
 
+## [0.24.6] - 2026-12-05
+
+Release Notes: Reliability patch: server deletes no longer 500, dashboard auto-refresh, copy-pasteable install commands.
+
+### 🩹 Fixed: model-server deletes returned 500
+
+Every registered server accumulates owner-permission rows (and aliases point at it)
+via foreign keys without `ON DELETE CASCADE`, so `DELETE /admin/backends/{name}`
+died with a `ForeignKeyViolation` ("Failed to delete backend" toast, HTTP 500) as
+soon as a server had ever been used by a project. Deleting a server now removes its
+owner permissions and aliases in the same transaction, and any unanticipated FK
+conflict answers with a clear `409` instead of a stack trace. Covered by
+`tests/test_backend_delete.py` and verified end-to-end against a live database.
+
+### 🩹 Fixed: dashboard cards that never refreshed
+
+The cache scheduler only armed its timer inside `start()`, so tasks registered
+after startup — the transport-driven KPI/edge connectivity refetches added in
+v0.24.x — never ticked until the tab lost and regained focus. KPI tiles, Live
+Traffic and Edge Connectivity sat empty on a freshly loaded dashboard.
+`makeScheduler.add()` now arms the timer immediately when the scheduler is
+already running, so every card populates within its own cadence.
+
+### 🩹 Fixed: release install commands pulled a tag that doesn't exist
+
+`scripts/release_notes.py` built the **Installation** snippet of every release body
+as `docker pull ghcr.io/…/llm-secure-gateway:vX.Y.Z` — with the `v` prefix. CI tags
+images from the bare semver, so the published tags are `X.Y.Z` / `latest` and the
+copy-pasted instruction failed with `manifest unknown`. The snippet now omits the
+prefix and a test pins the exact line; the v0.24.5 release notes were corrected in
+place. Release pages also gained a summary line, category-tagged highlights, and
+bullets reflowed into prose.
+
+### 📚 Docs: v0.24.x features finally have one home each
+
+- `docs/API_REFERENCE.md`: the dashboard's per-card data endpoints
+  (`/overview`, `/traffic-24h?range=…`, `/top-models`, `/spend`, SSE
+  `/admin/metrics/stream` + polling `/admin/metrics/live`) were undocumented;
+  added a table with each card's default and minimum refresh cadence.
+- `UPGRADE.md`: was missing the v0.20–v0.24 era entirely — new section for
+  v0.24.x covering migrations `018–020` (incl. the efficiency rollup columns), the
+  v0.24.4 `migrate` one-shot on the HA stack, what the v0.24.5 at-least-once rollup
+  flush means operationally (the rate-limited warning and the 1 h catch-up window),
+  and the per-card dashboard cadences.
+- `README.md` rebuilt around the current dashboard, with fresh dark-theme
+  screenshots and duplicated feature lists consolidated.
+
 ## [0.24.5] - 2026-12-01
 
-### 🩹 Fixed: Telemetry rollups are persisted at-least-once — a failed DB flush no longer erases that minute
+Release Notes: Telemetry rollups persisted at-least-once: a failed DB flush no longer erases that minute's data.
+
+### 🩹 Fixed: Telemetry rollups persisted at-least-once
 
 The dashboard's "24-Hour Inference Telemetry" chart goes completely blank on the 1h
 timeframe (Requests = 0, "▼ 100% vs prev 1h") while "Tokens Today" is fine. That
