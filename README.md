@@ -1,20 +1,20 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-0.24.5-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.24.6-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg?logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/tests-1028%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-1209%20passing-brightgreen.svg)](tests/)
 [![CI](https://github.com/deziss/llm-secure-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/deziss/llm-secure-gateway/actions/workflows/ci.yml)
 [![Docker Publish](https://github.com/deziss/llm-secure-gateway/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/deziss/llm-secure-gateway/actions/workflows/docker-publish.yml)
 
 <p align="center">
-  <img src="assets/dashboard.png" alt="The LLM Secure Gateway admin dashboard: KPI cards for users, backends, models, spend and tokens; live traffic chart; 14-day spend; top models; budget and key-expiry alerts; cache savings; security events; backend health" width="720" />
+  <img src="assets/dashboard.png" alt="The LLM Secure Gateway operations dashboard in dark mode: KPI cards for requests, error rate, p90 latency, spend, connected clients, model servers and active models; 24-hour inference telemetry; live traffic; 14-day spend trajectory; top models; edge connectivity with client IPs and agent user-agents" width="720" />
   &nbsp;
-  <img src="assets/dashboard-mobile.png" alt="The same admin panel on a phone: a hamburger menu and user records shown as labelled cards" width="190" />
+  <img src="assets/dashboard-mobile.png" alt="The same operations dashboard on a phone: KPI cards stacked over the live traffic and spend charts" width="190" />
   <br />
-  <em>The admin panel on desktop and on a phone. Tables become cards on small screens. Screenshots use demo data.</em>
+  <em>The operations dashboard on desktop and on a phone, dark theme. Each card refreshes on its own cadence (Live Traffic every second, spend daily). Screenshots use demo data.</em>
 </p>
 
 **LLM Secure Gateway** is an enterprise-grade, multi-tenant AI reverse proxy and governance layer for local and cloud Large Language Models. It provides virtualized API key management, granular role-based access control (RBAC), intelligent cross-provider failover, PII sanitization, and full-stack observability with OpenTelemetry and Arize Phoenix.
@@ -84,18 +84,20 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 - **Per-Backend Circuit Breaking**: Automatically trips unhealthy backend endpoints after consecutive transport failures.
 
 ### 🧪 Built-in Playgrounds & Operations Dashboard
-- **Operations Dashboard (v0.15.0)**: 24-Hour Traffic Activity & Observability timeline, live 15-minute rolling chart, real-time edge connectivity monitoring, KPI cards for users, backends, models, spend, and tokens, 14-day spend analytics, top models, budget and key-expiry alerts, response-cache savings, security events from the audit log, and backend health status.
+- **Operations Dashboard**: dark/light admin portal with KPI cards (requests, error rate, p90 latency, spend, connected clients, model servers, active models), 24-hour inference telemetry, the Phoenix-red live traffic curve, 14-day spend trajectory, top models, budget and key-expiry alerts, response-cache savings, security events, and backend health. Every card refreshes on its own cadence with a per-card minimum (Live Traffic streams over SSE every second; the 14-day spend chart refreshes daily and long-range data is cached server-side).
+- **Edge Connectivity**: real requester identity behind proxies — left-most `X-Forwarded-For` hop with a "forwarded via" trail, client tool detected from the User-Agent (`openai-python`, `curl`, `langchain`, `ollama`, `vscode/cursor`…), request counts, and the models each IP called.
 - **API Tester**: Request history with one-click re-run, a timing bar (time to first byte and first token, tokens, tokens/s), Body / Headers / Stream tabs that surface the gateway's `X-Cache` and budget headers, and copy-as-code for cURL, Python (`openai` SDK) and JavaScript.
 - **Chat & Model Arena**: Markdown rendering with copy buttons, a live "thinking" panel that collapses when the answer starts, and per-message and per-conversation token and context usage.
 - **Embedding Playground**: PCA, t-SNE and UMAP layouts computed in a Web Worker; nearest-neighbour scores, a similarity matrix, semantic search and vector arithmetic; clustering; cosine, dot and euclidean metrics; sessions saved in the browser; JSON/CSV import and export.
 - **Audit History**: A filterable view of the persistent audit trail for admins and managers.
 
 ### 📊 Full-Stack Observability & Governance
-- **Historical Telemetry Aggregation Engine (v0.15.0)**: Multi-scale timeseries querying across 1s (Live), 1m, 1h, 6h, 12h, and 24h horizons with dynamic bucket downsampling, model deep-dive modal (Traffic, Latency TTFT/ITL, Token Throughput, Memory & KV Cache), and atomic PostgreSQL rollup persistence.
+- **Historical Telemetry Aggregation Engine**: Multi-scale timeseries querying across 1s (Live), 1m, 1h, 6h, 12h, and 24h horizons with dynamic bucket downsampling, model deep-dive modal (Traffic, Latency TTFT/ITL, Token Throughput, Memory & KV Cache), and at-least-once PostgreSQL rollup persistence — a failed DB flush retries on the next tick instead of losing the minute.
+- **Engine-Aware Efficiency Tracking**: prefix-cache hit ratio and speculative-decoding acceptance scraped from each vLLM/vLLM-production-stack engine's own counters (live and historical), cross-checked against what the engine was *launched* with via the GPU agent's `deploy_flags` — so "no counters" distinguishes disabled-at-launch from version skew. Works across vLLM, Ollama, llama.cpp and Ray-served engines with per-engine attribution.
 - **Arize Phoenix Multi-Tenant Project Isolation**: OpenInference-compliant distributed tracing with decoupled root spans (`gateway-{tenant}-{provider}`) for both OpenAI and native Anthropic `/v1/messages`.
 - **Prometheus & Metrics**: Native `/metrics` endpoint tracking request latency, token throughput, cache hits, error rates, and active connections.
 - **Token-Level Streaming Telemetry**: High-frequency async parser computing real-time prompt, completion, and total token usage on chunked responses.
-- **Spend & Cost Governance (v0.15.0)**: Dynamic per-model token pricing (USD per 1M tokens), auto-detected provider costs when API keys are added (OpenAI, Anthropic, Gemini, Groq, DeepSeek), custom manual overrides, per-tenant budget ceilings, and monthly spend tracking.
+- **Spend & Cost Governance**: Dynamic per-model token pricing (USD per 1M tokens), auto-detected provider costs when API keys are added (OpenAI, Anthropic, Gemini, Groq, DeepSeek), custom manual overrides, per-tenant budget ceilings, and monthly spend tracking.
 
 ---
 
@@ -228,7 +230,7 @@ export OLLAMA_HOST=http://localhost:6130
 
 # Verify gateway connectivity and version
 curl http://localhost:6130/api/version
-# Output: {"version": "0.24.5"}
+# Output: {"version": "0.24.6"}
 
 # Query aggregated models
 curl -H "Authorization: Bearer gw-live-your-key" http://localhost:6130/api/tags
