@@ -194,6 +194,8 @@ def test_rocm_smi_fallback_parses_json(tmp_path, monkeypatch):
                          "VRAM Total Used Memory (B)": str(8 * MIB_B)}, "system": {"x": "y"}}
     script.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(payload) + "\nEOF\n")
     script.chmod(0o755)
+    if os.name != "posix":
+        pytest.skip("the rocm-smi stand-in is a POSIX shell script")
     c = AmdCollector(rocm_smi_path=str(script))
     assert c._amdsmi is None and c.available
     gpus = c.sample()
@@ -349,6 +351,8 @@ def test_amd_collector_falls_back_to_rocm_when_handles_unavailable(tmp_path):
                          "VRAM Total Used Memory (B)": str(4 * MIB_B)}}
     script.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(payload) + "\nEOF\n")
     script.chmod(0o755)
+    if os.name != "posix":
+        pytest.skip("the rocm-smi stand-in is a POSIX shell script")
 
     broken = HalfBrokenAmdsmi()
     c = AmdCollector(amdsmi=broken, rocm_smi_path=str(script))

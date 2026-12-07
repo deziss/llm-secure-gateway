@@ -86,7 +86,7 @@ proxying down.
 | `LICENCIA_URL` | `https://licencia.deziss.com` | only change for a self-hosted licensor |
 | `LICENCIA_API_KEY` | — | provider credential; without it the gateway never contacts the licensor |
 | `LICENCIA_LICENSE_KEY` | — | optional seed key; the Upgrade UI stores the key in the DB instead |
-| `LICENCIA_LEASE_FILE` | `/tmp/gateway_license_lease.json` | offline-lease cache path |
+| `LICENCIA_LEASE_FILE` | `<OS temp dir>/gateway_license_lease.json` (POSIX `/tmp`, Windows `%TEMP%`) | offline-lease cache path |
 | `LICENCIA_HARDWARE_ID` | — | pins the seat fingerprint, overriding the value in the DB (see below) |
 
 Activate from **Settings > License & Subscription > Upgrade plan**: the key is validated online

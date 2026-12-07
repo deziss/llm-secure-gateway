@@ -1,4 +1,5 @@
 import os
+import tempfile
 import sys
 import json
 import pytest
@@ -25,7 +26,7 @@ async def test_client_online_validation_success():
         url="http://mock-licencia",
         api_key="lic_live_test_api_key",
         license_key="LIC-1111-2222-3333-4444",
-        lease_file="/tmp/test_gateway_lease.json",
+        lease_file=os.path.join(tempfile.gettempdir(), "test_gateway_lease.json"),
     )
     mock_resp = MagicMock()
     mock_resp.status_code = 200
@@ -70,7 +71,7 @@ async def test_client_deactivate():
 @pytest.mark.asyncio
 async def test_client_offline_lease_fallback():
     import os
-    lease_path = "/tmp/test_offline_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_offline_lease.json")
     cached_payload = {
         "valid": True,
         "licenseId": "lic-offline-123",
@@ -126,7 +127,7 @@ async def test_client_deactivate_noop_when_community_mode():
 
 @pytest.mark.asyncio
 async def test_client_server_rejection_falls_back_to_community_without_cached_lease():
-    lease_path = "/tmp/test_rejection_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_rejection_lease.json")
     cached_payload = {
         "valid": True,
         "licenseId": "lic-cached-valid",
@@ -194,7 +195,7 @@ async def test_client_server_rejection_falls_back_to_community_without_cached_le
 
 @pytest.mark.asyncio
 async def test_client_server_error_falls_back_to_offline_lease():
-    lease_path = "/tmp/test_500_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_500_lease.json")
     cached_payload = {
         "valid": True,
         "licenseId": "lic-cached-500",
@@ -236,7 +237,7 @@ async def test_client_server_error_falls_back_to_offline_lease():
 
 @pytest.mark.asyncio
 async def test_client_offline_lease_naive_datetime():
-    lease_path = "/tmp/test_naive_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_naive_lease.json")
     cached_payload = {
         "valid": True,
         "licenseId": "lic-naive",
@@ -272,7 +273,7 @@ async def test_client_offline_lease_naive_datetime():
 
 @pytest.mark.asyncio
 async def test_client_expired_lease_falls_back_to_community():
-    lease_path = "/tmp/test_expired_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_expired_lease.json")
     expired_payload = {
         "valid": True,
         "licenseId": "lic-expired",
@@ -312,7 +313,7 @@ async def test_upgrade_without_api_key_reports_misconfiguration_without_network(
     """A missing LICENCIA_API_KEY must fail fast with an explicit reason and must not
     contact the server; the failure must not be blamed on the licensing server."""
     client = LicenciaClient(url="http://mock-licencia", api_key="", license_key="",
-                            lease_file="/tmp/test_no_api_key_lease.json")
+                            lease_file=os.path.join(tempfile.gettempdir(), "test_no_api_key_lease.json"))
     with patch("llm_gateway.licensing.client.httpx.AsyncClient") as mock_http:
         upgraded, state = await client.upgrade("LIC-NEW-KEY")
         mock_http.assert_not_called()
@@ -335,7 +336,7 @@ async def test_community_state_exposes_real_hardware_fingerprint():
 @pytest.mark.asyncio
 async def test_validate_rejection_reason_is_recorded():
     client = LicenciaClient(url="http://mock-licencia", api_key="lic_key",
-                            license_key="LIC-123", lease_file="/tmp/test_reason_lease.json")
+                            license_key="LIC-123", lease_file=os.path.join(tempfile.gettempdir(), "test_reason_lease.json"))
     mock_resp = MagicMock()
     mock_resp.status_code = 403
     with patch("llm_gateway.licensing.client.httpx.AsyncClient") as mock_http:
@@ -366,7 +367,7 @@ def _valid_payload(check_in_interval: int = 6) -> dict:
 async def test_successful_validation_stores_server_check_in_interval():
     """The checkInInterval from the server is exposed for the check-in loop to honour."""
     client = LicenciaClient(url="http://mock-licencia", api_key="lic_key",
-                            license_key="LIC-123", lease_file="/tmp/test_interval_lease.json")
+                            license_key="LIC-123", lease_file=os.path.join(tempfile.gettempdir(), "test_interval_lease.json"))
     assert client.check_in_interval_hours is None
 
     mock_resp = MagicMock()
@@ -378,14 +379,14 @@ async def test_successful_validation_stores_server_check_in_interval():
 
     assert state.is_valid is True
     assert client.check_in_interval_hours == 24
-    if os.path.exists("/tmp/test_interval_lease.json"):
-        os.remove("/tmp/test_interval_lease.json")
+    if os.path.exists(os.path.join(tempfile.gettempdir(), "test_interval_lease.json")):
+        os.remove(os.path.join(tempfile.gettempdir(), "test_interval_lease.json"))
 
 
 @pytest.mark.asyncio
 async def test_rate_limited_429_keeps_offline_lease():
     """429 is transient throttling, not a revocation: the cached lease must survive."""
-    lease_path = "/tmp/test_429_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_429_lease.json")
     with open(lease_path, "w") as f:
         json.dump(_valid_payload(), f)
 
@@ -408,7 +409,7 @@ async def test_rate_limited_429_keeps_offline_lease():
 async def test_validate_accepts_custom_owner_plan_slug():
     """Custom Licencia plan slugs like 'llm-secure-owner' must normalize cleanly
     instead of triggering a Pydantic ValidationError."""
-    lease_path = "/tmp/test_owner_slug_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_owner_slug_lease.json")
     try:
         client = LicenciaClient(
             url="http://mock-licencia",
@@ -446,7 +447,7 @@ async def test_validate_accepts_custom_owner_plan_slug():
 @pytest.mark.asyncio
 async def test_4xx_denial_clears_stale_check_in_interval_and_lease():
     """After a 4xx denial the gateway is Community again: no lease, no server interval."""
-    lease_path = "/tmp/test_denial_interval_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_denial_interval_lease.json")
     client = LicenciaClient(url="http://mock-licencia", api_key="lic_key",
                             license_key="LIC-DENIED", lease_file=lease_path)
 
@@ -477,7 +478,7 @@ async def test_upgrade_400_max_activations_preserves_exact_error_without_double_
         url="http://mock-licencia",
         api_key="lic_key",
         license_key="",
-        lease_file="/tmp/test_max_act_lease.json",
+        lease_file=os.path.join(tempfile.gettempdir(), "test_max_act_lease.json"),
     )
     mock_resp = MagicMock()
     mock_resp.status_code = 400
@@ -498,7 +499,7 @@ async def test_upgrade_400_max_activations_preserves_exact_error_without_double_
 
 @pytest.mark.asyncio
 async def test_upgrade_replace_seat_calls_reactivate_endpoint():
-    lease_path = "/tmp/test_reactivate_lease.json"
+    lease_path = os.path.join(tempfile.gettempdir(), "test_reactivate_lease.json")
     try:
         client = LicenciaClient(
             url="http://mock-licencia",
@@ -528,3 +529,17 @@ async def test_upgrade_replace_seat_calls_reactivate_endpoint():
     finally:
         if os.path.exists(lease_path):
             os.remove(lease_path)
+
+
+def test_lease_file_default_lives_in_os_temp_dir(monkeypatch):
+    """The default lease path must exist on Windows too.
+
+    A hardcoded /tmp default resolves to `<cwd-drive>:\\tmp` on Windows, which normally
+    does not exist: the offline lease (the only thing that keeps a gated gateway running
+    when the licensing server is unreachable) would silently fail to persist.
+    """
+    monkeypatch.delenv("LICENCIA_LEASE_FILE", raising=False)
+    client = LicenciaClient(url="http://mock-licencia", api_key="", license_key="")
+    assert os.path.dirname(client.lease_file) == tempfile.gettempdir()
+    assert client.lease_file.endswith("gateway_license_lease.json")
+    assert os.path.isdir(os.path.dirname(client.lease_file))

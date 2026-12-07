@@ -13,9 +13,10 @@ one hit attributed to the peer address and the time it was seen. Peers listed in
 else is reported as an unapproved hit.
 
 Design constraints:
-  * standard library only, so the agent keeps no hard dependency (psutil is optional: with
-    it absent the watcher reports ``error="psutil unavailable"`` and GPU/engine data is
-    unaffected);
+  * cross-platform by construction — the socket table comes from psutil, so Linux, macOS,
+    Windows Server and Windows 11 all report hits (psutil is a declared agent dependency;
+    if it is somehow absent the watcher reports ``error="psutil unavailable"`` and GPU and
+    engine data is unaffected, which is why the import stays lazy);
   * nothing is ever logged and no payload is read. We see sockets, never HTTP bytes, so this
     module can attribute an IP and a time but can never see a key or a prompt. Which API key
     a hit used is therefore resolved on the gateway, which owns the keys.

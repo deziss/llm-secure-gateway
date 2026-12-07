@@ -1,4 +1,5 @@
 import os
+import tempfile
 import logging
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,13 @@ SPIFFE_SIDECAR_TOKEN = os.getenv("SPIFFE_SIDECAR_TOKEN", "")
 LICENCIA_URL = os.getenv("LICENCIA_URL", "https://licencia.deziss.com")
 LICENCIA_API_KEY = os.getenv("LICENCIA_API_KEY", "")
 LICENCIA_LICENSE_KEY = os.getenv("LICENCIA_LICENSE_KEY", "")
-LICENCIA_LEASE_FILE = os.getenv("LICENCIA_LEASE_FILE", "/tmp/gateway_license_lease.json")
+# LICENCIA_LEASE_FILE = os.getenv(...) is set below; default lives in the OS temp dir so
+# the same code runs on Windows (Server/11), where a POSIX /tmp default would resolve to a
+# drive-relative ".\<cwd-drive>\tmp" path that usually does not exist.
+LICENCIA_LEASE_FILE = os.getenv(
+    "LICENCIA_LEASE_FILE",
+    os.path.join(tempfile.gettempdir(), "gateway_license_lease.json"),
+)
 
 
 # ---------------------------------------------------------------------------
