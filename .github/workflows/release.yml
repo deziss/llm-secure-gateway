@@ -45,3 +45,56 @@ jobs:
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
               --title "$TITLE" --notes-file .release_body.md --verify-tag
           fi
+
+  # Supply chain: attach CycloneDX SBOMs for both published images' Python
+  # dependency trees to the GitHub Release. The runtime images additionally
+  # carry buildx-attached SBOM + SLSA provenance attestations in the registry
+  # (see docker-publish.yml); these files make the dependency inventory
+  # reviewable directly from the release page, independent of the registry.
+  sbom:
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install CycloneDX
+        run: pip install cyclonedx-bom
+
+      - name: Gateway image SBOM (requirements.base.txt == runtime deps)
+        run: |
+          cyclonedx-py requirements requirements.base.txt \
+            --pyproject pyproject.toml --output-reproducible \
+            --of json -o "sbom-${TAG}-gateway.cdx.json"
+        env:
+          TAG: ${{ github.ref_name }}
+
+      - name: GPU agent image SBOM
+        run: |
+          # The agent image installs agent/pyproject.toml; its single runtime
+          # dependency is psutil. Feed that as requirements so the SBOM
+          # describes the agent image, not this repo's gateway deps.
+          python - <<'EOF' | cyclonedx-py requirements - \
+              --pyproject agent/pyproject.toml --output-reproducible \
+              --of json -o "sbom-${TAG}-gpu-agent.cdx.json"
+          import tomllib
+          with open("agent/pyproject.toml", "rb") as f:
+              data = tomllib.load(f)
+          for dep in data["project"]["dependencies"]:
+              print(dep)
+          EOF
+        env:
+          TAG: ${{ github.ref_name }}
+
+      - name: Attach SBOMs to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "sbom-${TAG}-gateway.cdx.json" "sbom-${TAG}-gpu-agent.cdx.json"
