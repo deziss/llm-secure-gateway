@@ -89,6 +89,22 @@ async def direct_proxy(
 
     owner_id, is_admin_ui = get_owner_id_from_request(request)
 
+    # Guardrails run here too — /direct is an operator-facing escape hatch around
+    # *model selection*, not around content safety. Without this, the path that the
+    # Port Access tab exists to police (traffic that dodges the gateway's routing)
+    # was also dodging the gateway's scanning, while README claimed every prompt is
+    # scrubbed before reaching upstream models.
+    if isinstance(body, dict) and "messages" in body:
+        enable_guardrails = await config_service.get_setting(session, "ENABLE_GUARDRAILS", "false")
+        if str(enable_guardrails).lower() == "true":
+            from ..services.guardrails_service import evaluate_guardrail, GuardrailPhase
+            sensitivity = await config_service.get_setting(session, "GUARDRAIL_SENSITIVITY", "medium")
+            decision = evaluate_guardrail(GuardrailPhase.PRE_CALL, body["messages"],
+                                          sensitivity=sensitivity)
+            if not decision.is_allowed:
+                logger.warning("Guardrail blocked /direct request: %s", decision.matches)
+                raise HTTPException(status_code=400, detail=f"Guardrail violation: {decision.reason}")
+
     backend = await config_service.get_backend(session, backend_name)
     if not backend:
         raise HTTPException(status_code=404, detail=f"Backend '{backend_name}' not found")

@@ -281,7 +281,7 @@ Requests to `/{path}` are routed by matching the `model` field in the request bo
 
 ### V2 — Direct Routing
 
-`/direct/{backend_name}/{path}` — routes to the named backend explicitly. Bypass model-based selection.
+`/direct/{backend_name}/{path}` — routes to the named backend explicitly. Bypass model-based selection. Guardrails, PII masking, spend authority and rate limits still apply: the route skips *routing*, never *safety* ([docs/GUARDRAIL_CONFORMANCE.md](GUARDRAIL_CONFORMANCE.md)).
 
 ### V2 — Provider Routing
 
