@@ -431,9 +431,10 @@ async def dynamic_proxy(
     # 0a. Budget enforcement
     enable_budget = await config_service.get_setting(session, "ENABLE_BUDGET_ENFORCEMENT", "true")
     if str(enable_budget).lower() == "true":
-        from ..services.spend_service import check_budget
+        from ..services.spend_authority import authorize_request
         api_key_hash = getattr(request.state.user, "key_hash", None) if hasattr(request.state, "user") else None
-        await check_budget(session, owner_id, api_key_hash)
+        await authorize_request(request, session, owner_id, api_key_hash,
+                                model or "unknown", provider, body)
 
     # 0. Multimodal inlining
     from ..services.image_inliner import inline_remote_images

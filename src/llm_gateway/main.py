@@ -5,7 +5,7 @@ import pathlib
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Response
 from fastapi.staticfiles import StaticFiles
-from .middleware import AuthMiddleware, CSRFMiddleware, PolicyMiddleware, SecurityHeadersMiddleware, LoginRateLimitMiddleware, BackpressureMiddleware, RequestBodyLimitMiddleware
+from .middleware import AuthMiddleware, CSRFMiddleware, PolicyMiddleware, SecurityHeadersMiddleware, LoginRateLimitMiddleware, BackpressureMiddleware, RequestBodyLimitMiddleware, SpendBasisMiddleware
 from .tracking import IPTrackingMiddleware
 from .database import init_db
 from .telemetry import setup_telemetry
@@ -168,6 +168,7 @@ app = FastAPI(
 # Setup Telemetry immediately
 setup_telemetry(app)
 
+app.add_middleware(SpendBasisMiddleware)  # stamps X-Gateway-Spend-Basis on proxied responses
 app.add_middleware(SecurityHeadersMiddleware)  # outermost response transform
 app.add_middleware(IPTrackingMiddleware)
 app.add_middleware(CSRFMiddleware)

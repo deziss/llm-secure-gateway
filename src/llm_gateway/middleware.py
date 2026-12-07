@@ -357,6 +357,51 @@ class PolicyMiddleware:
         await self.app(scope, receive, send)
 
 
+class SpendBasisMiddleware:
+    """Echo the spend-authority decision on every proxied response.
+
+    A client told "you're under budget" by a 200 has no idea how close the ceiling was
+    or whether other requests were being held against it. When authorize_request() ran,
+    its decision lives in state; this stamps it on the response — including streamed
+    ones, because the header rides the http.response.start message before any body
+    chunk exists.
+
+    Pure ASGI for the same reason SecurityHeadersMiddleware is: no response buffering.
+    The handler writes request.state.spend_basis; Starlette's State is a facade over the
+    shared scope["state"] dict, so the write lands here (FastAPI falls back to the raw
+    dict for unknown attributes, so reading scope["state"] is reliable both ways).
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        scope.setdefault("state", {})
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                basis = scope.get("state", {}).get("spend_basis")
+                if isinstance(basis, dict):
+                    headers = MutableHeaders(scope=message)
+                    est = basis.get("estimated_usd")
+                    buckets = basis.get("buckets") or {}
+                    headroom = None
+                    for b in buckets.values():
+                        left = b.get("ceiling", 0) - b.get("committed", 0)
+                        headroom = left if headroom is None else min(headroom, left)
+                    parts = [f"estimated_usd={est:.6f}" if isinstance(est, (int, float)) else "estimated_usd=unknown"]
+                    if isinstance(headroom, (int, float)):
+                        parts.append(f"headroom_usd={max(0.0, headroom):.6f}")
+                    parts.append("basis=estimate+inflight" if buckets else "basis=none")
+                    headers["X-Gateway-Spend-Basis"] = "; ".join(parts)
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 class BackpressureMiddleware:
     """Adaptive in-flight inference limiter shedding excess concurrency with HTTP 529.
 

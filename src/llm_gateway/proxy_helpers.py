@@ -313,7 +313,14 @@ async def apply_rate_limit(request: Request) -> None:
 
 
 async def release_rate_limit_concurrency(request: Request) -> None:
-    """Safely release concurrency slot if acquired during apply_rate_limit."""
+    """Safely release concurrency slot if acquired during apply_rate_limit.
+
+    Also settles the request's spend-authority hold: the money is committed (or was never
+    spent), so the reservation must stop counting against the budget. Same lifetime, same
+    release sites — every path that runs this releases both exactly once.
+    """
+    from .services.spend_authority import settle_request
+    await settle_request(request)
     if getattr(request.state, "concurrency_acquired", False):
         user_key = getattr(request.state, "concurrency_key", None)
         request.state.concurrency_acquired = False
