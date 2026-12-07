@@ -205,7 +205,18 @@ async def record_spend(
         cost_usd=cost,
     )
     session.add(record)
-    # Don't commit here — let the caller manage the transaction
+    # The spend authority caches committed monthly totals for ~1s; this row changes them.
+    # (Don't commit here — let the caller manage the transaction.)
+    try:
+        from .spend_authority import evict_committed
+        if owner_id:
+            evict_committed(f"owner:{owner_id}")
+        if api_key_hash:
+            evict_committed(f"key:{api_key_hash[:16]}")
+    except Exception:  # noqa: BLE001 - invoice correctness never depends on the cache
+        pass
+
+
     return record
 
 

@@ -552,7 +552,10 @@ curl -X POST http://localhost:6130/v1/chat/completions \
 ## Proxy — V2 (Direct & Provider Routing)
 
 ### `ANY /direct/{backend_name}/{path}`
-Route directly to a named backend. Bypasses model-based selection.
+Route directly to a named backend. Bypasses model-based selection — **not** content
+safety. When `ENABLE_GUARDRAILS=true` the PRE_CALL input scan runs here exactly as on
+every other proxy route, and violative requests get `400 {"error": {"message":
+"Guardrail violation: …"}}`. See [docs/GUARDRAIL_CONFORMANCE.md](GUARDRAIL_CONFORMANCE.md).
 
 ```bash
 # List models from a specific Ollama backend

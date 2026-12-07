@@ -38,6 +38,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # Required for SLSA build-provenance attestations attached to the image
+      # (docker buildx --attest type=provenance). Verified post-push with:
+      #   docker buildx imagetools inspect <image> --format '{{json .Provenance}}'
+      attestations: write
+      id-token: write
 
     steps:
       - name: Checkout Repository
@@ -102,6 +107,11 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # Supply-chain attestations: SLSA build provenance + a CycloneDX
+          # SBOM are attached to each pushed image and travel with it in
+          # GHCR/Docker Hub.
+          provenance: mode=max
+          sbom: true
 
   # Standalone GPU host agent (agent/) -> ghcr.io/<owner>/<repo>-gpu-agent
   build-and-push-gpu-agent:
@@ -110,6 +120,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: write
+      id-token: write
 
     steps:
       - name: Checkout Repository
@@ -151,5 +163,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push_to_ghcr) }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha,scope=gpu-agent
           cache-to: type=gha,mode=max,scope=gpu-agent

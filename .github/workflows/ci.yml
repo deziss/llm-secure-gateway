@@ -122,3 +122,65 @@ jobs:
           names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
           print("k8s manifests OK:", ", ".join(names))
           PY
+
+  # Windows Server / Windows 11 are supported deploy targets for the agent (a GPU box is
+  # usually Windows in many shops) and for the gateway binary. Linux runners cannot catch a
+  # POSIX-only code path, so this job runs the real suites on a Windows host.
+  #
+  # Scope is deliberate: the two suites below are the ones that must be green everywhere.
+  # Docker-based integration steps above stay Linux-only (Docker Desktop on Windows CI adds
+  # minutes and flakiness for no extra coverage of this code).
+  windows:
+    name: Windows Server / 11
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install agent
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ./agent
+          python -m pip install "pytest>=8.0"
+
+      # The agent is what operators actually install on a Windows GPU host: GPU sampling,
+      # engine discovery, port-hit watching and workload attribution, with no /proc, no
+      # cgroups and no /var/log/pods. POSIX-only stand-ins skip themselves (pytest.skip).
+      - name: Agent test suite (Windows)
+        working-directory: agent
+        run: python -m pytest tests -q --tb=short
+
+      - name: Set up Python for the gateway
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install gateway (test extras)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+
+      # Cross-platform contract: the offline license lease and every other path the gateway
+      # builds must resolve on Windows. A hardcoded /tmp default silently stops persisting
+      # there, which only shows up when the licensing server is unreachable.
+      - name: Cross-platform path contract
+        env:
+          ENCRYPTION_KEY: dGVzdC1rZXktMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=
+          AUTH_SECRET: test-auth-secret-32-chars-long-0123456789
+          DATABASE_URL: "sqlite+aiosqlite:///./ci-windows.db"
+        run: python -c "import os,sys; sys.path.insert(0,'src'); import tempfile; from llm_gateway import config; from llm_gateway.licensing.client import LicenciaClient; c=LicenciaClient(url='http://x', api_key='', license_key=''); assert os.path.isabs(c.lease_file), c.lease_file; assert os.path.isdir(os.path.dirname(c.lease_file)), os.path.dirname(c.lease_file); print('lease file:', c.lease_file)"
+
+      - name: Gateway unit subset (Windows)
+        env:
+          ENCRYPTION_KEY: dGVzdC1rZXktMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=
+          AUTH_SECRET: test-auth-secret-32-chars-long-0123456789
+          DATABASE_URL: "sqlite+aiosqlite:///./ci-windows.db"
+          REDIS_URL: ""
+        run: python -m pytest tests/test_licencia_client.py tests/test_licencia_fingerprint.py tests/test_port_access.py tests/test_spend_governance.py tests/test_database.py -q --tb=short

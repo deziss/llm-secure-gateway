@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import platform
+import tempfile
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Tuple
 
@@ -19,7 +20,10 @@ except ImportError:
     LICENCIA_URL = os.getenv("LICENCIA_URL", "https://licencia.deziss.com")
     LICENCIA_API_KEY = os.getenv("LICENCIA_API_KEY", "")
     LICENCIA_LICENSE_KEY = os.getenv("LICENCIA_LICENSE_KEY", "")
-    LICENCIA_LEASE_FILE = os.getenv("LICENCIA_LEASE_FILE", "/tmp/gateway_license_lease.json")
+    LICENCIA_LEASE_FILE = os.getenv(
+        "LICENCIA_LEASE_FILE",
+        os.path.join(tempfile.gettempdir(), "gateway_license_lease.json"),
+    )
 
 try:
     from ..observability import VERSION
@@ -75,7 +79,8 @@ class LicenciaClient:
         self.url = base_url.rstrip("/")
         self.api_key = api_key if api_key is not None else LICENCIA_API_KEY
         self.license_key = license_key if license_key is not None else LICENCIA_LICENSE_KEY
-        self.lease_file = lease_file or LICENCIA_LEASE_FILE or "/tmp/gateway_license_lease.json"
+        self.lease_file = (lease_file or LICENCIA_LEASE_FILE
+                           or os.path.join(tempfile.gettempdir(), "gateway_license_lease.json"))
         if self.license_key and self.api_key:
             self.state = LicenseState(is_community=False, hardware_id=generate_hardware_id())
         else:

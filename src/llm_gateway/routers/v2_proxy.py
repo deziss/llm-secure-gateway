@@ -89,6 +89,22 @@ async def direct_proxy(
 
     owner_id, is_admin_ui = get_owner_id_from_request(request)
 
+    # Guardrails run here too — /direct is an operator-facing escape hatch around
+    # *model selection*, not around content safety. Without this, the path that the
+    # Port Access tab exists to police (traffic that dodges the gateway's routing)
+    # was also dodging the gateway's scanning, while README claimed every prompt is
+    # scrubbed before reaching upstream models.
+    if isinstance(body, dict) and "messages" in body:
+        enable_guardrails = await config_service.get_setting(session, "ENABLE_GUARDRAILS", "false")
+        if str(enable_guardrails).lower() == "true":
+            from ..services.guardrails_service import evaluate_guardrail, GuardrailPhase
+            sensitivity = await config_service.get_setting(session, "GUARDRAIL_SENSITIVITY", "medium")
+            decision = evaluate_guardrail(GuardrailPhase.PRE_CALL, body["messages"],
+                                          sensitivity=sensitivity)
+            if not decision.is_allowed:
+                logger.warning("Guardrail blocked /direct request: %s", decision.matches)
+                raise HTTPException(status_code=400, detail=f"Guardrail violation: {decision.reason}")
+
     backend = await config_service.get_backend(session, backend_name)
     if not backend:
         raise HTTPException(status_code=404, detail=f"Backend '{backend_name}' not found")
@@ -431,9 +447,10 @@ async def dynamic_proxy(
     # 0a. Budget enforcement
     enable_budget = await config_service.get_setting(session, "ENABLE_BUDGET_ENFORCEMENT", "true")
     if str(enable_budget).lower() == "true":
-        from ..services.spend_service import check_budget
+        from ..services.spend_authority import authorize_request
         api_key_hash = getattr(request.state.user, "key_hash", None) if hasattr(request.state, "user") else None
-        await check_budget(session, owner_id, api_key_hash)
+        await authorize_request(request, session, owner_id, api_key_hash,
+                                model or "unknown", provider, body)
 
     # 0. Multimodal inlining
     from ..services.image_inliner import inline_remote_images

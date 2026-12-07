@@ -52,6 +52,10 @@ logger = logging.getLogger("llm_gpu_agent")
 
 WORKLOAD_ENV = "GPU_AGENT_WORKLOAD_METADATA"
 WORKLOAD_LOGS_ENV = "GPU_AGENT_WORKLOAD_LOGS"
+# Windows/host processes carry no container id, so "which exe and which command line" is the
+# useful evidence. Off by default: a command line routinely contains API keys and file paths,
+# and it is sanitized and length-capped when enabled.
+WORKLOAD_CMDLINE_ENV = "GPU_AGENT_WORKLOAD_CMDLINE"
 
 PROBE_TTL_SECONDS = 30.0     # container metadata barely changes; a poll interval is far too often
 PROBE_TIMEOUT_SECONDS = 1.5  # a wedged docker daemon must never stall a GPU poll
@@ -81,6 +85,11 @@ _SECRET_RES = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 )
+# Command-line flags whose *value* is a secret, in the `--flag value`/`--flag=value` shape
+# argv actually uses. sanitize()'s generic rule needs `key: value`, so it misses these.
+_SECRET_ARG_RE = re.compile(
+    r"(?i)((?:-{1,2}|/)[\w.-]*(?:api[-_ ]?key|apikey|token|secret|password|passwd|credential)"
+    r"[\w.-]*(?:\s*=\s*|\s+))(?!\[redacted\])(\S+)")
 # Very long base64/hex blobs (serialised prompts, weights paths) add noise, not evidence.
 # They are required to look like machine output (hex, or base64 carrying a digit), so that
 # ordinary long words or operator-typed text survive sanitize() unchanged up to the cap.
@@ -242,6 +251,77 @@ def proc_name(pid: int, proc_root: str = "/proc") -> Optional[str]:
             return fh.read(128).strip() or None
     except OSError:
         return None
+
+
+# ----------------------------------------------------------- Windows (Server/11)
+# Windows has no /proc, no cgroups and no /var/log/pods, so the /proc steps above answer
+# "not visible" — which the module already treats as a normal, honest outcome. Rather than
+# stopping there, psutil (already required by engines.py and portwatch.py) gives us the two
+# facts that matter on that platform: which pid owns the listening socket, and what the
+# process is called. Container and pod attribution stays unavailable unless the docker CLI
+# is reachable (Docker Desktop), exactly as it is on a Linux host with no CLI installed.
+IS_WINDOWS = os.name == "nt"
+
+PROCESS_CMDLINE_MAX = 200
+
+
+def _psutil_connections(connections=None) -> tuple[list, Optional[str]]:
+    """``(rows, error)`` of live inet sockets; ``([], reason)`` when psutil cannot answer."""
+    if connections is not None:
+        return list(connections), None
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover - psutil is a declared dependency
+        return [], "psutil unavailable"
+    try:
+        return list(psutil.net_connections(kind="inet")), None
+    except Exception as exc:  # pragma: no cover - host-specific (permissions etc.)
+        logger.debug("psutil.net_connections failed", exc_info=True)
+        return [], type(exc).__name__
+
+
+def win_pid_for_port(port: int, connections: Optional[list] = None) -> Optional[int]:
+    """pid listening on `port` via psutil (Windows; also usable anywhere psutil is).
+
+    `connections` lets a caller (or a test) hand in pre-fetched socket rows so one OS call
+    serves every watched port.
+    """
+    rows, _err = _psutil_connections(connections)
+    for conn in rows:
+        try:
+            if conn.status == "LISTEN" and conn.laddr and conn.laddr.port == port and conn.pid:
+                return int(conn.pid)
+        except (AttributeError, TypeError, ValueError):  # pragma: no cover - odd psutil builds
+            continue
+    return None
+
+
+def process_name(pid: int) -> Optional[str]:
+    """Process image name (`python.exe`, `vllm`) via psutil; None if not visible."""
+    try:
+        import psutil
+        return (psutil.Process(pid).name() or "").strip()[:128] or None
+    except Exception:
+        logger.debug("process name unavailable for pid %s", pid, exc_info=True)
+        return None
+
+
+def process_cmdline(pid: int) -> Optional[str]:
+    """Sanitized, bounded command line — opt-in evidence, may carry operator secrets."""
+    try:
+        import psutil
+        parts = psutil.Process(pid).cmdline() or []
+    except Exception:
+        logger.debug("process cmdline unavailable for pid %s", pid, exc_info=True)
+        return None
+    text = " ".join(str(p) for p in parts).strip()
+    if not text:
+        return None
+    # argv keeps secrets that config files hide (`serve --api-key sk-…`), so redact the
+    # flag-and-value shape too before the generic sanitize pass.
+    text = _SECRET_ARG_RE.sub(r"\1 [redacted]", text)
+    out = sanitize(text, line_max=PROCESS_CMDLINE_MAX)
+    return out or None
 
 
 # ---------------------------------------------------------------- log redaction
@@ -646,6 +726,91 @@ def k8s_node_pods(proc_root: str = "/var/log/pods", containers_root: str = "/var
     return out
 
 
+KUBELET_LOG_TAIL_BYTES = 65536  # bounded read of the current container log file
+
+
+def kubelet_log_tail(pod: str, namespace: str, pod_uid: Optional[str] = None,
+                     container: Optional[str] = None,
+                     pods_root: str = "/var/log/pods",
+                     tail: int = LOG_EXCERPT_MAX_LINES) -> list[str]:
+    """Redacted tail of a pod's container log, read straight from the kubelet log dir.
+
+    ``/var/log/pods/<namespace>_<pod>_<uid>/<container>_<restart>/0.log`` is what kubelet
+    writes for every pod on this node, whatever the CRI. Reading it gives containerd pods
+    the same log excerpt docker/podman get from their CLI, with no cluster API and no
+    daemon. Lines carry the CRI prefix (``<ts> stdout F message``); it is stripped.
+    """
+    if not pod or not namespace or tail <= 0:
+        return []
+    try:
+        entries = os.listdir(pods_root)
+    except OSError:
+        return []
+    prefix = f"{namespace}_{pod}_"
+    pod_dirs = [e for e in entries
+                if e.startswith(prefix) and os.path.isdir(os.path.join(pods_root, e))]
+    if pod_uid:
+        exact = [e for e in pod_dirs if e == f"{namespace}_{pod}_{pod_uid}"]
+        pod_dirs = exact or pod_dirs
+    candidates: list[str] = []
+    for pod_dir in pod_dirs:
+        base = os.path.join(pods_root, pod_dir)
+        try:
+            subdirs = sorted(os.listdir(base), key=lambda d: _container_dir_restart(d))
+        except OSError:
+            continue
+        if container:
+            wanted = [d for d in subdirs if d.split("_", 1)[0] == container]
+            if wanted:  # highest restart count of the named container sorts last
+                subdirs = [wanted[-1]]
+        for sub in reversed(subdirs):  # newest restart first
+            d = os.path.join(base, sub)
+            if not os.path.isdir(d):
+                continue
+            try:
+                logs = sorted(f for f in os.listdir(d) if f.endswith(".log"))
+            except OSError:
+                continue
+            if logs:
+                candidates.append(os.path.join(d, logs[-1]))
+    for path in candidates:  # first file with readable content wins
+        lines = _tail_file(path, tail)
+        if lines:
+            return lines
+    return []
+
+
+def _container_dir_restart(name: str) -> int:
+    head, _, rest = name.rpartition("_")
+    return int(rest) if head and rest.isdigit() else 0
+
+
+def _tail_file(path: str, tail: int) -> list[str]:
+    """Last `tail` sanitized lines of a file, reading at most the last chunk of it."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > KUBELET_LOG_TAIL_BYTES:
+                fh.seek(size - KUBELET_LOG_TAIL_BYTES)
+                fh.readline()  # drop the fragment the seek cut in half
+            raw = fh.read(KUBELET_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # CRI format: "<timestamp> stdout|stderr F <message>"; keep the message.
+        parts = line.split(" ", 3)
+        if len(parts) == 4 and parts[1] in ("stdout", "stderr") and len(parts[2]) == 1:
+            line = parts[3]
+        line = sanitize(line)
+        if line:
+            out.append(line)
+    return out[-tail:]
+
+
 def shutil_which(name: str) -> Optional[str]:
     """Executable path for `name`; import inside so tests can monkeypatch the module."""
     import shutil
@@ -684,8 +849,17 @@ class WorkloadResolver:
 
     def __init__(self, proc_root: str = "/proc", probe: Optional[RuntimeProbe] = None,
                  enabled: Optional[bool] = None, clock: Callable[[], float] = time.monotonic,
-                 pod_index: Optional[Callable[[], dict]] = None) -> None:
+                 pod_index: Optional[Callable[[], dict]] = None,
+                 pods_root: str = "/var/log/pods",
+                 psutil_fallback: Optional[bool] = None,
+                 connections: Optional[Callable[[], list]] = None) -> None:
         self.proc_root = proc_root
+        self.pods_root = pods_root
+        # On Windows there is no /proc to walk, so psutil carries the socket-owner lookup.
+        # Off by default elsewhere: a Linux host that cannot read /proc is telling us it has
+        # no visibility, and quietly switching sources there would hide a permissions problem.
+        self.psutil_fallback = IS_WINDOWS if psutil_fallback is None else bool(psutil_fallback)
+        self._connections = connections
         self.probe = probe if probe is not None else RuntimeProbe(clock=clock)
         self.enabled = env_flag(WORKLOAD_ENV, True) if enabled is None else enabled
         self._pid_cache: dict[int, tuple[float, dict]] = {}
@@ -693,6 +867,7 @@ class WorkloadResolver:
         self._pod_index_at: Optional[float] = None
         self._pods: dict = {}
         self._fd_map: Optional[dict] = None
+        self._conn_rows: Optional[list] = None
         self._clock = clock
         self._lock = threading.Lock()
 
@@ -715,6 +890,14 @@ class WorkloadResolver:
             logger.debug("runtime port index unavailable", exc_info=True)
             port_index = {}
         self._fd_map = None  # /proc is only walked if the runtime index cannot answer a port
+        # One socket snapshot per sweep, shared by every port (Windows path; see pid_for).
+        self._conn_rows = None
+        if self.psutil_fallback:
+            rows, err = _psutil_connections(
+                self._connections() if self._connections is not None else None)
+            if err:
+                logger.debug("workload socket snapshot unavailable: %s", err)
+            self._conn_rows = rows
         for port in sorted(want):
             try:
                 row = self._resolve_one(port, pods, port_index.get(port))
@@ -724,6 +907,7 @@ class WorkloadResolver:
             if row:
                 result[port] = row
         self._fd_map = None
+        self._conn_rows = None
         return result
 
     def _fd_map_for(self) -> dict:
@@ -740,13 +924,22 @@ class WorkloadResolver:
     def pid_for(self, port: int) -> Optional[int]:
         """pid listening on `port`, using this sweep's shared fd map (None if not visible)."""
         wanted = {inode for inode, _addr in _listen_lines(self.proc_root, port)}
-        if not wanted:
+        if wanted:
+            fd_map = self._fd_map_for()
+            for inode in wanted:
+                pid = fd_map.get(inode)
+                if pid is not None:
+                    return pid
             return None
-        fd_map = self._fd_map_for()
-        for inode in wanted:
-            pid = fd_map.get(inode)
-            if pid is not None:
-                return pid
+        if self.psutil_fallback and self._conn_rows is not None:
+            return win_pid_for_port(port, connections=self._conn_rows)
+        return None
+
+    def _proc_name(self, pid: int) -> Optional[str]:
+        """Process name, from /proc where it exists and from psutil where it does not."""
+        name = proc_name(pid, proc_root=self.proc_root)
+        if name or self.psutil_fallback:
+            return name or process_name(pid)
         return None
 
     def _pods_for(self) -> dict:
@@ -790,7 +983,10 @@ class WorkloadResolver:
             if not meta:
                 meta = from_cgroup
                 if meta:
-                    meta["detected_by"] = "process_cgroup"
+                    # "socket-owner process" is the honest label when there was no cgroup to
+                    # read (Windows); the cgroup path is a Linux-only claim.
+                    meta["detected_by"] = ("process_cgroup" if "container_id" in meta or
+                                           meta.get("runtime") != "host" else "process_psutil")
             else:
                 for key, value in from_cgroup.items():
                     if key == "detected_by":
@@ -815,7 +1011,7 @@ class WorkloadResolver:
                             "/var/log/pods or the Kubernetes API for pod name/namespace")
         if pid is not None:
             meta.setdefault("pid", pid)
-            name = proc_name(pid, proc_root=self.proc_root)
+            name = self._proc_name(pid)
             if name:
                 if name == "docker-proxy":
                     # userland proxy: the pid tells us nothing about the workload, and
@@ -826,14 +1022,25 @@ class WorkloadResolver:
         if container and not meta.get("runtime"):
             meta["runtime"] = "container"
         if env_flag(WORKLOAD_LOGS_ENV, False):
-            ref = meta.get("name") or meta.get("container_id")
-            if ref:
-                runtime = meta.get("runtime") if meta.get("runtime") in RuntimeProbe.RUNTIMES else None
-                tail = self.probe.logs(ref, runtime=runtime)
+            runtime = meta.get("runtime") if meta.get("runtime") in RuntimeProbe.RUNTIMES else None
+            # Only docker/podman workloads get a CLI tail: asking docker for a containerd
+            # container id is a guaranteed miss (and in tests, a misleading hit).
+            ref = (meta.get("name") or meta.get("container_id")) if runtime else None
+            tail = self.probe.logs(ref, runtime=runtime) if ref else []
+            if not tail and meta.get("runtime") == "kubernetes" and meta.get("pod"):
+                # containerd/CRI-O pods usually have no CLI reachable from the agent; the
+                # kubelet writes the same stdout to /var/log/pods on this node.
+                tail = kubelet_log_tail(meta["pod"], meta.get("namespace") or "",
+                                        pod_uid=meta.get("pod_uid"),
+                                        container=meta.get("k8s_container"),
+                                        pods_root=self.pods_root)
                 if tail:
                     meta["log_excerpt"] = tail
-                    meta["log_source"] = ((meta.get("runtime") or "container")
-                                          + " logs --tail " + str(LOG_TAIL_LINES))
+                    meta["log_source"] = "kubelet /var/log/pods"
+            if tail and "log_excerpt" not in meta:
+                meta["log_excerpt"] = tail
+                meta["log_source"] = ((meta.get("runtime") or "container")
+                                      + " logs --tail " + str(LOG_TAIL_LINES))
         if not meta:
             return None
         return meta
@@ -845,6 +1052,18 @@ class WorkloadResolver:
             if hit is not None and now - hit[0] < self.ttl:
                 return dict(hit[1])
         info = parse_cgroup(read_cgroup(pid, proc_root=self.proc_root))
+        if not info and self.psutil_fallback:
+            # No cgroup to read (Windows, or a kernel without cgroup v1/v2 paths): the
+            # process itself is the workload, and psutil can still name it. An opt-in
+            # cmdline turns that into something an operator can act on.
+            name = self._proc_name(pid)
+            if name:
+                info["process"] = name
+            info["runtime"] = "host"
+            if env_flag(WORKLOAD_CMDLINE_ENV, False):
+                cmdline = process_cmdline(pid)
+                if cmdline:
+                    info["cmdline"] = cmdline
         with self._lock:
             if len(self._pid_cache) >= WORKLOAD_CACHE_MAX:
                 self._pid_cache.clear()
