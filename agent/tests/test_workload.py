@@ -433,3 +433,83 @@ def test_default_budget_covers_index_plus_one_fallback(tmp_path):
     probe = probe_for([GATEWAY_DOC], calls=calls)
     assert probe.budget >= 3
     assert probe.budget == workload.PROBE_BUDGET_CALLS
+
+
+# ----- kubelet log-directory tail -------------------------------------------- #
+def make_kubelet_pods(root, namespace="prod", pod="llama-0", uid=None, container="llama",
+                      restart=0, lines=(), name=None):
+    """Create /var/log/pods/<ns>_<pod>_<uid>/<container>_<restart>/0.log under `root`."""
+    uid = uid or "6f6f6f6f-0000-4111-8111-0123456789ab"
+    d = root / f"{namespace}_{pod}_{uid}" / f"{container}_{restart}"
+    d.mkdir(parents=True)
+    (d / "0.log").write_text("\n".join(lines) + "\n")
+    return uid
+
+
+CRI_LINES = [
+    "2026-12-07T04:00:00.123456789Z stdout F INFO:     Waiting for model load",
+    "2026-12-07T04:00:01.123456789Z stdout F token=sk-abcdef0123456789 served 1 req",
+    "2026-12-07T04:00:02.123456789Z stderr F INFO:     Uvicorn running on 0.0.0.0:8000",
+]
+
+
+def test_kubelet_log_tail_strips_cri_prefix_and_redacts(tmp_path):
+    make_kubelet_pods(tmp_path, lines=CRI_LINES)
+    out = workload.kubelet_log_tail("llama-0", "prod", pods_root=str(tmp_path))
+    assert out[0] == "INFO:     Waiting for model load"
+    assert "sk-abcdef" not in out[1] and "[redacted]" in out[1]
+    assert out[2].startswith("INFO:     Uvicorn")
+
+
+def test_kubelet_log_tail_bounds_and_missing_dirs(tmp_path):
+    assert workload.kubelet_log_tail("llama-0", "prod", pods_root=str(tmp_path / "none")) == []
+    make_kubelet_pods(tmp_path, lines=[f"line {i}" for i in range(50)])
+    out = workload.kubelet_log_tail("llama-0", "prod", pods_root=str(tmp_path), tail=4)
+    assert out == ["line 46", "line 47", "line 48", "line 49"]
+    # wrong pod name finds nothing
+    assert workload.kubelet_log_tail("other", "prod", pods_root=str(tmp_path)) == []
+
+
+def test_kubelet_log_tail_prefers_exact_uid_and_newest_restart(tmp_path):
+    uid_a = "aaaaaaaa-0000-4111-8111-0123456789ab"
+    uid_b = "bbbbbbbb-0000-4111-8111-0123456789ab"
+    make_kubelet_pods(tmp_path, uid=uid_a, restart=0, lines=["old restart"])
+    make_kubelet_pods(tmp_path, uid=uid_b, restart=3, lines=["pod b restart 3"])
+    make_kubelet_pods(tmp_path, uid=uid_b, restart=1, lines=["pod b restart 1"])
+    out = workload.kubelet_log_tail("llama-0", "prod", pod_uid=uid_b, pods_root=str(tmp_path))
+    assert out == ["pod b restart 3"]
+
+
+def test_resolver_uses_kubelet_logs_for_containerd_pods(tmp_path, monkeypatch):
+    """containerd pods have no docker/podman CLI: the kubelet dir is the only log source."""
+    uid = "6f6f6f6f-0000-4111-8111-0123456789ab"
+    build_fake_proc(tmp_path, {77: (8111, "2122")},
+                    {77: f"0::/kubepods.slice/kubepods-burstable.slice/pod{uid.replace('-', '_')}"
+                         f"/cri-containerd-{DOCKER_ID}.scope"})
+    pods_root = tmp_path / "pods"
+    make_kubelet_pods(pods_root, uid=uid, container="llama",
+                      lines=["2026-12-07T04:00:00.1Z stdout F INFO serving llama"])
+    monkeypatch.setenv(workload.WORKLOAD_LOGS_ENV, "1")
+    resolver = WorkloadResolver(proc_root=str(tmp_path), probe=probe_for([]),
+                                enabled=True, clock=lambda: 0.0,
+                                pod_index=lambda: {uid: {"pod": "llama-0", "namespace": "prod"}},
+                                pods_root=str(pods_root))
+    row = resolver.resolve([8111])[8111]
+    assert row["runtime"] == "kubernetes"
+    assert row["pod"] == "llama-0"
+    assert row["log_excerpt"] == ["INFO serving llama"]
+    assert row["log_source"] == "kubelet /var/log/pods"
+
+
+def test_resolver_kubelet_logs_off_by_default(tmp_path, monkeypatch):
+    uid = "6f6f6f6f-0000-4111-8111-0123456789ab"
+    build_fake_proc(tmp_path, {78: (8111, "2222")},
+                    {78: f"0::/kubepods.slice/pod{uid.replace('-', '_')}"})
+    pods_root = tmp_path / "pods"
+    make_kubelet_pods(pods_root, uid=uid)
+    monkeypatch.delenv(workload.WORKLOAD_LOGS_ENV, raising=False)
+    resolver = WorkloadResolver(proc_root=str(tmp_path), probe=probe_for([]),
+                                enabled=True, clock=lambda: 0.0,
+                                pod_index=lambda: {uid: {"pod": "llama-0", "namespace": "prod"}},
+                                pods_root=str(pods_root))
+    assert "log_excerpt" not in resolver.resolve([8111])[8111]

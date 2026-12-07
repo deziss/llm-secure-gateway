@@ -646,6 +646,91 @@ def k8s_node_pods(proc_root: str = "/var/log/pods", containers_root: str = "/var
     return out
 
 
+KUBELET_LOG_TAIL_BYTES = 65536  # bounded read of the current container log file
+
+
+def kubelet_log_tail(pod: str, namespace: str, pod_uid: Optional[str] = None,
+                     container: Optional[str] = None,
+                     pods_root: str = "/var/log/pods",
+                     tail: int = LOG_EXCERPT_MAX_LINES) -> list[str]:
+    """Redacted tail of a pod's container log, read straight from the kubelet log dir.
+
+    ``/var/log/pods/<namespace>_<pod>_<uid>/<container>_<restart>/0.log`` is what kubelet
+    writes for every pod on this node, whatever the CRI. Reading it gives containerd pods
+    the same log excerpt docker/podman get from their CLI, with no cluster API and no
+    daemon. Lines carry the CRI prefix (``<ts> stdout F message``); it is stripped.
+    """
+    if not pod or not namespace or tail <= 0:
+        return []
+    try:
+        entries = os.listdir(pods_root)
+    except OSError:
+        return []
+    prefix = f"{namespace}_{pod}_"
+    pod_dirs = [e for e in entries
+                if e.startswith(prefix) and os.path.isdir(os.path.join(pods_root, e))]
+    if pod_uid:
+        exact = [e for e in pod_dirs if e == f"{namespace}_{pod}_{pod_uid}"]
+        pod_dirs = exact or pod_dirs
+    candidates: list[str] = []
+    for pod_dir in pod_dirs:
+        base = os.path.join(pods_root, pod_dir)
+        try:
+            subdirs = sorted(os.listdir(base), key=lambda d: _container_dir_restart(d))
+        except OSError:
+            continue
+        if container:
+            wanted = [d for d in subdirs if d.split("_", 1)[0] == container]
+            if wanted:  # highest restart count of the named container sorts last
+                subdirs = [wanted[-1]]
+        for sub in reversed(subdirs):  # newest restart first
+            d = os.path.join(base, sub)
+            if not os.path.isdir(d):
+                continue
+            try:
+                logs = sorted(f for f in os.listdir(d) if f.endswith(".log"))
+            except OSError:
+                continue
+            if logs:
+                candidates.append(os.path.join(d, logs[-1]))
+    for path in candidates:  # first file with readable content wins
+        lines = _tail_file(path, tail)
+        if lines:
+            return lines
+    return []
+
+
+def _container_dir_restart(name: str) -> int:
+    head, _, rest = name.rpartition("_")
+    return int(rest) if head and rest.isdigit() else 0
+
+
+def _tail_file(path: str, tail: int) -> list[str]:
+    """Last `tail` sanitized lines of a file, reading at most the last chunk of it."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > KUBELET_LOG_TAIL_BYTES:
+                fh.seek(size - KUBELET_LOG_TAIL_BYTES)
+                fh.readline()  # drop the fragment the seek cut in half
+            raw = fh.read(KUBELET_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # CRI format: "<timestamp> stdout|stderr F <message>"; keep the message.
+        parts = line.split(" ", 3)
+        if len(parts) == 4 and parts[1] in ("stdout", "stderr") and len(parts[2]) == 1:
+            line = parts[3]
+        line = sanitize(line)
+        if line:
+            out.append(line)
+    return out[-tail:]
+
+
 def shutil_which(name: str) -> Optional[str]:
     """Executable path for `name`; import inside so tests can monkeypatch the module."""
     import shutil
@@ -684,8 +769,10 @@ class WorkloadResolver:
 
     def __init__(self, proc_root: str = "/proc", probe: Optional[RuntimeProbe] = None,
                  enabled: Optional[bool] = None, clock: Callable[[], float] = time.monotonic,
-                 pod_index: Optional[Callable[[], dict]] = None) -> None:
+                 pod_index: Optional[Callable[[], dict]] = None,
+                 pods_root: str = "/var/log/pods") -> None:
         self.proc_root = proc_root
+        self.pods_root = pods_root
         self.probe = probe if probe is not None else RuntimeProbe(clock=clock)
         self.enabled = env_flag(WORKLOAD_ENV, True) if enabled is None else enabled
         self._pid_cache: dict[int, tuple[float, dict]] = {}
@@ -826,14 +913,25 @@ class WorkloadResolver:
         if container and not meta.get("runtime"):
             meta["runtime"] = "container"
         if env_flag(WORKLOAD_LOGS_ENV, False):
-            ref = meta.get("name") or meta.get("container_id")
-            if ref:
-                runtime = meta.get("runtime") if meta.get("runtime") in RuntimeProbe.RUNTIMES else None
-                tail = self.probe.logs(ref, runtime=runtime)
+            runtime = meta.get("runtime") if meta.get("runtime") in RuntimeProbe.RUNTIMES else None
+            # Only docker/podman workloads get a CLI tail: asking docker for a containerd
+            # container id is a guaranteed miss (and in tests, a misleading hit).
+            ref = (meta.get("name") or meta.get("container_id")) if runtime else None
+            tail = self.probe.logs(ref, runtime=runtime) if ref else []
+            if not tail and meta.get("runtime") == "kubernetes" and meta.get("pod"):
+                # containerd/CRI-O pods usually have no CLI reachable from the agent; the
+                # kubelet writes the same stdout to /var/log/pods on this node.
+                tail = kubelet_log_tail(meta["pod"], meta.get("namespace") or "",
+                                        pod_uid=meta.get("pod_uid"),
+                                        container=meta.get("k8s_container"),
+                                        pods_root=self.pods_root)
                 if tail:
                     meta["log_excerpt"] = tail
-                    meta["log_source"] = ((meta.get("runtime") or "container")
-                                          + " logs --tail " + str(LOG_TAIL_LINES))
+                    meta["log_source"] = "kubelet /var/log/pods"
+            if tail and "log_excerpt" not in meta:
+                meta["log_excerpt"] = tail
+                meta["log_source"] = ((meta.get("runtime") or "container")
+                                      + " logs --tail " + str(LOG_TAIL_LINES))
         if not meta:
             return None
         return meta
