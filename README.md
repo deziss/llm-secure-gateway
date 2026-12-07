@@ -162,8 +162,9 @@ Images are published to GHCR for linux/amd64 and arm64: `ghcr.io/deziss/llm-secu
 - *(Optional for local development)*: **Python 3.14+**
 
 ### Pre-built Docker Image (GHCR)
-You can pull the official container directly:
+You can pull the official container directly (authenticate to GHCR first — see [deploy/README.md](deploy/README.md#authenticating-to-ghcr)):
 ```bash
+echo "$GITHUB_TOKEN" | docker login ghcr.io -u <github-username> --password-stdin
 docker pull ghcr.io/deziss/llm-secure-gateway:latest
 ```
 
