@@ -27,6 +27,13 @@ spec:
                   app: llm-gateway
       # LLM streams can run for minutes; give them time to drain on rollout.
       terminationGracePeriodSeconds: 130
+      # The gateway GHCR package is private: create the pull secret once per
+      # namespace (see deploy/README.md "Authenticating to GHCR"):
+      #   kubectl create secret docker-registry ghcr \
+      #     --docker-server=ghcr.io --docker-username=<user> \
+      #     --docker-password=<PAT with read:packages>
+      imagePullSecrets:
+      - name: ghcr
       containers:
       - name: gateway
         # Pin a release: `latest` makes rollouts non-reproducible and rollbacks

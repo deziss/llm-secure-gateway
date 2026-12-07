@@ -144,9 +144,11 @@ Windows specifics worth knowing:
   exported from the Windows certificate store to PEM.
 - **Redis** is supported via WSL2 or Memurai. With `REDIS_URL` empty the gateway uses its
   in-process limiter, whose semantics are identical at one worker.
-- **Container route.** `ghcr.io/deziss/llm-secure-gateway:1.0.0` runs on Docker Desktop
+- **Container route.** `ghcr.io/deziss/llm-secure-gateway:1.1.0` runs on Docker Desktop
   with the WSL2 (Linux containers) backend; `docker compose up -d` from a clone works
-  unchanged. Windows containers for the gateway itself are not published.
+  unchanged (the gateway image needs `docker login ghcr.io`, see
+  [deploy/README.md](../deploy/README.md#authenticating-to-ghcr)). Windows containers for
+  the gateway itself are not published.
 
 ## 5. Register a Windows host in the gateway
 

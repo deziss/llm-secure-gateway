@@ -19,6 +19,11 @@ GHCR / Docker Hub.
 
 ## Verifying an image
 
+The gateway GHCR package is currently **private**, so `docker login ghcr.io`
+with a `read:packages` token is required before inspect or pull (see
+[deploy/README.md](../deploy/README.md#authenticating-to-ghcr)). The GPU-agent
+package is public and inspects anonymously.
+
 ```bash
 # Provenance: which commit and workflow built this image?
 docker buildx imagetools inspect ghcr.io/deziss/llm-secure-gateway:1.1.0 \
