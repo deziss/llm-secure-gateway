@@ -1,4 +1,50 @@
-## [Unreleased]
+## [1.0.0] - 2026-12-07
+
+Release Notes: First stable release. Port-access observability — the GPU agent counts every hit on model-serving ports (direct or via nginx/any proxy) with requester IP and time, the gateway joins it with API-key/owner/model attribution and container/Kubernetes workload provenance, and a new Port Access panel in Observability shows exactly which traffic bypassed the gateway. Plus honesty fixes: the fake MCP service (with an `eval()`) is gone, and time-bomb tests are dead.
+
+### 🚀 Added: Port Access — catch traffic that bypasses the gateway
+
+A model port is a control-plane gap: anyone who can open a TCP connection to a
+vLLM endpoint gets the model with no auth, no budget and no audit — straight to
+the port or through nginx. In v1.0.0 the gateway makes that visible end to end:
+
+* **`llm-gpu-agent` port watcher** (`GPU_AGENT_WATCH_PORTS` / `--watch-ports`,
+  `GPU_AGENT_TRUSTED_IPS` / `--trusted-ips`): every poll reads the kernel socket
+  table and counts each *new* connection to a watched port (engine-discovered
+  model ports are watched automatically), attributed to requester IP with
+  first/last/recent timestamps and a trusted/unapproved split. Socket-level
+  only — the agent never reads payloads, so it can never see a key or a prompt.
+* **Workload provenance**: each watched port is annotated with what actually
+  serves it — Docker/Podman container (name, image, published ports),
+  Kubernetes pod + namespace (cgroup ids plus kubelet pod log dirs), host
+  process, or `docker-proxy` — budget-bounded per poll and never blocking.
+  Opt-in redacted log tails via `GPU_AGENT_WORKLOAD_LOGS=1`.
+* **Gateway attribution**: the proxy layers record every upstream URL the
+  gateway routes to together with the calling key (hash/prefix only), owner,
+  model and the client IP it saw. The new Port Access panel joins the two:
+  each requester gets a verdict (`gateway`, `trusted_proxy`, `trusted_by_agent`,
+  `local`, or `unexplained`) with token details — key prefix, owner, model and
+  counts — attached per IP. Unexplained hits are exactly the traffic that
+  reached the model *without* going through the gateway.
+* **Ops surface**: Prometheus series `llm_gpu_port_*`, a manager-only
+  `/admin/observability/port-access` report endpoint, severity rollup
+  (`unexplained_hits` etc.) and a Port Access tab in the Observability page.
+
+### 🔒 Removed: fake MCP service
+
+`services/mcp_service.py` pretended to speak MCP while its parameter coercion
+ran `eval()` on tool arguments. It was never wired into a request path; the
+module and its tests are deleted. A real MCP surface is on the post-1.0.0
+roadmap (see the standout-positioning plan, 2026-12-05).
+
+### 🩹 Fixed: time-bomb and argv test bugs
+
+The telemetry-rollup pruning test hardcoded a date that quietly aged out of the
+retention window (green until one Tuesday, red forever after); it now anchors to
+the present. The dashboard date-formatting test read the wrong `process.argv`
+slot. Both pass on any date and in any invocation order.
+
+### 🩹 Fixed: dashboard, pricing form and release-page polish
 
 - Dashboard KPI count-up no longer paints decimal numbers mid-animation.
   `DC.countTo` now rounds every frame of an integer-to-integer tween (the

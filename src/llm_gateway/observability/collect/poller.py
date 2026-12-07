@@ -182,9 +182,13 @@ async def _fetch_host(client: httpx.AsyncClient, host: dict, token: str | None) 
         # `engines` names the inference engines the agent found (and the models each serves);
         # it is what turns an opaque VRAM-holding pid into a model's memory. Agents older than
         # 0.15 simply omit it.
+        # `port_access` is the agent's socket-level record of who opened connections to the
+        # ports the models are actually served on (direct, or through nginx / any other proxy).
+        # Agents older than 1.0 omit it.
         return {"status": "ok", "error": None, "gpus": gpus,
                 "engines": payload.get("engines") or [],
-                "engines_error": payload.get("engines_error")}
+                "engines_error": payload.get("engines_error"),
+                "port_access": payload.get("port_access")}
     if src in gpu_mod.PARSERS:
         try:
             r = await client.get(_metrics_url(host["url"]))
@@ -239,6 +243,8 @@ def _carry(base: dict, prev: dict, status: str, error: str | None, kind: str) ->
         if prev.get("engines"):
             out["engines"] = prev["engines"]
             out["engines_error"] = prev.get("engines_error")
+        if prev.get("port_access"):
+            out["port_access"] = prev["port_access"]
     elif kind == "node":
         if prev:
             out = {**prev, **out}
@@ -270,6 +276,8 @@ async def _run_job(key: str, kind: str, name: str, url: str | None, base: dict,
                 if prev.get("engines"):
                     result["engines"] = prev["engines"]
                     result["engines_error"] = prev.get("engines_error")
+                if prev.get("port_access"):
+                    result["port_access"] = prev["port_access"]
                 if prev.get("fetched_at"):
                     result["fetched_at"] = prev["fetched_at"]
             elif kind == "node" and prev:

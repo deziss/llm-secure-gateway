@@ -27,6 +27,8 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .collect import MIB, AmdCollector, NvidiaCollector
+from . import portwatch
+from . import workload
 from .engines import VLLM, Discovery, budget_from_env, interval_from_env
 from .procs import Memo, enrich, model_hints, process_identity
 
@@ -70,13 +72,51 @@ def _engine_fields(engines: list[dict]) -> dict:
     return by_pid
 
 
+def attach_workload(port_access: Optional[dict],
+                    resolver: Optional[workload.WorkloadResolver] = None) -> None:
+    """Annotate each watched port with the workload that serves it (container/k8s/host).
+
+    Best effort and budget-bounded inside ``WorkloadResolver``: a host without /proc
+    visibility, without docker or without the CLI simply keeps ``workload`` off the
+    port rows. Enabled by default; disable with ``GPU_AGENT_WORKLOAD_METADATA=0``.
+    """
+    if not port_access:
+        return
+    resolver = resolver if resolver is not None else workload.get_resolver()
+    ports = []
+    for row in port_access.get("ports") or []:
+        try:
+            ports.append(int(row.get("port")))
+        except (TypeError, ValueError):
+            continue
+    if not ports:
+        return
+    try:
+        found = resolver.resolve(ports)
+    except Exception:  # pragma: no cover - defensive: never cost the agent its poll
+        logger.debug("workload metadata unavailable", exc_info=True)
+        return
+    if not found:
+        return
+    for row in port_access.get("ports") or []:
+        meta = found.get(row.get("port"))
+        if meta:
+            row["workload"] = meta
+
+
 def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector], host: str,
-                 lookup=None, proc_root: str = "/proc", engines=None) -> dict:
+                 lookup=None, proc_root: str = "/proc", engines=None,
+                 port_watcher: Optional[portwatch.PortWatcher] = None,
+                 workload_resolver: Optional[workload.WorkloadResolver] = None) -> dict:
     """One snapshot. `engines` may be None (disabled), a Discovery, or a list of engine dicts.
 
     Engine discovery is disabled when `engines` is None so that a caller (or a test) asking for
     a snapshot never triggers process walks or probes it did not ask for; the poller in `main`
     passes the shared, cached Discovery.
+
+    `port_watcher` samples direct-access hits on model-serving ports. When it is None the
+    `port_access` key is omitted entirely (same rule: no unrequested work, no empty noise).
+    `workload_resolver`, when given, annotates each watched port with its container/pod/host.
     """
     gpus: list[dict] = []
     for c in (nvidia, amd):
@@ -86,6 +126,9 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
     if lookup is not None:
         enrich_kw["lookup"] = lookup
     engine_list, engines_error = _engine_snapshot(engines)
+    port_access = port_watcher.observe(engine_list) if port_watcher is not None else None
+    if port_access is not None and workload_resolver is not None:
+        attach_workload(port_access, resolver=workload_resolver)
     by_pid = _engine_fields(engine_list)
     cache: dict[int, dict] = {}
     for g in gpus:
@@ -106,7 +149,7 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
                 "model_hints": model_hints(_argv_for(pid, lookup, proc_root)),
             })
         g["processes"] = procs
-    return {
+    doc = {
         "host": host,
         "agent_version": __version__,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -114,6 +157,17 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
         "engines_error": engines_error,
         "gpus": gpus,
     }
+    if port_access is not None:
+        doc["port_access"] = port_access
+    return doc
+
+
+def _empty_port_access() -> dict:
+    """Neutral shape so gateway-side readers can assume `port_access` always parses."""
+    return {"observed_at": None, "ports": [],
+            "totals": {"ports_watched": 0, "hits_total": 0, "hits_unapproved": 0,
+                       "peers": 0, "approved_configured": True, "hits_cumulative": 0},
+            "trusted_ips": []}
 
 
 def _engine_snapshot(engines) -> tuple[list, Optional[str]]:
@@ -198,6 +252,13 @@ def metrics_text(doc: dict) -> str:
          "vLLM prefix caching enabled at launch (1 on, 0 explicitly disabled)", prefix_rows)
     emit("llm_gpu_engine_speculative_decoding_enabled",
          "vLLM speculative decoding enabled at launch", spec_rows)
+
+    port_rows, hit_rows, unapproved_rows, peer_rows = portwatch.port_metric_rows(doc)
+    emit("llm_gpu_port_info", "Model-serving port watched for direct access", port_rows)
+    emit("llm_gpu_port_hits", "New inbound connections observed on a model-serving port", hit_rows)
+    emit("llm_gpu_port_hits_unapproved",
+         "New connections from IPs outside GPU_AGENT_TRUSTED_IPS", unapproved_rows)
+    emit("llm_gpu_port_peer_hits", "New connections on a model-serving port, per source IP", peer_rows)
     return "\n".join(lines) + "\n"
 
 
@@ -219,7 +280,8 @@ class AgentState:
         self.samples = 0
         self._lock = threading.Lock()
         self._doc: dict = {"host": host, "agent_version": __version__, "generated_at": None,
-                           "engines": [], "engines_error": None, "gpus": []}
+                           "engines": [], "engines_error": None, "gpus": [],
+                           "port_access": _empty_port_access()}
         self._last_sample: Optional[float] = None
 
     def set(self, doc: dict) -> None:
@@ -335,6 +397,11 @@ def build_collectors(enable_nvidia: bool = True, enable_amd: bool = True):
     return nvidia, amd
 
 
+def _split_ports(value: Optional[str]) -> list[str]:
+    """Split a CLI/env list value; keeps strings so callers decide how to parse them."""
+    return (value or "").replace(",", " ").split()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="llm-gpu-agent", description=__doc__.splitlines()[0])
     p.add_argument("--host", default=os.getenv("GPU_AGENT_BIND", "0.0.0.0"))
@@ -343,6 +410,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--host-label", default=os.getenv("GPU_AGENT_HOST_LABEL") or socket.gethostname())
     p.add_argument("--no-nvidia", action="store_true")
     p.add_argument("--no-amd", action="store_true")
+    p.add_argument("--watch-ports", default=os.getenv("GPU_AGENT_WATCH_PORTS"),
+                   help="enable the direct-access watcher on these ports (in addition to the "
+                        "ports of detected engines); pass an empty value for engine ports only")
+    p.add_argument("--trusted-ips", default=os.getenv("GPU_AGENT_TRUSTED_IPS"),
+                   help="source IPs/CIDRs allowed to reach model ports (gateway, nginx, sidecar)")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -356,9 +428,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.warning("no GPU backend found; serving an empty GPU list")
 
     engines = Discovery(interval=interval_from_env(), budget_ms=budget_from_env())
+    # The watcher is opt-in but engine ports are already known, so an empty --watch-ports still
+    # watches every detected model port. It samples on the poll path, never on a request path.
+    watcher = None
+    if args.watch_ports is not None:
+        watcher = portwatch.PortWatcher(extra_ports=portwatch.ports_from_env(_split_ports(args.watch_ports)),
+                                        trusted=portwatch.trusted_ips_from_env()
+                                        if args.trusted_ips is None
+                                        else portwatch.as_networks(_split_ports(args.trusted_ips)))
+        logger.info("port watcher on: extra=%s trusted=%s",
+                    watcher.extra_ports or "-",
+                    [str(n) for n in watcher.trusted] or "none (all hits are unapproved)")
     state = AgentState(token, args.host_label, poll_interval=args.interval)
+    resolver = workload.get_resolver() if watcher is not None else None
     poller = _Poller(state,
-                     lambda: collect_once(nvidia, amd, args.host_label, engines=engines),
+                     lambda: collect_once(nvidia, amd, args.host_label, engines=engines,
+                                          port_watcher=watcher, workload_resolver=resolver),
                      args.interval)
     poller.state.set(poller.collect())
     poller.start()

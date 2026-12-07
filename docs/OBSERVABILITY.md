@@ -298,7 +298,7 @@ docker run -d --name gpu-agent --restart unless-stopped \
   --pid=host \
   -e GPU_AGENT_TOKEN=change-me \
   -p 9835:9835 \
-  <your-registry>/llm-gateway-gpu-agent:0.24.0
+  <your-registry>/llm-gateway-gpu-agent:1.0.0
 ```
 
 - `--pid=host` lets the agent map a GPU process ID to the container or server that owns it. Without
@@ -335,6 +335,53 @@ When the exporter has no per-process data, the GPUs tab shows
   enough. Register the host with the matching source.
 - To attribute a whole GPU to one server, pin it on the GPUs tab (`gpu_attribution: pinned`). That
   works with any source and needs no agent.
+
+## Port Access (v1.0.0)
+
+A model-serving port is a plain HTTP endpoint on the network: anyone who can open
+a TCP connection to it gets the model with no auth, no budget and no audit —
+straight to the port or through nginx. The Port Access panel answers *who hits
+that port, when, from which address, and which API key the gateway says they
+are*, so traffic that bypassed the gateway becomes visible instead of invisible.
+
+How it works:
+
+1. The GPU agent watches the ports it discovers engines on (plus
+   `GPU_AGENT_WATCH_PORTS`) and counts every *new* connection per requester IP
+   with timestamps. It reads the kernel socket table only — never payloads.
+   See `agent/README.md` for the flags and workload provenance
+   (container/pod/host detection).
+2. The gateway keeps an in-memory **URL ledger**: every upstream URL it routed
+   to, tagged with the calling key hash, owner, model and the client IP it saw.
+3. `/admin/observability/port-access` (manager or admin) joins the two. Each
+   requester IP on each watched port gets a verdict — `gateway`,
+   `trusted_proxy`, `trusted_by_agent`, `local`, or `unexplained` — with token
+   details (key prefix, owner, model, count, last seen) attached by IP match, or
+   labelled as port-level candidates when no IP match exists. The panel shows
+   the same, host by host.
+
+An **unexplained** hit is exactly what it says: the agent saw the connection and
+nothing — the ledger, `TRUSTED_PROXY_CIDRS` / `PORT_ACCESS_TRUSTED_PROXY_CIDRS`,
+the agent's own `GPU_AGENT_TRUSTED_IPS`, or the gateway's egress address — can
+account for it. That is the bypass signal. `RATE_LIMIT_EXCLUDE_IPS` is surfaced
+as evidence but never clears a hit on its own.
+
+| Gateway env | Default | Meaning |
+|---|---|---|
+| `PORT_ACCESS_ENABLED` | `true` | Turns the report endpoint and panel data off when false. |
+| `PORT_ACCESS_CACHE_TTL` | `10` | Seconds a built report is reused; `0` disables caching. |
+| `PORT_ACCESS_WINDOW_SECONDS` | `300` | How far back the ledger explains hits. |
+| `PORT_ACCESS_TRUSTED_PROXY_CIDRS` | — | Extra CIDRs treated as legitimate front-ends (adds to `TRUSTED_PROXY_CIDRS`). |
+
+Honest limits, also stated in the UI: the ledger is per-process, so it is empty
+right after a restart and multi-replica deployments only share what Redis
+carries; the egress probe is meaningless in mesh/SPiffe setups; and a shared NAT
+egress cannot distinguish two legitimate callers behind one address. Everything
+here is a correlation hint, not proof.
+
+Prometheus series: `llm_gpu_port_info`, `llm_gpu_port_hits`,
+`llm_gpu_port_hits_unapproved`, `llm_gpu_port_peer_hits` (labels: `host`,
+`port`, `engine`, `model`, and `ip` for the per-peer series).
 
 ## Metric reference
 

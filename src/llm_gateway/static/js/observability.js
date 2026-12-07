@@ -55,6 +55,7 @@
     alertsSeverities: [],       // e.g. ['info','warning','critical']
     alertsRuleFormMode: null,   // null | "create" | "edit"
     agentsRunning: false,
+    portAccessLoaded: false,
     agentRuns: [],
     agentRunsLoaded: false,
     agentRunsExpanded: new Set(),
@@ -405,6 +406,7 @@
       loadCom0();
     }
     if (name === "agents") refreshAgentIntelligence();
+    if (name === "portaccess" && !state.portAccessLoaded) { state.portAccessLoaded = true; refreshPortAccess(); }
     if (state.payload) render();
   }
 
@@ -2374,6 +2376,7 @@
           .catch((e) => showToast("Inbox", String(e.message || e), "error"));
         break;
       case "agents-refresh": refreshAgentIntelligence({ force: true }); break;
+      case "portaccess-refresh": state.portAccessLoaded = true; refreshPortAccess({ force: true }); break;
       case "agent-run-toggle": toggleAgentRunDetail(btn.dataset.run); break;
       case "insight-show-run": {
         const rid = String(btn.dataset.run || "");
@@ -4152,6 +4155,170 @@
     ]));
     return wrap;
   }
+
+  // ── Port Access tab ─────────────────────────────────────────────────
+  const PA_VERDICT_LABEL = {
+    gateway: "gateway",
+    trusted_proxy: "trusted proxy",
+    trusted_by_agent: "agent allowlist",
+    local: "local",
+    unexplained: "unexplained",
+  };
+  const PA_SEVERITY = {
+    clean: ["ok", "all hits explained"],
+    unexplained_hits: ["down", "unexplained hits on model ports"],
+    no_allowlist: ["warn", "agents without a trusted-IP allowlist"],
+    no_agent_data: ["warn", "no agent reporting port data"],
+    empty: ["muted", "no GPU hosts"],
+    disabled: ["muted", "report disabled"],
+  };
+
+  async function refreshPortAccess(opts) {
+    const note = $("obsPortAccessNote");
+    try {
+      const url = "/admin/observability/port-access" + (opts && opts.force ? "?refresh=true" : "");
+      const report = await agentsGet(url);
+      renderPortAccess(report || {});
+      if (note) note.classList.add("hidden");
+      const updated = $("obsPortAccessUpdated");
+      if (updated) updated.textContent = "updated " + fmtTsLocal(new Date().toISOString());
+    } catch (err) {
+      console.debug("port-access refresh failed", err);
+      if (note) {
+        note.textContent = "Port Access unavailable — the report endpoint returned an error.";
+        note.classList.remove("hidden");
+      }
+    }
+  }
+
+  function renderPortAccess(report) {
+    const t = report.totals || {};
+    setText($("obsPortAccessPorts"), fmtInt(t.ports_watched) + " (" + fmtInt(t.ports_listening) + " listening)");
+    setText($("obsPortAccessHits"), fmtInt(t.hits));
+    const un = $("obsPortAccessUnexplained");
+    setText(un, fmtInt(t.hits_unexplained));
+    if (un) un.className = "text-lg font-bold " + (Number(t.hits_unexplained) > 0 ? "text-down" : "text-ok");
+    setText($("obsPortAccessRouted"), fmtInt(t.routed_requests));
+
+    const sevEl = $("obsPortAccessSeverity");
+    if (sevEl) {
+      const sev = PA_SEVERITY[report.severity] || ["muted", report.severity || DASH];
+      sevEl.textContent = sev[1];
+      sevEl.className = "rounded-control border border-hairline px-2 py-1 text-caption font-medium " +
+        (sev[0] === "down" ? "text-down" : sev[0] === "warn" ? "text-warn" : sev[0] === "ok" ? "text-ok" : "text-ink-muted");
+    }
+    setText($("obsPortAccessExplanation"), report.explanation || "");
+
+    const wrap = $("obsPortAccessHosts");
+    const empty = $("obsPortAccessEmpty");
+    if (!wrap) return;
+    const hosts = Array.isArray(report.hosts) ? report.hosts : [];
+    if (!hosts.length) {
+      wrap.replaceChildren();
+      if (empty) empty.classList.remove("hidden");
+      return;
+    }
+    if (empty) empty.classList.add("hidden");
+    wrap.replaceChildren(...hosts.map(paHostCard));
+  }
+
+  function paHostCard(host) {
+    const body = [];
+    if (!host.reporting) {
+      body.push(el("p", { cls: "text-caption text-warn", text: host.error || "agent did not report port data" }));
+    } else {
+      if (host.error) body.push(el("p", { cls: "text-caption text-warn", text: String(host.error) }));
+      if (host.note) body.push(el("p", { cls: "text-caption text-ink-muted", text: String(host.note) }));
+      const ports = Array.isArray(host.ports) ? host.ports : [];
+      if (!ports.length) body.push(el("p", { cls: "text-caption text-ink-muted", text: "No ports watched on this host." }));
+      ports.forEach((p) => body.push(paPortBlock(p)));
+    }
+    const meta = [];
+    meta.push(el("span", { cls: "text-micro text-ink-muted", text: "egress " + paDash(host.egress_ip) + " · trusted " + ((host.trusted_ips || []).join(", ") || "none configured") + (host.observed_at ? " · observed " + fmtTsLocal(host.observed_at) : "") }));
+    return el("div", { cls: "rounded-panel border border-hairline bg-surface-raised shadow-rest overflow-hidden" }, [
+      el("div", { cls: "flex flex-wrap items-center gap-2 px-4 py-2 border-b border-hairline bg-surface-inset" }, [
+        el("span", { cls: "text-sm font-bold text-ink", text: paDash(host.host) }),
+        el("span", { cls: "text-micro text-ink-muted", text: paDash(host.url) }),
+        el("span", { cls: "ml-auto text-micro " + (Number(host.hits_unexplained) > 0 ? "text-down font-semibold" : "text-ink-muted"),
+                     text: fmtInt(host.hits) + " hits · " + fmtInt(host.hits_unexplained) + " unexplained · " + fmtInt(host.gateway_hits) + " routed" }),
+      ]),
+      el("div", { cls: "p-4 space-y-4" }, meta.concat(body)),
+    ]);
+  }
+
+  function paPortBlock(port) {
+    const head = el("div", { cls: "flex flex-wrap items-center gap-2" }, [
+      el("span", { cls: "text-sm font-semibold text-ink", text: ":" + (isNum(port.port) ? port.port : DASH) }),
+      paBadge(port.listening ? "listening" : "not listening", port.listening ? "ok" : "warn"),
+      paBadge(port.gateway_routed ? "gateway routed here" : "no gateway traffic in window", port.gateway_routed ? "ok" : "muted"),
+      el("span", { cls: "text-micro text-ink-muted", text: [port.kind, (port.engines || []).join("/"), (port.models || []).join("/")].filter(Boolean).join(" · ") || DASH }),
+    ]);
+    const children = [head];
+    const wl = port.workload;
+    if (wl && typeof wl === "object") children.push(paWorkload(wl));
+    const peers = Array.isArray(port.peers) ? port.peers : [];
+    if (peers.length) {
+      const table = el("table", { cls: "w-full text-left text-caption" }, [
+        el("thead", null, [el("tr", { cls: "text-micro uppercase tracking-wider text-ink-muted" }, [
+          el("th", { cls: "py-1 pr-3 font-semibold", text: "Requester IP" }),
+          el("th", { cls: "py-1 pr-3 font-semibold text-right", text: "Hits" }),
+          el("th", { cls: "py-1 pr-3 font-semibold", text: "First seen" }),
+          el("th", { cls: "py-1 pr-3 font-semibold", text: "Last seen" }),
+          el("th", { cls: "py-1 pr-3 font-semibold", text: "Verdict" }),
+          el("th", { cls: "py-1 font-semibold", text: "Tokens (gateway ledger)" }),
+        ])]),
+        el("tbody", { cls: "divide-y divide-hairline" }, peers.map(paPeerRow)),
+      ]);
+      children.push(el("div", { cls: "overflow-x-auto" }, [table]));
+    } else {
+      children.push(el("p", { cls: "text-caption text-ink-muted", text: "No connections observed on this port yet." }));
+    }
+    return el("div", { cls: "rounded-control border border-hairline bg-surface-inset p-3 space-y-2" }, children);
+  }
+
+  function paPeerRow(peer) {
+    const verdict = String(peer.verdict || "");
+    const tone = !peer.explained ? "down" : verdict === "gateway" ? "ok" : "muted";
+    const reasons = (peer.reasons || []).join("; ");
+    const tokens = Array.isArray(peer.tokens) ? peer.tokens : [];
+    const tokenText = tokens.length
+      ? tokens.slice(0, 4).map((tk) => (tk.key_prefix || DASH) + (tk.owner_name || tk.owner_email || tk.owner_id ? " · " + (tk.owner_name || tk.owner_email || tk.owner_id) : "") + (tk.model ? " · " + tk.model : "") + " ×" + fmtInt(tk.count) + (tk.last_seen ? " @" + fmtTsLocal(tk.last_seen) : "")).join("  |  ") + (tokens.length > 4 ? "  |  +" + (tokens.length - 4) + " more" : "")
+      : peer.token_attribution === "none" ? "no gateway traffic from this IP" : DASH;
+    const attribution = peer.token_attribution === "port" ? " (port candidates)" : peer.token_attribution === "ip" ? " (IP match)" : "";
+    return el("tr", null, [
+      el("td", { cls: "py-1.5 pr-3 font-mono text-ink", text: paDash(peer.ip) }),
+      el("td", { cls: "py-1.5 pr-3 text-right tabular-nums" + (Number(peer.hits) > 0 ? " font-semibold" : ""), text: fmtInt(peer.hits) }),
+      el("td", { cls: "py-1.5 pr-3 text-ink-muted whitespace-nowrap", text: fmtTsLocal(peer.first_seen) }),
+      el("td", { cls: "py-1.5 pr-3 text-ink-muted whitespace-nowrap", text: fmtTsLocal(peer.last_seen) }),
+      el("td", { cls: "py-1.5 pr-3" }, [el("span", { cls: "rounded border border-hairline px-1.5 py-0.5 text-micro " + (tone === "down" ? "text-down" : tone === "ok" ? "text-ok" : "text-ink-muted"), text: PA_VERDICT_LABEL[verdict] || verdict || DASH, attrs: reasons ? { title: reasons } : null })]),
+      el("td", { cls: "py-1.5 text-micro text-ink-muted max-w-md truncate", text: tokenText + attribution, attrs: { title: tokenText + attribution } }),
+    ]);
+  }
+
+  function paWorkload(wl) {
+    const bits = [];
+    const push = (label, value) => { if (value) bits.push(label + " " + value); };
+    push("runtime:", wl.runtime);
+    push("pod:", wl.pod && (wl.namespace ? wl.namespace + "/" + wl.pod : wl.pod));
+    push("container:", wl.name || (wl.container_id ? String(wl.container_id).slice(0, 12) : null));
+    push("image:", wl.image);
+    push("process:", wl.process);
+    if (wl.proxy_process) bits.push("docker-proxy listener");
+    push("detected by:", wl.detected_by);
+    const node = el("div", { cls: "flex flex-wrap items-center gap-2 text-micro text-ink-muted" }, [
+      el("i", { cls: "h-3 w-3", attrs: { "data-lucide": wl.runtime === "kubernetes" ? "container" : "box" } }),
+      el("span", { text: bits.join(" · ") || DASH }),
+    ]);
+    if (wl.note) node.appendChild(el("span", { cls: "text-warn", text: "— " + wl.note }));
+    return node;
+  }
+
+  function paBadge(text, tone) {
+    return el("span", { cls: "rounded border border-hairline px-1.5 py-0.5 text-micro " + (tone === "ok" ? "text-ok" : tone === "warn" ? "text-warn" : "text-ink-muted"), text: text });
+  }
+
+  function setText(node, text) { if (node) node.textContent = text; }
+  function paDash(v) { return v === null || v === undefined || v === "" ? DASH : String(v); }
 
   // ── Boot ────────────────────────────────────────────────────────────
   initSortHeaders();

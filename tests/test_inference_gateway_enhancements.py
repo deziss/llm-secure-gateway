@@ -7,13 +7,6 @@ from llm_gateway.services.model_metadata_service import (
     calculate_token_cost,
     strip_images_if_unsupported,
 )
-from llm_gateway.services.mcp_service import (
-    mcp_registry,
-    inject_mcp_tools,
-    process_mcp_tool_call,
-    SELECTOR_GET,
-    SELECTOR_EXECUTE,
-)
 from llm_gateway.services.guardrails_service import (
     evaluate_guardrail,
     GuardrailPhase,
@@ -81,36 +74,6 @@ def test_community_model_metadata():
     assert modified_v is False
     assert cleaned_v[0]["content"][1]["type"] == "image_url"
 
-
-@pytest.mark.asyncio
-async def test_mcp_service():
-    # 1. Tool injection in selector mode (2 meta-tools)
-    body = {"messages": [{"role": "user", "content": "Help me"}]}
-    injected = inject_mcp_tools(body, mode="selector")
-    assert len(injected["tools"]) == 2
-    tool_names = [t["function"]["name"] for t in injected["tools"]]
-    assert SELECTOR_GET in tool_names
-    assert SELECTOR_EXECUTE in tool_names
-
-    # 2. Tool injection in direct mode (all schemas)
-    injected_dir = inject_mcp_tools(body, mode="direct")
-    assert len(injected_dir["tools"]) >= 3
-
-    # 3. Discovery query via selector
-    cat = await process_mcp_tool_call(SELECTOR_GET, {"query": "calc"})
-    assert len(cat["tools"]) >= 1
-    assert cat["tools"][0]["name"] == "mcp_calculator"
-
-    # 4. Math execution via selector
-    res = await process_mcp_tool_call(
-        SELECTOR_EXECUTE,
-        {"name": "mcp_calculator", "arguments": {"expression": "25 * 4 + 50"}},
-    )
-    assert res["result"] == 150
-
-    # 5. Direct execution
-    time_res = await process_mcp_tool_call("mcp_system_time", {})
-    assert "utc_time" in time_res
 
 
 def test_multiphase_guardrails():
