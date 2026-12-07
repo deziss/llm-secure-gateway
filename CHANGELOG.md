@@ -1,3 +1,58 @@
+## [1.1.0] - 2026-12-09
+
+Release Notes: Hardening release — spend authority stops budgets being raced past, a real guardrail bypass on `/direct/*` is closed, Windows Server/11 is a first-class deploy target, disconnect-cancellation is proven end to end, and every published image carries SLSA provenance plus an SBOM.
+
+### 🔒 Security: guardrails now run on `/direct/*` (real bypass closed)
+
+`/direct/{backend}/{path}` forwarded prompts without ever running the PRE_CALL
+guardrail scan — the route the Port Access tab exists to police was also dodging
+content safety. The input scan now runs exactly as on every other proxy route.
+New executable conformance suite (14 tests over every proxied path, streaming
+and non-streaming) proves the claim, and `docs/GUARDRAIL_CONFORMANCE.md`
+documents it.
+
+### 💸 Added: spend authority
+
+`check_budget` compared only *committed* spend, so N concurrent requests each
+passing the ceiling check could collectively overshoot the budget before any
+cost was recorded. Spend authority reserves an estimate of every in-flight
+request against the owner/key ceilings (per-bucket locks locally, Lua
+compare-and-set in Redis) and refuses with 402 when a reservation would exceed
+the ceiling. Settlement is piggybacked on the concurrency release path, so the
+hold is released exactly once on every completion path — normal end, error, or
+cancellation. `X-Gateway-Spend-Basis` tells clients whether the figures they
+bill from are actual or estimated (`docs/SPEND_BASIS.md`).
+
+### 🪟 Added: Windows Server 2019+ and Windows 11 support
+
+GPU hosts are frequently Windows. The agent runs there as a service/scheduled
+task — GPU sampling (NVML), engine discovery, the port watcher and hit
+counting all work; workload attribution falls back to psutil process
+enumeration and optional sanitized command lines (`GPU_AGENT_WORKLOAD_CMDLINE`)
+where `/proc`, cgroups and kubelet logs don't exist. The gateway runs natively;
+the offline license lease moved from a POSIX `/tmp` default (which silently
+breaks on Windows) to the OS temp dir. `docs/WINDOWS.md` covers install and an
+honest table of degradation; a new CI job runs both suites on a Windows runner.
+
+### 🧪 Fixed: disconnect-cancellation proven end to end
+
+Client hangs are now proven by tests to cancel upstream generation, close the
+upstream response and HTTP client, fire the completion callback exactly once
+with `cancelled=True`, settle the spend hold and free the concurrency slot —
+against the real pinned Starlette/uvicorn ASGI task-group semantics, from raw
+transport through the actual proxy handler with a real spend store and real
+rate limiter.
+
+### 📦 Improved: supply chain
+
+Both GHCR images ship with `provenance: mode=max` and `sbom: true` — signed
+SLSA build provenance (source commit, workflow, builder; bound to the Actions
+OIDC identity) plus a CycloneDX SBOM in the registry. Every version tag also
+uploads CycloneDX SBOMs for both images' exact runtime dependency sets to the
+GitHub Release. Verification commands and scope notes: `docs/SUPPLY_CHAIN.md`.
+
+---
+
 ## [1.0.0] - 2026-12-07
 
 Release Notes: First stable release. Port-access observability — the GPU agent counts every hit on model-serving ports (direct or via nginx/any proxy) with requester IP and time, the gateway joins it with API-key/owner/model attribution and container/Kubernetes workload provenance, and a new Port Access panel in Observability shows exactly which traffic bypassed the gateway. Plus honesty fixes: the fake MCP service (with an `eval()`) is gone, and time-bomb tests are dead.

@@ -393,8 +393,12 @@ The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUI
 | [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Complete reference for all REST endpoints, request bodies, and responses |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | In-depth architectural designs, sequence diagrams, and security models |
 | [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) | Observability: admin page, `/metrics`, GPU agent, export presets and metric reference |
+| [docs/WINDOWS.md](docs/WINDOWS.md) | Windows Server & Windows 11: install the agent as a service, run the gateway natively, what works and what degrades |
 | [docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md) | Request size limits: `413` handling, nginx `client_max_body_size`, opt-in context recovery |
 | [docs/LICENSING.md](docs/LICENSING.md) | Licencia feature gating: gated capabilities, what is never gated, keys, offline lease |
+| [docs/SPEND_BASIS.md](docs/SPEND_BASIS.md) | Spend authority: in-flight reservations that stop a budget being raced past, estimation basis, `X-Gateway-Spend-Basis` |
+| [docs/GUARDRAIL_CONFORMANCE.md](docs/GUARDRAIL_CONFORMANCE.md) | Which proxied paths run guardrails (all of them), and the executable conformance suite behind that claim |
+| [docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md) | Supply chain: SLSA provenance + CycloneDX SBOM attestations on published images, how to verify them |
 | [TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md) | Configuration guide for Arize Phoenix, OpenTelemetry, and Prometheus |
 | [docs/GATEWAY_COMPARISON.md](docs/GATEWAY_COMPARISON.md) | Side-by-side comparison with Respan, Bifrost, LiteLLM, Portkey, TrueFoundry, Kong and other LLM gateways |
 | [UPGRADE.md](UPGRADE.md) | Migration guidelines, version upgrade procedures, and breaking changes |

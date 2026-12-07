@@ -42,7 +42,12 @@ pip install "./agent[nvidia]"          # AMD: install amdsmi from ROCm, or keep 
 GPU_AGENT_TOKEN=... llm-gpu-agent --port 9835 --interval 2
 ```
 
-See `llm-gpu-agent.service` for a systemd unit.
+See `llm-gpu-agent.service` for a systemd unit. On **Windows Server / Windows 11** the
+same wheel runs as a service or scheduled task — install with
+`python -m pip install ".\agent[nvidia]"`, then follow
+[`../docs/WINDOWS.md`](../docs/WINDOWS.md). GPU sampling (NVML), engine discovery, the port
+watcher and port-hit counting all work there; only cgroup-based container/pod attribution is
+Linux-only, and it degrades to naming the host process instead of failing.
 
 ## Register the host in the gateway
 
@@ -73,7 +78,8 @@ keys (see *Port Access* in `docs/OBSERVABILITY.md`).
 | `--watch-ports` / `GPU_AGENT_WATCH_PORTS` | Extra ports to watch. Engine-discovered serving ports are watched even when this is empty; the flag (or env) turns the watcher on explicitly. Caps at 32 ports. |
 | `--trusted-ips` / `GPU_AGENT_TRUSTED_IPS` | Approved requester addresses/CIDRs — normally the gateway and any reverse proxy. Empty means every hit is counted *unapproved* (the safe default). |
 | `GPU_AGENT_WORKLOAD_METADATA` | `0` disables the per-port container/pod/host annotation (on by default when the watcher runs). |
-| `GPU_AGENT_WORKLOAD_LOGS` | `1` attaches a redacted `docker/podman logs --tail 20` excerpt per port. Off by default; log text is untrusted operator data and is sanitized. |
+| `GPU_AGENT_WORKLOAD_LOGS` | `1` attaches a redacted `docker/podman logs --tail 20` excerpt per port (or a kubelet `/var/log/pods` tail for containerd/CRI-O pods on that node). Off by default; log text is untrusted operator data and is sanitized. |
+| `GPU_AGENT_WORKLOAD_CMDLINE` | `1` adds a sanitized, length-capped command line for a port whose owner is a *host* process (the usual answer on Windows). Off by default; argv often carries keys. |
 
 Each port row also carries *workload provenance*: what serves the port —
 Docker/Podman container (name, image), Kubernetes pod and namespace (via cgroup
