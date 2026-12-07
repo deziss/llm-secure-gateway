@@ -96,6 +96,7 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 - **Engine-Aware Efficiency Tracking**: prefix-cache hit ratio and speculative-decoding acceptance scraped from each vLLM/vLLM-production-stack engine's own counters (live and historical), cross-checked against what the engine was *launched* with via the GPU agent's `deploy_flags` — so "no counters" distinguishes disabled-at-launch from version skew. Works across vLLM, Ollama, llama.cpp and Ray-served engines with per-engine attribution.
 - **Arize Phoenix Multi-Tenant Project Isolation**: OpenInference-compliant distributed tracing with decoupled root spans (`gateway-{tenant}-{provider}`) for both OpenAI and native Anthropic `/v1/messages`.
 - **Prometheus & Metrics**: Native `/metrics` endpoint tracking request latency, token throughput, cache hits, error rates, and active connections.
+- **Port Access — see traffic that bypasses the gateway (v1.0.0)**: the GPU agent counts every connection to model-serving ports (direct, nginx, or any proxy) with requester IP and time, and the gateway joins it with its own routing ledger to attribute each hit to an API key, owner and model — or mark it *unexplained*: traffic that reached the model without the gateway. Per-port workload provenance (Docker container, Kubernetes pod, host process) included.
 - **Token-Level Streaming Telemetry**: High-frequency async parser computing real-time prompt, completion, and total token usage on chunked responses.
 - **Spend & Cost Governance**: Dynamic per-model token pricing (USD per 1M tokens), auto-detected provider costs when API keys are added (OpenAI, Anthropic, Gemini, Groq, DeepSeek), custom manual overrides, per-tenant budget ceilings, and monthly spend tracking.
 
@@ -355,9 +356,10 @@ warning is expected and only goes away with HTTPS.
 
 The gateway measures each model's traffic (RPS, queue, tok/s, time to first token), the model servers and GPUs behind it, and its own process health. The numbers show on the **Observability** page in the admin UI (admins and managers), at `/metrics` for Prometheus, and over OTLP to the tool you choose.
 
-- Admin page: `/admin/observability`. Tabs for Models, Groups, GPUs, Gateway and Integrations.
+- Admin page: `/admin/observability`. Tabs for Models, Groups, GPUs, Gateway, Live Traces, Integrations, Alert Center, Agent Intelligence and Port Access.
 - Prometheus: `GET /metrics` on the gateway port, with an optional bearer token (`OBS_METRICS_TOKEN`).
 - GPU metrics: a small GPU agent per host (`--pid=host`, GPU device access), or an existing DCGM or nvidia_gpu_exporter.
+- Port Access: the same GPU agent watches model-serving ports and reports who connects to them; the gateway attributes each hit to a key/owner/model or flags it as bypassing the gateway. See **[docs/OBSERVABILITY.md § Port Access](docs/OBSERVABILITY.md#port-access-v100)**.
 - Sinks: `OBS_EXPORTERS=langfuse,grafana,...` picks presets for Phoenix, Langfuse, LangSmith, OpenObserve, SigNoz, Grafana, Datadog, Honeycomb, New Relic, Elastic or any OTLP collector.
 
 See **[docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)** for the architecture, preset variables, GPU agent install, the metric reference and known gaps.

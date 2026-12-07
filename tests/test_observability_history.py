@@ -160,7 +160,9 @@ async def test_flush_telemetry_rollups_upsert_and_prune(db_session: AsyncSession
     monkeypatch.setattr(store_mod, "_LIVE", store)
 
     key = ("srv-upsert", "vllm", "qwen3.8")
-    now_dt = datetime(2026, 11, 5, 12, 0, 10)
+    # Must stay inside the 30-day retention window used below; a fixed date would
+    # silently start failing once "now" passes it.
+    now_dt = _now().replace(microsecond=0)
 
     # Dispatch & finish 1 request
     store.dispatch(key, now=now_dt)

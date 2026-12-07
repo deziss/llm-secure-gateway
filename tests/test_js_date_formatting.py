@@ -17,7 +17,7 @@ GLOBALS_JS = Path(__file__).resolve().parent.parent / "src" / "llm_gateway" / "s
 
 NODE_SCRIPT = """
 const fs = require('fs');
-const src = fs.readFileSync(process.argv[1], 'utf8');
+const src = fs.readFileSync(process.argv[2], 'utf8');
 const start = src.indexOf('// ── Timezone');
 const end = src.indexOf('// DataTables ships');
 if (start < 0 || end < 0) { console.error('markers not found'); process.exit(2); }

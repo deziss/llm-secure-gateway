@@ -32,6 +32,7 @@ from ..proxy_helpers import (
 )
 from ..auth.users import set_ui_user
 from ..optimizations import try_fast_path
+from ..services.url_ledger import record_routed_url
 from ..translation import translate_request_body
 
 router = APIRouter(tags=["v2-proxy"], dependencies=[Depends(set_ui_user)])
@@ -200,6 +201,9 @@ async def direct_proxy(
             target_url = clean_target_url(used_url, path)
             span.set_attribute("http.url", target_url)
             span.set_attribute("backend.used_url", used_url)
+            # Remember the upstream URL the gateway actually used, so the Port-Access panel
+            # can tell gateway traffic from someone hitting the model port directly.
+            record_routed_url(used_url, request=request, owner_id=owner_id, model=model)
 
             api_key_hash = getattr(request.state.user, "key_hash", None) if hasattr(request.state, "user") else None
             enable_spend = await config_service.get_setting(session, "ENABLE_SPEND_TRACKING", "true")
@@ -606,6 +610,9 @@ async def dynamic_proxy(
             target_url = clean_target_url(used_url, path)
             span.set_attribute("http.url", target_url)
             span.set_attribute("backend.used_url", used_url)
+            # Remember the upstream URL the gateway actually used, so the Port-Access panel
+            # can tell gateway traffic from someone hitting the model port directly.
+            record_routed_url(used_url, request=request, owner_id=owner_id, model=model)
 
             api_key_hash = getattr(request.state.user, "key_hash", None) if hasattr(request.state, "user") else None
             enable_spend = await config_service.get_setting(session, "ENABLE_SPEND_TRACKING", "true")

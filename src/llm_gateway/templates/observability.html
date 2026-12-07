@@ -47,6 +47,8 @@
     {% endif %}
     <button type="button" role="tab" id="tab-agents" aria-controls="panel-agents" aria-selected="false" data-action="tab" data-tab="agents"
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Agent Intelligence</button>
+    <button type="button" role="tab" id="tab-portaccess" aria-controls="panel-portaccess" aria-selected="false" data-action="tab" data-tab="portaccess"
+            class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Port Access</button>
   </div>
 
   <!-- ── Models ─────────────────────────────────────────────── -->
@@ -959,6 +961,41 @@
       </table>
       <p id="obsAgentRunsEmpty" class="p-6 text-center text-sm text-ink-muted hidden">No agent runs found.</p>
     </div>
+  </section>
+
+  <!-- ── Port Access (who hits the model port outside the gateway) ── -->
+  <section id="panel-portaccess" role="tabpanel" aria-labelledby="tab-portaccess" data-panel="portaccess" class="hidden space-y-4">
+    <div class="flex flex-wrap items-center gap-2">
+      <button type="button" id="obsPortAccessRefreshBtn" data-action="portaccess-refresh" class="rounded-control border border-hairline px-3 py-1.5 text-sm font-medium text-ink hover:bg-surface-inset flex items-center gap-1.5">
+        <i data-lucide="refresh-cw" class="h-3.5 w-3.5" aria-hidden="true"></i> Refresh
+      </button>
+      <span id="obsPortAccessSeverity" class="rounded-control px-2 py-1 text-caption font-medium"></span>
+      <span id="obsPortAccessUpdated" class="ml-auto text-caption text-ink-muted" aria-live="polite"></span>
+    </div>
+    <p id="obsPortAccessExplanation" class="text-caption text-ink-muted"></p>
+    <p id="obsPortAccessNote" class="rounded-control border border-warn/25 bg-warn/10 px-3 py-2 text-caption text-warn hidden" role="status"></p>
+
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div class="rounded-control border border-hairline bg-surface-inset p-3">
+        <span class="block text-caption text-ink-muted">Ports watched</span>
+        <span id="obsPortAccessPorts" class="text-lg font-bold text-ink">—</span>
+      </div>
+      <div class="rounded-control border border-hairline bg-surface-inset p-3">
+        <span class="block text-caption text-ink-muted">Hits on watched ports</span>
+        <span id="obsPortAccessHits" class="text-lg font-bold text-ink">—</span>
+      </div>
+      <div class="rounded-control border border-hairline bg-surface-inset p-3">
+        <span class="block text-caption text-ink-muted">Unexplained hits</span>
+        <span id="obsPortAccessUnexplained" class="text-lg font-bold text-ink">—</span>
+      </div>
+      <div class="rounded-control border border-hairline bg-surface-inset p-3">
+        <span class="block text-caption text-ink-muted">Gateway-routed (window)</span>
+        <span id="obsPortAccessRouted" class="text-lg font-bold text-ink">—</span>
+      </div>
+    </div>
+
+    <div id="obsPortAccessHosts" class="space-y-4"></div>
+    <p id="obsPortAccessEmpty" class="p-6 text-center text-sm text-ink-muted hidden">No GPU agents are reporting port data yet. Set <code>GPU_AGENT_WATCH_PORTS</code> (or <code>--watch-ports</code>) on the agent; model ports discovered automatically are watched too.</p>
   </section>
 
   <!-- ── GPU Host Add/Edit Modal ────────────────────────────── -->

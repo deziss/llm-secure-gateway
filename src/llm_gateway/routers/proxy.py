@@ -27,6 +27,7 @@ from ..proxy_helpers import (
     serialize_json_body,
 )
 from ..rate_limit import get_rate_limiter
+from ..services.url_ledger import record_routed_url
 import time
 import json
 import logging
@@ -364,6 +365,8 @@ async def anthropic_messages_endpoint(
         last_err = None
         for u in all_urls:
             dest_url = clean_target_url(u, target_path)
+            record_routed_url(dest_url, request=request, api_key_hash=api_key_hash,
+                              owner_id=owner_id, model=model)
             try:
                 if is_stream:
                     headers["content-type"] = "application/json"
@@ -595,6 +598,7 @@ async def audio_speech_endpoint(
     headers["Content-Type"] = "application/json"
 
     dest_url = f"{backend.base_url.rstrip('/')}/v1/audio/speech"
+    record_routed_url(dest_url, request=request, owner_id=owner_id, model=model)
     try:
         headers["content-type"] = "application/json"
         body_bytes = serialize_json_body(body)
@@ -959,6 +963,9 @@ async def _proxy_request_core(
             target_url = clean_target_url(used_url, path)
             span.set_attribute("http.url", target_url)
             span.set_attribute("backend.used_url", used_url)
+            # One ledger row per routed request, keyed on the URL actually used so
+            # fallback targets are attributed correctly.
+            record_routed_url(target_url, request=request, owner_id=owner_id, model=model)
 
             api_key_hash = getattr(request.state.user, "key_hash", None) if hasattr(request.state, "user") else None
             enable_spend = await config_service.get_setting(session, "ENABLE_SPEND_TRACKING", "true")

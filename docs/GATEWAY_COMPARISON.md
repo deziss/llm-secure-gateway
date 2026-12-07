@@ -24,21 +24,19 @@ often — verify against their pricing pages before deciding.
 
 ## Speed (where vendors publish)
 
-Side-by-side numbers from the respan-gateway README (their own harness —
-treat as indicative; throughput/rps figures are routing-plane only and exclude
-per-request auth, policy, and audit planes):
+We previously reproduced a vendor-benchmark table here (Respan 56k rps, Bifrost
+18k, Portkey 4k, LiteLLM 268 rps / 4.34 ms). We removed it, for two honest
+reasons: those numbers come from routing-plane-only harnesses published by the
+vendors themselves (no auth, policy or audit plane), and the LiteLLM figure in
+particular is stale — LiteLLM now ships a Rust core (`litellm/rust`) and
+rebrands as "fastest, litest AI Gateway". Quoting either side's numbers against
+the other is not defensible.
 
-| Gateway | Requests per second | Median added latency | Memory |
-| :--- | ---: | ---: | ---: |
-| Respan Gateway (open source) | 56,734 | 0.07 ms | 31 MB |
-| Bifrost | 18,182 | 0.16 ms | 488 MB |
-| Portkey | 4,187 | 0.17 ms | 350 MB |
-| LiteLLM (1 worker) | 268 | 4.34 ms | 418 MB |
-
-LLM Secure Gateway end-to-end overhead on real API paths with the full governance plane
-(auth, CSRF policy, rate limiting, budget checks, audit) enabled, measured v0.19.0
-(pooled keep-alive HTTP clients, warm caches, gateway in Docker alongside
-Postgres + Redis):
+What we publish instead is the axis that matters for agentic traffic on slow
+backends: **added latency on real gateway paths with the full governance plane
+enabled** (auth, CSRF policy, rate limiting, budget checks, audit), measured
+v0.19.0 (pooled keep-alive HTTP clients, warm caches, gateway in Docker
+alongside Postgres + Redis):
 
 | Route | p50 | p95 |
 | :--- | ---: | ---: |
@@ -62,7 +60,8 @@ Notes for an honest reading:
 | :--- | :--- | :--- |
 | **Alert & incident engine** | Declarative rules on any gateway/GPU/node metric, incident dedupe, ack workflow, webhook (HMAC) + email, UI Alert Center | Missing (TrueFoundry), Prometheus-out only (Kong), external APM (most) |
 | **Agent-run correlation** | Automatic run/step stitching from headers or body signals, step waterfalls, SDK (`x-llm-gateway-run-id`) | Rare; most need OTel plumbing you write yourself |
-| **GPU / node intelligence** | KV-cache, queue depth, VRAM, temperature, XID errors via node agents; queue-aware routing chooses the *least-busy GPU* | Unique in this list — gateways here are model-plane only |
+| **GPU / node intelligence** | KV-cache, queue depth, VRAM, temperature, XID errors via node agents; queue-aware routing chooses the *least-busy GPU* | **Gateway-plane GPU awareness without adopting a Kubernetes inference stack.** Dedicated stacks (llm-d, NVIDIA Dynamo, AIBrix, vLLM production-stack/semantic-router) do prefix- and load-aware routing at the serving layer with Envoy/CRDs; typical API gateways in this list are model-plane only. If you run llm-d, the Gateway fronts it as one more backend. |
+| **Port-access auditing** | The per-host agent counts every connection to model-serving ports (direct or via nginx/any proxy) and the gateway attributes each hit to a key/owner/model or flags it as gateway bypass | No gateway in this list sees traffic that never goes through it; this closes that blind spot on hosts running our agent |
 | **Governance plane** | RBAC, structured denial codes, per-tenant policy profiles (`/admin/policy-profiles`), compliance report endpoint, retention tiers + capture levels (`metadata`/`redacted`/`full`), tamper trail audit | Portkey/Prisma closest; TrueFoundry Enterprise-only |
 | **Zero markup, true OSS** | AGPL-3.0, all features in the binary, no seat pricing | Most "OSS" gateways hold guardrails/SSO behind enterprise tiers |
 | **Air-gap friendliness** | Single container + Postgres + Redis; license check-in fail-open; no cloud control plane | TrueFoundry air-gap is Enterprise; hosted options (Vercel, CF, OpenRouter) N/A |
@@ -87,8 +86,8 @@ Notes for an honest reading:
 
 | Capability | Gateway | LiteLLM | Portkey | TrueFoundry | Kong AI GW | Bifrost |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Open source gateway | ✅ AGPL | ✅ | Partial | ❌ | Hybrid | ✅ Apache 2.0 |
-| Sub-10 ms p95 overhead (published/measured) | ✅ measured | ❌ 4.34 ms median, poor at rps | ⚠️ unverified | ⚠️ vendor +3–7 ms | ⚠️ | ✅ |
+| Open source gateway | ✅ AGPL, everything in the binary | MIT core with `enterprise/` carve-out | Partial | ❌ | Hybrid | ✅ Apache 2.0 core; EE covers adaptive LB, clustering, guardrails, MCP gateway |
+| Sub-10 ms p95 overhead (published/measured) | ✅ measured | ⚠️ now Rust-core; vendor-published, not neutral | ⚠️ unverified | ⚠️ vendor +3–7 ms | ⚠️ | ⚠️ vendor |
 | Per-key/model/project cost attribution | ✅ | ✅ | ✅ | ✅ | ⚠️ plugins | ⚠️ budgets |
 | Budget soft-warnings before block | ✅ | ⚠️ | ⚠️ | ⚠️ | ❌ | ❌ |
 | Native alerting/incidents | ✅ | ❌ | ⚠️ Pro | ❌ (Prom export) | ⚠️ monitoring stack | ❌ |

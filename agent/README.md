@@ -58,6 +58,30 @@ Then bind a model server to the host: `PUT /admin/observability/servers/{name}/g
 `{"gpu_host": "gpu-a", "gpu_indices": null}`. `gpu_indices` pins specific GPUs. When it is
 null, the gateway attributes GPUs from the processes it sees.
 
+## Port Access — who hits the model port
+
+The agent can watch the TCP ports that actually serve models and count every
+connection to them, with the requester address and timestamp — whether the
+request came through the gateway, through nginx or any other proxy, or straight
+to `host:port`. This is socket-level only: the agent sees connections, never
+payloads, so it can attribute an IP and a time but can never see a key or a
+prompt. Which API key a hit used is resolved on the gateway, which owns the
+keys (see *Port Access* in `docs/OBSERVABILITY.md`).
+
+| Env / flag | Meaning |
+|---|---|
+| `--watch-ports` / `GPU_AGENT_WATCH_PORTS` | Extra ports to watch. Engine-discovered serving ports are watched even when this is empty; the flag (or env) turns the watcher on explicitly. Caps at 32 ports. |
+| `--trusted-ips` / `GPU_AGENT_TRUSTED_IPS` | Approved requester addresses/CIDRs — normally the gateway and any reverse proxy. Empty means every hit is counted *unapproved* (the safe default). |
+| `GPU_AGENT_WORKLOAD_METADATA` | `0` disables the per-port container/pod/host annotation (on by default when the watcher runs). |
+| `GPU_AGENT_WORKLOAD_LOGS` | `1` attaches a redacted `docker/podman logs --tail 20` excerpt per port. Off by default; log text is untrusted operator data and is sanitized. |
+
+Each port row also carries *workload provenance*: what serves the port —
+Docker/Podman container (name, image), Kubernetes pod and namespace (via cgroup
+ids plus the kubelet `/var/log/pods` dirs when mounted), a host process, or a
+`docker-proxy` listener. Probes are budget-bounded and cached; a host without
+`/proc` visibility or without the CLI simply reports no metadata, never an
+error. Prometheus: `llm_gpu_port_info|hits|hits_unapproved|peer_hits`.
+
 ## Known limits
 
 - Process-to-model matching uses the command line (`vllm serve X`, `--served-model-name`,

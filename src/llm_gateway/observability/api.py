@@ -1393,3 +1393,30 @@ async def agent_run_compare(run_id: str, user=Depends(require_manager)) -> dict:
     if data is None:
         raise HTTPException(status_code=404, detail="Unknown run")
     return data
+
+
+# --------------------------------------------------------------------------- #
+# Port access: who hit the model-serving ports directly (bypass detection)
+# --------------------------------------------------------------------------- #
+@router.get("/port-access")
+async def port_access(refresh: bool = False, user=Depends(require_manager)) -> dict:
+    """Direct/proxy hits on model-serving ports, joined with gateway routing.
+
+    The GPU agent reports every connection it saw on the ports its models
+    actually serve (``llm-gw-agent --watch-ports``); the gateway's URL ledger
+    remembers which of those host:ports it routed to itself. A peer the gateway
+    cannot account for is reported as ``unexplained`` — that is a request that
+    reached the model without going through the gateway's auth, rate limits
+    or logging, whether it came straight to the port or via nginx.
+    """
+    from ..services import port_access_service
+
+    return await port_access_service.get_report(use_cache=not refresh)
+
+
+@router.get("/port-access/explain")
+async def port_access_explain(key: str, user=Depends(require_manager)) -> dict:
+    """Map a raw API key to the token details shown in the port-access panel."""
+    from ..services import port_access_service
+
+    return {"key_hash": port_access_service.explain_key_hash(key)}
