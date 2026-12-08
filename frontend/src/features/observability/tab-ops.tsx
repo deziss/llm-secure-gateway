@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
+import { Power, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { type Column, DataTable } from "@/components/ui/data-table";
@@ -8,6 +8,7 @@ import { Field, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { type Health, StatusBadge } from "@/components/ui/status";
 import { cn } from "@/lib/cn";
 import { fmtAge, fmtNumber, parseUtc } from "@/lib/format";
@@ -28,10 +29,18 @@ export function TracesTab() {
     "all",
   );
   const [cache, setCache] = useState<"all" | "hit" | "miss">("all");
+  const [provider, setProvider] = useState("all");
   const [open, setOpen] = useState<Trace | null>(null);
+  const providers = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of q.data ?? []) {
+      if (t.provider) set.add(t.provider);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [q.data]);
   const rows = useMemo(
-    () => traceFilter(q.data ?? [], { q: text, status, cache }),
-    [q.data, text, status, cache],
+    () => traceFilter(q.data ?? [], { q: text, status, cache, provider }),
+    [q.data, text, status, cache, provider],
   );
 
   const cols: Column<Trace>[] = [
@@ -44,6 +53,7 @@ export function TracesTab() {
     {
       id: "id",
       header: "Request",
+      sortValue: (t) => t.request_id,
       cell: (t) => <span className="readout truncate">{t.request_id}</span>,
       className: "hidden md:table-cell",
     },
@@ -56,6 +66,7 @@ export function TracesTab() {
     {
       id: "provider",
       header: "Provider",
+      sortValue: (t) => t.provider ?? "",
       className: "hidden lg:table-cell",
       cell: (t) => t.provider ?? "—",
     },
@@ -100,11 +111,16 @@ export function TracesTab() {
       header: "Cost",
       align: "right",
       sortValue: (t) => t.cost_usd,
-      cell: (t) => <span className="readout">${t.cost_usd.toFixed(4)}</span>,
+      cell: (t) => (
+        <span className="readout">
+          {fmtFixed(t.cost_usd, 4) === "—" ? "—" : `$${fmtFixed(t.cost_usd, 4)}`}
+        </span>
+      ),
     },
     {
       id: "cache",
       header: "Cache",
+      sortValue: (t) => (t.cache_hit ? 1 : 0),
       cell: (t) => (t.cache_hit ? "hit" : "miss"),
       className: "hidden md:table-cell",
     },
@@ -120,8 +136,20 @@ export function TracesTab() {
               type="search"
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="Request, model, provider"
+              placeholder="Request, model, provider, error"
             />
+          )}
+        </Field>
+        <Field label="Provider" className="w-40">
+          {(p) => (
+            <Select {...p} value={provider} onChange={(e) => setProvider(e.target.value)}>
+              <option value="all">All</option>
+              {providers.map((prov) => (
+                <option key={prov} value={prov}>
+                  {prov}
+                </option>
+              ))}
+            </Select>
           )}
         </Field>
         <Field label="Status" className="w-40">
@@ -199,7 +227,10 @@ function TraceDialog({ trace: t, onClose }: { trace: Trace; onClose: () => void 
           <Stat label="Input tokens" value={fmtNumber(t.input_tokens)} />
           <Stat label="Output tokens" value={fmtNumber(t.output_tokens)} />
           <Stat label="Total tokens" value={fmtNumber(t.total_tokens)} />
-          <Stat label="Cost" value={`$${t.cost_usd.toFixed(4)}`} />
+          <Stat
+            label="Cost"
+            value={fmtFixed(t.cost_usd, 4) === "—" ? "—" : `$${fmtFixed(t.cost_usd, 4)}`}
+          />
         </dl>
         <p className="text-sm text-ink-muted">
           Bucket: {traceBucket(t)}
@@ -240,16 +271,23 @@ function TraceDialog({ trace: t, onClose }: { trace: Trace; onClose: () => void 
   );
 }
 
-export function IntegrationsTab({ live }: { live: ObsPayload }) {
+export function IntegrationsTab({
+  live,
+  readOnly = false,
+}: {
+  live: ObsPayload;
+  readOnly?: boolean;
+}) {
   const q = useQuery(integrationsQuery);
   const [text, setText] = useState("");
   const [state, setState] = useState("all");
-  const gated = q.data?.gated === true;
+  const [signal, setSignal] = useState("all");
+  const gated = q.data?.gated === true || readOnly;
   const { toggle, removeWithConfirm } = useIntegrationActions();
   const [editing, setEditing] = useState<Integration | null>(null);
   const list = useMemo(
-    () => filterIntegrations(q.data?.integrations ?? [], { q: text, state }),
-    [q.data, text, state],
+    () => filterIntegrations(q.data?.integrations ?? [], { q: text, state, signal }),
+    [q.data, text, state, signal],
   );
 
   const cols: Column<Integration>[] = [
@@ -267,6 +305,7 @@ export function IntegrationsTab({ live }: { live: ObsPayload }) {
     {
       id: "signals",
       header: "Signals",
+      sortValue: (i) => i.signals.join(", "),
       className: "hidden md:table-cell",
       cell: (i) => i.signals.join(", "),
     },
@@ -288,6 +327,7 @@ export function IntegrationsTab({ live }: { live: ObsPayload }) {
     {
       id: "error",
       header: "Last error",
+      sortValue: (i) => i.error ?? "",
       className: "hidden lg:table-cell",
       cell: (i) => <span className="text-caption text-down">{i.error ?? "—"}</span>,
     },
@@ -302,22 +342,28 @@ export function IntegrationsTab({ live }: { live: ObsPayload }) {
               i.builtin ? (
                 <span className="text-caption text-ink-muted">Set by environment</span>
               ) : (
-                <div className="flex flex-wrap justify-end gap-1">
-                  <Button size="sm" variant="secondary" onClick={() => setEditing(i)}>
-                    Configure
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    loading={toggle.isPending && toggle.variables?.name === i.name}
-                    onClick={() => toggle.mutate({ name: i.name, enabled: !i.enabled })}
-                  >
-                    {i.enabled ? "Turn off" : "Turn on"}
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => void removeWithConfirm(i)}>
-                    Remove
-                  </Button>
-                </div>
+                <RowActions
+                  actions={[
+                    {
+                      icon: SlidersHorizontal,
+                      label: `Configure ${i.title}`,
+                      tone: "accent",
+                      onClick: () => setEditing(i),
+                    },
+                    {
+                      icon: Power,
+                      label: i.enabled ? `Turn off ${i.title}` : `Turn on ${i.title}`,
+                      loading: toggle.isPending && toggle.variables?.name === i.name,
+                      onClick: () => toggle.mutate({ name: i.name, enabled: !i.enabled }),
+                    },
+                    {
+                      icon: Trash2,
+                      label: `Remove ${i.title}`,
+                      tone: "danger",
+                      onClick: () => void removeWithConfirm(i),
+                    },
+                  ]}
+                />
               ),
           },
         ]),
@@ -347,6 +393,16 @@ export function IntegrationsTab({ live }: { live: ObsPayload }) {
             </Select>
           )}
         </Field>
+        <Field label="Signal" className="w-40">
+          {(p) => (
+            <Select {...p} value={signal} onChange={(e) => setSignal(e.target.value)}>
+              <option value="all">All</option>
+              <option value="traces">Traces</option>
+              <option value="metrics">Metrics</option>
+              <option value="logs">Logs</option>
+            </Select>
+          )}
+        </Field>
       </div>
       <DataTable<Integration>
         caption="Integrations"
@@ -360,7 +416,6 @@ export function IntegrationsTab({ live }: { live: ObsPayload }) {
           </EmptyState>
         }
       />
-      {editing && <IntegrationDialog integration={editing} onClose={() => setEditing(null)} />}
       {editing && <IntegrationDialog integration={editing} onClose={() => setEditing(null)} />}
       {(q.data?.integrations ?? []).find((i) => i.name === "prometheus")?.scrape_config && (
         <Panel>
@@ -383,49 +438,107 @@ export function IntegrationsTab({ live }: { live: ObsPayload }) {
             Turn on an integration to see its sink here.
           </EmptyState>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[48rem] text-sm">
-              <caption className="sr-only">Export sinks</caption>
-              <thead>
-                <tr className="sign text-left text-ink-muted [&>th]:px-4 [&>th]:py-2.5">
-                  <th scope="col">Sink</th>
-                  <th scope="col">Source</th>
-                  <th scope="col">Signals</th>
-                  <th scope="col">Endpoint</th>
-                  <th scope="col">Last OK</th>
-                  <th scope="col">Last error</th>
-                  <th scope="col" className="text-right">
-                    Exported
-                  </th>
-                  <th scope="col" className="text-right">
-                    Failed
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {live.sinks.map((s) => (
-                  <SinkRow key={s.name} s={s} />
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <SinksTable sinks={live.sinks} />
         )}
       </Panel>
     </div>
   );
 }
 
-function SinkRow({ s }: { s: Sink }) {
+function SinksTable({ sinks }: { sinks: Sink[] }) {
+  const [sinkStatus, setSinkStatus] = useState<"all" | "healthy" | "failing">("all");
+  const filtered = useMemo(
+    () =>
+      sinks.filter((s) => {
+        if (sinkStatus === "healthy") return !s.last_error;
+        if (sinkStatus === "failing") return Boolean(s.last_error);
+        return true;
+      }),
+    [sinks, sinkStatus],
+  );
+  const cols: Column<Sink>[] = [
+    {
+      id: "name",
+      header: "Sink",
+      sortValue: (s) => s.name,
+      cell: (s) => <span className="font-semibold">{s.name}</span>,
+    },
+    {
+      id: "source",
+      header: "Source",
+      sortValue: (s) => (s.superseded ? "env (paused: set in UI)" : (s.source ?? "")),
+      cell: (s) => (s.superseded ? "env (paused: set in UI)" : (s.source ?? "—")),
+    },
+    {
+      id: "signals",
+      header: "Signals",
+      sortValue: (s) => (s.signals ?? []).join(", "),
+      cell: (s) => (s.signals ?? []).join(", ") || "—",
+    },
+    {
+      id: "endpoint",
+      header: "Endpoint",
+      sortValue: (s) => s.endpoint ?? "",
+      cell: (s) => (
+        <span className="readout block max-w-64 truncate text-caption">{s.endpoint ?? "—"}</span>
+      ),
+    },
+    {
+      id: "last_ok",
+      header: "Last OK",
+      sortValue: (s) => s.last_ok ?? "",
+      cell: (s) => <span className="text-caption">{s.last_ok ? fmtAge(s.last_ok) : "—"}</span>,
+    },
+    {
+      id: "last_error",
+      header: "Last error",
+      sortValue: (s) => s.last_error ?? "",
+      cell: (s) => (
+        <span className="block max-w-64 truncate text-caption text-down">
+          {s.last_error ?? "—"}
+        </span>
+      ),
+    },
+    {
+      id: "exported",
+      header: "Exported",
+      align: "right",
+      sortValue: (s) => s.exported ?? 0,
+      cell: (s) => <span className="readout">{fmtNumber(s.exported)}</span>,
+    },
+    {
+      id: "failed",
+      header: "Failed",
+      align: "right",
+      sortValue: (s) => s.failed ?? 0,
+      cell: (s) => <span className="readout">{fmtNumber(s.failed)}</span>,
+    },
+  ];
   return (
-    <tr className="border-t border-hairline [&>td]:px-4 [&>td]:py-2.5">
-      <td className="font-semibold">{s.name}</td>
-      <td>{s.superseded ? "env (paused: set in UI)" : (s.source ?? "—")}</td>
-      <td>{(s.signals ?? []).join(", ") || "—"}</td>
-      <td className="readout max-w-64 truncate text-caption">{s.endpoint ?? "—"}</td>
-      <td className="text-caption">{s.last_ok ? fmtAge(s.last_ok) : "—"}</td>
-      <td className="max-w-64 truncate text-caption text-down">{s.last_error ?? "—"}</td>
-      <td className="readout text-right">{fmtNumber(s.exported)}</td>
-      <td className="readout text-right">{fmtNumber(s.failed)}</td>
-    </tr>
+    <DataTable<Sink>
+      caption="Export sinks"
+      compact
+      pageSize={15}
+      rows={filtered}
+      columns={cols}
+      rowKey={(s) => (s.superseded ? `${s.name}-superseded` : s.name)}
+      searchLabel="Filter sinks"
+      searchText={(s) => `${s.name} ${s.endpoint ?? ""} ${s.last_error ?? ""}`}
+      toolbar={
+        <Select
+          aria-label="Status"
+          className="w-36"
+          value={sinkStatus}
+          onChange={(e) => setSinkStatus(e.target.value as typeof sinkStatus)}
+        >
+          <option value="all">All statuses</option>
+          <option value="healthy">Healthy</option>
+          <option value="failing">Failing</option>
+        </Select>
+      }
+      empty={
+        <EmptyState title="No sinks match">Clear the filters to see every export sink.</EmptyState>
+      }
+    />
   );
 }

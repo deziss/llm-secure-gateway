@@ -168,6 +168,14 @@ def test_features_blob_switches_one_community_capability_on(monkeypatch):
     assert gate.capability("observability") is True
     assert gate.capability("alert_center") is False
     assert gate.capability("registration") is False
+    assert gate.capability("projects") is True
+
+
+def test_community_allows_projects_by_default(monkeypatch):
+    _stub(monkeypatch, LicenseTier.COMMUNITY)
+    assert gate.capability("projects") is True
+    _stub(monkeypatch, LicenseTier.COMMUNITY, {"projects": False})
+    assert gate.capability("projects") is False
 
 
 def test_unknown_gate_name_fails_closed(monkeypatch):
@@ -193,34 +201,35 @@ def _state(tier: LicenseTier, limits: dict | None = None) -> LicenseState:
 
 def test_effective_limits_enterprise_is_unlimited():
     assert gate.effective_limits(_state(LicenseTier.ENTERPRISE, {"max_backends": 0, "max_keys": 0})) == {
-        "max_backends": None, "max_keys": None}
+        "max_backends": None, "max_keys": None, "max_projects": None}
     # Even a stale numeric blob cannot cap enterprise.
-    assert gate.effective_limits(_state(LicenseTier.ENTERPRISE, {"max_backends": 3})) == {
-        "max_backends": None, "max_keys": None}
+    assert gate.effective_limits(_state(LicenseTier.ENTERPRISE, {"max_backends": 3, "max_projects": 2})) == {
+        "max_backends": None, "max_keys": None, "max_projects": None}
 
 
 def test_effective_limits_zero_and_negative_mean_unlimited():
     assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": 10, "max_keys": 0})) == {
-        "max_backends": 10, "max_keys": None}
+        "max_backends": 10, "max_keys": None, "max_projects": None}
     assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": -1, "max_keys": 50})) == {
-        "max_backends": None, "max_keys": 50}
+        "max_backends": None, "max_keys": 50, "max_projects": None}
 
 
 def test_effective_limits_missing_keys_mirror_enforcement_defaults():
     """check_backend_quota/check_key_quota cap at 2/5 when the blob omits limits;
     the display must never promise unlimited where enforcement would 402."""
-    assert gate.effective_limits(_state(LicenseTier.PRO, {})) == {"max_backends": 2, "max_keys": 5}
+    assert gate.effective_limits(_state(LicenseTier.PRO, {})) == {
+        "max_backends": 2, "max_keys": 5, "max_projects": None}
     assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": 4})) == {
-        "max_backends": 4, "max_keys": 5}
+        "max_backends": 4, "max_keys": 5, "max_projects": None}
     # explicit 0 stays unlimited — that is the blob saying "no cap"
     assert gate.effective_limits(_state(LicenseTier.PRO, {"max_backends": 0, "max_keys": 0})) == {
-        "max_backends": None, "max_keys": None}
+        "max_backends": None, "max_keys": None, "max_projects": None}
 
 
 def test_effective_limits_community_defaults_stay_numeric():
     """Rents client default blob: community must still show numbers, not 'Unlimited'."""
     assert gate.effective_limits(_state(LicenseTier.COMMUNITY, {"max_backends": 2, "max_keys": 5})) == {
-        "max_backends": 2, "max_keys": 5}
+        "max_backends": 2, "max_keys": 5, "max_projects": 1}
 
 
 def test_effective_limits_ignores_garbage_values():

@@ -1,6 +1,6 @@
 """Legacy admin-UI URLs and the shared UI context helpers.
 
-The Jinja admin pages were replaced by the React app served at ``/app``
+The Jinja admin pages were replaced by the React app served at the root ``/``
 (see ``routers/spa.py``). Every old page URL now redirects to its new route,
 keeping the query string, so bookmarks, emailed links and muscle memory keep
 working. The helpers below feed ``GET /admin/ui/context``.
@@ -51,31 +51,30 @@ def _tier_name() -> str:
 
 # Old page URL -> new SPA route.
 LEGACY_REDIRECTS: dict[str, str] = {
-    "/": "/app/",
-    "/admin": "/app/",
-    "/admin/": "/app/",
-    "/admin/dashboard": "/app/",
-    "/auth/login": "/app/login",
-    "/auth/register": "/app/register",
-    "/auth/forgot-password": "/app/forgot-password",
-    "/auth/reset-password": "/app/reset-password",
+    "/admin": "/",
+    "/admin/": "/",
+    "/admin/dashboard": "/",
+    "/auth/login": "/login",
+    "/auth/register": "/register",
+    "/auth/forgot-password": "/forgot-password",
+    "/auth/reset-password": "/reset-password",
     # Reset emails before 2.0 linked here (a path no page ever served).
-    "/auth/reset_password": "/app/reset-password",
-    "/admin/view/servers": "/app/servers",
-    "/admin/view/backends": "/app/servers",
-    "/admin/view/projects": "/app/projects",
-    "/admin/view/owners": "/app/projects",
-    "/admin/view/bots": "/app/settings?tab=bots",
-    "/admin/observability": "/app/observability",
-    "/admin/view/users": "/app/users",
-    "/admin/view/playground": "/app/playground",
-    "/admin/view/playground/chat": "/app/playground/chat",
-    "/admin/view/playground/embed": "/app/playground/embed",
-    "/admin/view/playground/compare": "/app/playground/compare",
-    "/admin/view/spend": "/app/spend",
-    "/admin/view/aliases": "/app/aliases",
-    "/admin/view/settings": "/app/settings",
-    "/admin/view/audit": "/app/audit",
+    "/auth/reset_password": "/reset-password",
+    "/admin/view/servers": "/servers",
+    "/admin/view/backends": "/servers",
+    "/admin/view/projects": "/projects",
+    "/admin/view/owners": "/projects",
+    "/admin/view/bots": "/settings?tab=bots",
+    "/admin/observability": "/observe/models",
+    "/admin/view/users": "/users",
+    "/admin/view/playground": "/playground",
+    "/admin/view/playground/chat": "/playground/chat",
+    "/admin/view/playground/embed": "/playground/embed",
+    "/admin/view/playground/compare": "/playground/compare",
+    "/admin/view/spend": "/spend",
+    "/admin/view/aliases": "/aliases",
+    "/admin/view/settings": "/settings",
+    "/admin/view/audit": "/audit",
 }
 
 

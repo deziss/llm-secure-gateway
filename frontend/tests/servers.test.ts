@@ -37,10 +37,11 @@ test("create payload leaves blank optional fields out", () => {
   expect(body).not.toHaveProperty("dashboard_url");
 });
 
-test("edit payload keeps the stored key when blank and clears engine URLs when empty", () => {
+test("edit payload keeps the stored key when blank, clears engine URLs when empty, and sends backend_type", () => {
   const body = toUpdatePayload({
     ...EMPTY_FORM,
     name: "gpu-a",
+    backendType: "vllm",
     baseUrl: "http://gpu-a:8000/",
     apiKey: "",
     metricsUrl: "  ",
@@ -48,6 +49,7 @@ test("edit payload keeps the stored key when blank and clears engine URLs when e
     allowedEndpoints: "*",
   });
   expect(body).not.toHaveProperty("api_key");
+  expect(body.backend_type).toBe("vllm");
   expect(body.metrics_url).toBeNull();
   expect(body.dashboard_url).toBeNull();
   expect(body.base_url).toBe("http://gpu-a:8000");

@@ -145,6 +145,7 @@ export interface HistoryPoint {
   tokens: number;
   rps: number;
   tok_s: number;
+  ttft_avg_ms?: number | null;
   ttft_p50_ms: number | null;
   ttft_p90_ms: number | null;
   itl_ms: number | null;
@@ -169,9 +170,39 @@ export interface HistoryModel {
 }
 
 export interface History {
-  timeframe: "1s" | "1m" | "1h" | "6h" | "12h" | "24h";
+  timeframe: "1s" | "1m" | "1h" | "6h" | "12h" | "24h" | "7d" | "30d";
   bucket_interval_s: number;
   models: HistoryModel[];
+}
+
+export interface GpuHistoryPoint {
+  timestamp: string;
+  gpu_util_avg_pct?: number | null;
+  vram_pct?: number | null;
+  temp_c?: number | null;
+  power_w?: number | null;
+  cpu_pct?: number | null;
+  mem_used_pct?: number | null;
+}
+
+export interface GpuHistoryHost {
+  name: string;
+  kind?: "gpu" | "node" | string;
+  series: GpuHistoryPoint[];
+}
+
+export interface GpuHistory {
+  timeframe: string;
+  bucket_interval_s?: number;
+  hosts?: GpuHistoryHost[];
+  gpus?: GpuHistoryHost[];
+  nodes?: GpuHistoryHost[];
+}
+
+export interface HostTokenResponse {
+  name?: string;
+  token: string;
+  push_url?: string;
 }
 
 export interface IntegrationField {
@@ -320,6 +351,7 @@ export interface GpuHostRow {
   name: string;
   url: string;
   source: "agent" | "dcgm" | "nvidia_smi_exporter" | "amd_exporter" | (string & {});
+  mode?: "pull" | "push";
   enabled: boolean;
   created_at: string | null;
 }
@@ -328,6 +360,7 @@ export interface NodeHostRow {
   name: string;
   url: string;
   source: "node_exporter" | "cadvisor" | "linux_agent" | (string & {});
+  mode?: "pull" | "push";
   enabled: boolean;
   created_at: string | null;
   updated_at: string | null;
@@ -438,9 +471,15 @@ export interface AgentSummary {
   }[];
 }
 
+export interface AgentAnomaly {
+  run_id?: string;
+  type: string;
+  note?: string | null;
+}
+
 export interface AgentInsights {
-  anomalies: { run_id: string; type: string; note?: string | null }[];
-  leaderboards: {
+  anomalies?: Record<string, AgentAnomaly[]> | AgentAnomaly[];
+  leaderboards?: {
     window_h: number;
     tools: {
       tool: string;

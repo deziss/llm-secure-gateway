@@ -211,10 +211,6 @@ def _community_license():
 
 @pytest.mark.parametrize("method,path,body", [
     ("POST", "/admin/invites", None),
-    ("POST", "/admin/owners", {"id": "project:locked", "name": "Locked", "type": "project"}),
-    ("PATCH", "/admin/owners/project:locked", {"name": "Renamed"}),
-    ("DELETE", "/admin/owners/project:locked", None),
-    ("POST", "/admin/projects", {"id": "project:alias", "name": "Alias", "type": "project"}),
 ])
 async def test_gated_writes_answer_403_on_community(client, method, path, body):
     """Capability gate answers before body validation, so even an invalid or
@@ -223,6 +219,33 @@ async def test_gated_writes_answer_403_on_community(client, method, path, body):
         res = await client.request(method, path, json=body, headers=CSRF)
     assert res.status_code == 403, f"{method} {path}: {res.status_code} {res.text}"
     assert "Licencia license upgrade" in res.json()["detail"]
+
+
+async def test_community_allows_one_project_then_402(client):
+    """Community allows creating 1 active project; a second fails with HTTP 402."""
+    with _community_license():
+        r1 = await client.post(
+            "/admin/projects",
+            json={"id": "project:first", "name": "First", "type": "project"},
+            headers=CSRF,
+        )
+        assert r1.status_code == 200, r1.text
+        r2 = await client.post(
+            "/admin/projects",
+            json={"id": "project:second", "name": "Second", "type": "project"},
+            headers=CSRF,
+        )
+        assert r2.status_code == 402, r2.text
+        assert "Project limit reached (1 on community tier)" in r2.json()["detail"]
+        # Edit and delete remain open on Community.
+        rp = await client.patch(
+            "/admin/projects/project:first",
+            json={"name": "Renamed"},
+            headers=CSRF,
+        )
+        assert rp.status_code == 200, rp.text
+        rd = await client.delete("/admin/projects/project:first", headers=CSRF)
+        assert rd.status_code == 200, rd.text
 
 
 async def test_gated_writes_still_work_on_enterprise(client):

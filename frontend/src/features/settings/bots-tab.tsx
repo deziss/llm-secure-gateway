@@ -1,14 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
 import { Bot as BotIcon, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useId, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
+import { CopyButton } from "@/components/ui/copy-button";
 import { type Column, DataTable } from "@/components/ui/data-table";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Select, Switch, Textarea } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Badge, EmptyState } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type ModelServer, serversQuery } from "@/features/servers/api";
 import { serverTypeLabel } from "@/features/servers/logic";
@@ -30,6 +32,30 @@ export function BotsTab() {
   const servers = useQuery(serversQuery);
   const confirm = useConfirm();
   const [dialog, setDialog] = useState<{ bot?: Bot; n: number } | null>(null);
+  const [platformFilter, setPlatformFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+
+  const platforms = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...BOT_PLATFORMS.filter((p) => p.enabled).map((p) => p.value),
+          ...(bots.data ?? []).map((b) => b.platform),
+        ]),
+      ).sort(),
+    [bots.data],
+  );
+
+  const filteredBots = useMemo(
+    () =>
+      bots.data?.filter((b) => {
+        if (platformFilter && b.platform !== platformFilter) return false;
+        if (statusFilter === "enabled" && !b.enabled) return false;
+        if (statusFilter === "disabled" && b.enabled) return false;
+        return true;
+      }),
+    [bots.data, platformFilter, statusFilter],
+  );
 
   const toggle = useApiMutation(
     ({ id, enabled }: { id: number; enabled: boolean }) =>
@@ -104,14 +130,26 @@ export function BotsTab() {
     {
       id: "webhook",
       header: "Webhook endpoint",
-      cell: (b) => (
-        <span
-          className="readout block max-w-64 truncate text-micro text-ink-muted"
-          title="The secret part is not returned by the API."
-        >
-          {`${webhookPath(b.platform, b.id)}<secret>`}
-        </span>
-      ),
+      sortValue: (b) => b.webhook_url ?? null,
+      cell: (b) =>
+        b.webhook_url ? (
+          <div className="flex max-w-72 items-center gap-1.5">
+            <span
+              className="readout min-w-0 flex-1 truncate text-micro text-ink-muted"
+              title={b.webhook_url}
+            >
+              {b.webhook_url}
+            </span>
+            <CopyButton value={b.webhook_url} label={`Copy webhook URL for ${b.name}`} />
+          </div>
+        ) : (
+          <span
+            className="readout block max-w-64 truncate text-micro text-ink-muted"
+            title="The secret part is not returned by the API."
+          >
+            {`${webhookPath(b.platform, b.id)}<secret>`}
+          </span>
+        ),
     },
     {
       id: "status",
@@ -130,35 +168,27 @@ export function BotsTab() {
       header: <span className="sr-only">Actions</span>,
       align: "right",
       cell: (b) => (
-        <div className="flex justify-end gap-1">
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label={`Edit ${b.name}`}
-            onClick={() => setDialog({ bot: b, n: Date.now() })}
-          >
-            <Pencil aria-hidden />
-          </Button>
-          {b.platform === "telegram" && (
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={`Force webhook sync for ${b.name}`}
-              onClick={() => sync.mutate(b.id)}
-            >
-              <RefreshCw aria-hidden />
-            </Button>
-          )}
-          <Button
-            size="icon"
-            variant="ghost"
-            className="text-down"
-            aria-label={`Delete ${b.name}`}
-            onClick={() => onDelete(b)}
-          >
-            <Trash2 aria-hidden />
-          </Button>
-        </div>
+        <RowActions
+          actions={[
+            {
+              icon: Pencil,
+              label: `Edit ${b.name}`,
+              onClick: () => setDialog({ bot: b, n: Date.now() }),
+            },
+            {
+              icon: RefreshCw,
+              label: `Force webhook sync for ${b.name}`,
+              hidden: b.platform !== "telegram",
+              onClick: () => sync.mutate(b.id),
+            },
+            {
+              icon: Trash2,
+              label: `Delete ${b.name}`,
+              tone: "danger",
+              onClick: () => void onDelete(b),
+            },
+          ]}
+        />
       ),
     },
   ];
@@ -187,24 +217,55 @@ export function BotsTab() {
       ) : (
         <DataTable
           caption="Bot connectors"
-          rows={bots.data}
+          rows={filteredBots}
           columns={columns}
           rowKey={(b) => String(b.id)}
           searchText={(b) => `${b.name} ${b.platform} ${b.backend_name}`}
           searchLabel="Filter bots"
+          toolbar={
+            <>
+              <Select
+                aria-label="Filter bots by platform"
+                className="h-8 w-auto text-xs"
+                value={platformFilter}
+                onChange={(e) => setPlatformFilter(e.target.value)}
+              >
+                <option value="">All platforms</option>
+                {platforms.map((pl) => (
+                  <option key={pl} value={pl}>
+                    {pl}
+                  </option>
+                ))}
+              </Select>
+              <Select
+                aria-label="Filter bots by status"
+                className="h-8 w-auto text-xs"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+              >
+                <option value="">All statuses</option>
+                <option value="enabled">Enabled</option>
+                <option value="disabled">Disabled</option>
+              </Select>
+            </>
+          }
           initialSort={{ id: "name" }}
           empty={
-            <EmptyState
-              title="No bots registered"
-              action={
-                <Button variant="primary" size="sm" onClick={() => setDialog({ n: Date.now() })}>
-                  Add bot
-                </Button>
-              }
-            >
-              Add a Telegram bot with its token from BotFather. It starts answering once its webhook
-              is registered.
-            </EmptyState>
+            platformFilter || statusFilter ? (
+              "No bots match the selected filters."
+            ) : (
+              <EmptyState
+                title="No bots registered"
+                action={
+                  <Button variant="primary" size="sm" onClick={() => setDialog({ n: Date.now() })}>
+                    Add bot
+                  </Button>
+                }
+              >
+                Add a Telegram bot with its token from BotFather. It starts answering once its
+                webhook is registered.
+              </EmptyState>
+            )
           }
         />
       )}

@@ -7,11 +7,11 @@ import { Page, PageHeader } from "@/components/ui/page";
 import { Panel } from "@/components/ui/panel";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { usePlaygroundApiKey } from "@/lib/playground-key";
 import { gatewayFailure, gatewayFetch, type ModelRow, serversQuery } from "../api";
 import { Markdown } from "../markdown";
+import { PlaygroundKeyShare } from "../playground-key-share";
 import { type ArenaModel, arenaHint, arenaReply, groupByBackend } from "./compare-logic";
-
-const KEY_STORAGE = "arenaApiKey";
 
 /** Models for the pickers: the admin catalogue, or the public /v1/models list when that is not allowed. */
 const arenaModelsQuery = queryOptions({
@@ -54,29 +54,11 @@ export function ComparePage() {
   const servers = useQuery(serversQuery);
   const list = useMemo(() => models.data ?? [], [models.data]);
 
-  const [apiKey, setApiKeyState] = useState("");
+  // Same shared key as the other playground pages, kept in sessionStorage.
+  const { apiKey, setApiKey, shared: keyShared, setPlaygroundKeySharing } = usePlaygroundApiKey();
   const [prompt, setPrompt] = useState("");
   const [picked, setPicked] = useState<Record<Pane, string>>({ A: "", B: "" });
   const [replies, setReplies] = useState<Record<Pane, Reply>>({ A: IDLE, B: IDLE });
-
-  // The project key lives for this tab only (sessionStorage), never in localStorage.
-  useEffect(() => {
-    try {
-      setApiKeyState(sessionStorage.getItem(KEY_STORAGE) ?? "");
-    } catch {
-      /* storage blocked */
-    }
-  }, []);
-  const setApiKey = (v: string) => {
-    setApiKeyState(v);
-    try {
-      const t = v.trim();
-      if (t) sessionStorage.setItem(KEY_STORAGE, t);
-      else sessionStorage.removeItem(KEY_STORAGE);
-    } catch {
-      /* storage blocked */
-    }
-  };
 
   // Start with the first two models when nothing is chosen yet.
   useEffect(() => {
@@ -202,12 +184,17 @@ export function ComparePage() {
             className="h-9 w-full rounded-control border border-hairline bg-inset px-3 font-mono text-sm text-ink placeholder:text-ink-faint focus-visible:border-accent focus-visible:outline-none sm:max-w-md"
           />
           <p className="text-caption text-ink-muted">
-            Runs as that owner, using their backend permissions. Kept for this tab only.{" "}
-            <a href="/app/projects" className="text-accent-fg underline underline-offset-2">
+            Runs as that owner, using their backend permissions.{" "}
+            <a href="/projects" className="text-accent-fg underline underline-offset-2">
               Get a key from Projects
             </a>
           </p>
         </div>
+        <PlaygroundKeyShare
+          className="mb-3 [&_p:last-child]:mt-0.5"
+          shared={keyShared}
+          onSharingChange={setPlaygroundKeySharing}
+        />
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:gap-4">
           <label htmlFor="arena-prompt" className="sr-only">
             Prompt to send to both models
@@ -219,7 +206,7 @@ export function ComparePage() {
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void run();
               }
@@ -237,7 +224,9 @@ export function ComparePage() {
             Run arena
           </Button>
         </div>
-        <p className="mt-2 text-caption text-ink-faint">Ctrl or Cmd + Enter runs the arena.</p>
+        <p className="mt-2 text-caption text-ink-faint">
+          Enter runs the arena, Shift + Enter adds a new line.
+        </p>
       </Panel>
     </Page>
   );

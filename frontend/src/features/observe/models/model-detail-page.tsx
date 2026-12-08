@@ -1,0 +1,419 @@
+import { useQuery } from "@tanstack/react-query";
+import { getRouteApi, Link } from "@tanstack/react-router";
+import { ArrowLeft } from "lucide-react";
+import { useMemo } from "react";
+import type { AlignedData } from "uplot";
+import { axis, barsPath, smoothPath, token, UPlotChart } from "@/components/chart/uplot-chart";
+import { Flap } from "@/components/ui/flap";
+import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page";
+import { Panel, PanelHeader } from "@/components/ui/panel";
+import { Segmented } from "@/components/ui/segmented";
+import { Skeleton } from "@/components/ui/skeleton";
+import { modelRows } from "@/features/dashboard/fleet";
+import { historyQuery } from "@/features/observability/api";
+import { fmtFixed } from "@/features/observability/fmt";
+import { LockedPanel } from "@/features/observability/locked";
+import type { HistoryModel } from "@/features/observability/types";
+import { LiveStatusBadge, useLiveTopic } from "@/features/observe/live/use-live-topic";
+import { hasCap, useUIContext } from "@/features/session/api";
+import { fmtNumber, parseUtc } from "@/lib/format";
+
+const route = getRouteApi("/_admin/observe/models/$server/$model");
+
+const TIMEFRAMES = [
+  { value: "1s", label: "1s" },
+  { value: "1h", label: "1h" },
+  { value: "6h", label: "6h" },
+  { value: "24h", label: "24h" },
+  { value: "7d", label: "7d" },
+  { value: "30d", label: "30d" },
+] as const;
+
+/** "1s" is a rolling 60-bucket per-second view, so copy should not read "the last 1s". */
+const timeframeSpan = (tf: string) => (tf === "1s" ? "60 s (per second)" : tf);
+
+const ts = (iso: string) => (parseUtc(iso)?.getTime() ?? 0) / 1000;
+const num = (v: number | null | undefined, digits = 0) =>
+  v == null || !Number.isFinite(v)
+    ? "—"
+    : v.toLocaleString(undefined, { maximumFractionDigits: digits });
+
+export function ModelDetailPage() {
+  const ctx = useUIContext();
+  const enabled = hasCap(ctx, "observability");
+  const params = route.useParams();
+  const server = decodeURIComponent(params.server);
+  const model = decodeURIComponent(params.model);
+  const { timeframe } = route.useSearch();
+  const timeframeLabel = timeframeSpan(timeframe);
+  const navigate = route.useNavigate();
+
+  const live = useLiveTopic(["models", "servers", "deployments"], { enabled });
+  const hist = useQuery({
+    ...historyQuery(timeframe, server, model),
+    enabled,
+    refetchInterval: timeframe === "1s" ? 1000 : false,
+  });
+
+  const row = useMemo(() => {
+    if (!live.data) return undefined;
+    return modelRows(live.data).find((r) => r.key === `${server}/${model}`);
+  }, [live.data, server, model]);
+
+  const entry: HistoryModel | undefined = hist.data?.models.find(
+    (m) => m.model === model && m.server === server,
+  );
+  const series = entry?.series ?? [];
+
+  const totals = useMemo(() => {
+    const requests = series.reduce((a, p) => a + p.requests, 0);
+    const errors = series.reduce((a, p) => a + p.errors, 0);
+    const tokens = series.reduce((a, p) => a + p.tokens, 0);
+    const toks = series.map((p) => p.tok_s).filter((v) => v > 0);
+    const ttft = series.map((p) => p.ttft_p50_ms).filter((v): v is number => v != null);
+    return {
+      requests,
+      errors,
+      tokens,
+      peak: series.reduce((a, p) => Math.max(a, p.rps), 0),
+      errorPct: requests ? (errors / requests) * 100 : 0,
+      avgTok: toks.length ? toks.reduce((a, b) => a + b, 0) / toks.length : null,
+      avgTtft: ttft.length ? ttft.reduce((a, b) => a + b, 0) / ttft.length : null,
+    };
+  }, [series]);
+
+  const ttftData = useMemo<AlignedData>(
+    () => [
+      series.map((p) => ts(p.timestamp)),
+      series.map((p) => p.ttft_avg_ms ?? null),
+      series.map((p) => p.ttft_p50_ms),
+      series.map((p) => p.ttft_p90_ms),
+    ],
+    [series],
+  );
+  const itlData = useMemo<AlignedData>(
+    () => [series.map((p) => ts(p.timestamp)), series.map((p) => p.itl_ms)],
+    [series],
+  );
+  const kvData = useMemo<AlignedData>(
+    () => [series.map((p) => ts(p.timestamp)), series.map((p) => p.kv_cache_pct)],
+    [series],
+  );
+  const queueData = useMemo<AlignedData>(
+    () => [
+      series.map((p) => ts(p.timestamp)),
+      series.map((p) => p.server_waiting),
+      series.map((p) => p.server_running),
+    ],
+    [series],
+  );
+  const tokData = useMemo<AlignedData>(
+    () => [series.map((p) => ts(p.timestamp)), series.map((p) => p.tok_s)],
+    [series],
+  );
+  const reqData = useMemo<AlignedData>(
+    () => [
+      series.map((p) => ts(p.timestamp)),
+      series.map((p) => p.requests),
+      series.map((p) => p.errors),
+    ],
+    [series],
+  );
+
+  if (!enabled) {
+    return (
+      <Page>
+        <PageHeader title={model} description={server} />
+        <LockedPanel tier={ctx.tier} />
+      </Page>
+    );
+  }
+
+  return (
+    <Page>
+      <div>
+        <Link
+          to="/observe/models"
+          className="inline-flex items-center gap-1.5 text-caption font-medium text-ink-muted hover:text-ink"
+        >
+          <ArrowLeft className="size-3.5" aria-hidden />
+          Back to Models
+        </Link>
+      </div>
+
+      <PageHeader
+        title={<span className="readout">{model}</span>}
+        description={row ? row.detail : `Server ${server}`}
+        actions={
+          <>
+            {row && <Flap word={row.word} status={row.tone} label={`Status ${row.word}`} />}
+            <LiveStatusBadge ageSeconds={live.ageSeconds} mode={live.mode} />
+            <Segmented
+              label="Timeframe"
+              value={timeframe}
+              options={TIMEFRAMES}
+              onChange={(tf) => void navigate({ search: { timeframe: tf }, replace: true })}
+            />
+          </>
+        }
+      />
+
+      <dl className="grid grid-cols-2 gap-4 rounded-panel border border-hairline bg-raised p-4 sm:grid-cols-3 lg:grid-cols-6">
+        <Stat label={`Requests (${timeframe})`} value={fmtNumber(totals.requests)} />
+        <Stat label="Error rate" value={`${fmtFixed(totals.errorPct, 2)}%`} />
+        <Stat label="Peak RPS" value={fmtFixed(totals.peak, 2)} />
+        <Stat label="Live TTFT p50" value={row?.ttft == null ? "—" : `${num(row.ttft)} ms`} />
+        <Stat label="Live KV cache" value={row?.kv == null ? "—" : `${num(row.kv)}%`} />
+        <Stat
+          label="Live tok/s"
+          value={row?.tokS == null ? "—" : fmtFixed(row.tokS, 1)}
+          sub={row?.queue != null ? `queue ${num(row.queue)}` : undefined}
+        />
+      </dl>
+
+      {hist.isError && (
+        <p className="text-sm text-down">History could not be loaded. Try another timeframe.</p>
+      )}
+
+      {hist.isLoading ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Skeleton className="h-64" />
+          <Skeleton className="h-64" />
+          <Skeleton className="h-64" />
+          <Skeleton className="h-64" />
+        </div>
+      ) : series.length === 0 ? (
+        <EmptyState title={`No history in the last ${timeframeLabel}`}>
+          Try a longer window or wait for requests to be recorded for {model} on {server}.
+        </EmptyState>
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Panel>
+            <PanelHeader
+              title="Time to first token (TTFT)"
+              description="Average, p50 and p90 milliseconds."
+            />
+            <div className="p-4">
+              <UPlotChart
+                data={ttftData}
+                height={220}
+                label={`TTFT avg, p50 and p90 for ${model} over the last ${timeframeLabel}`}
+                build={() => ({
+                  legend: { show: true, live: true },
+                  cursor: { points: { show: false } },
+                  scales: {
+                    x: { time: true },
+                    y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
+                  },
+                  axes: [axis(), axis({ size: 56, values: (_u, v) => v.map((n) => `${n} ms`) })],
+                  series: [
+                    {},
+                    {
+                      label: "Avg",
+                      stroke: token("chart-4"),
+                      width: 1.5,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                    {
+                      label: "p50",
+                      stroke: token("chart-1"),
+                      width: 2,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                    {
+                      label: "p90",
+                      stroke: token("ink-muted"),
+                      width: 2,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                  ],
+                })}
+              />
+            </div>
+          </Panel>
+
+          <Panel>
+            <PanelHeader
+              title="Inter-token latency (ITL)"
+              description="Average decode time per generated token (ms)."
+            />
+            <div className="p-4">
+              <UPlotChart
+                data={itlData}
+                height={220}
+                label={`Inter-token latency for ${model} over the last ${timeframeLabel}`}
+                build={() => ({
+                  legend: { show: true, live: true },
+                  cursor: { points: { show: false } },
+                  scales: {
+                    x: { time: true },
+                    y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
+                  },
+                  axes: [axis(), axis({ size: 56, values: (_u, v) => v.map((n) => `${n} ms`) })],
+                  series: [
+                    {},
+                    {
+                      label: "ITL ms",
+                      stroke: token("chart-3"),
+                      width: 2,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                  ],
+                })}
+              />
+            </div>
+          </Panel>
+
+          <Panel>
+            <PanelHeader
+              title="KV cache utilisation"
+              description="Engine KV cache occupancy (%)."
+            />
+            <div className="p-4">
+              <UPlotChart
+                data={kvData}
+                height={220}
+                label={`KV cache percentage for ${model} over the last ${timeframeLabel}`}
+                build={() => ({
+                  legend: { show: true, live: true },
+                  cursor: { points: { show: false } },
+                  scales: { x: { time: true }, y: { range: [0, 100] } },
+                  axes: [axis(), axis({ size: 48, values: (_u, v) => v.map((n) => `${n}%`) })],
+                  series: [
+                    {},
+                    {
+                      label: "KV cache %",
+                      stroke: token("chart-1"),
+                      fill: `color-mix(in oklab, ${token("chart-1")} 16%, transparent)`,
+                      width: 2,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                  ],
+                })}
+              />
+            </div>
+          </Panel>
+
+          <Panel>
+            <PanelHeader
+              title="Queue depth"
+              description="Waiting and running requests reported by the inference engine."
+            />
+            <div className="p-4">
+              <UPlotChart
+                data={queueData}
+                height={220}
+                label={`Waiting and running queue depth for ${model} over the last ${timeframeLabel}`}
+                build={() => ({
+                  legend: { show: true, live: true },
+                  cursor: { points: { show: false } },
+                  scales: {
+                    x: { time: true },
+                    y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
+                  },
+                  axes: [axis(), axis({ size: 48 })],
+                  series: [
+                    {},
+                    {
+                      label: "Waiting",
+                      stroke: token("warn"),
+                      width: 2,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                    {
+                      label: "Running",
+                      stroke: token("chart-3"),
+                      width: 2,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                  ],
+                })}
+              />
+            </div>
+          </Panel>
+
+          <Panel>
+            <PanelHeader title="Throughput (Tok/s)" description="Generated tokens per second." />
+            <div className="p-4">
+              <UPlotChart
+                data={tokData}
+                height={220}
+                label={`Tokens per second for ${model} over the last ${timeframeLabel}`}
+                build={() => ({
+                  legend: { show: true, live: true },
+                  cursor: { points: { show: false } },
+                  scales: {
+                    x: { time: true },
+                    y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
+                  },
+                  axes: [axis(), axis({ size: 52 })],
+                  series: [
+                    {},
+                    {
+                      label: "Tok/s",
+                      stroke: token("accent"),
+                      width: 2,
+                      paths: smoothPath,
+                      points: { show: false },
+                      spanGaps: true,
+                    },
+                  ],
+                })}
+              />
+            </div>
+          </Panel>
+
+          <Panel>
+            <PanelHeader title="Requests & errors" description="Volume per bucket." />
+            <div className="p-4">
+              <UPlotChart
+                data={reqData}
+                height={220}
+                label={`Requests and errors for ${model} over the last ${timeframeLabel}`}
+                build={() => ({
+                  legend: { show: true, live: true },
+                  cursor: { points: { show: false } },
+                  scales: { x: { time: true } },
+                  axes: [axis(), axis({ size: 48 })],
+                  series: [
+                    {},
+                    {
+                      label: "Requests",
+                      fill: token("chart-1"),
+                      stroke: token("chart-1"),
+                      paths: barsPath,
+                      points: { show: false },
+                    },
+                    {
+                      label: "Errors",
+                      fill: token("down"),
+                      stroke: token("down"),
+                      paths: barsPath,
+                      points: { show: false },
+                    },
+                  ],
+                })}
+              />
+            </div>
+          </Panel>
+        </div>
+      )}
+
+      <Badge>History refreshes every 30 s</Badge>
+    </Page>
+  );
+}

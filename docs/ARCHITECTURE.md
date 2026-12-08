@@ -328,20 +328,30 @@ Provider keys (`providerkey.encrypted_key`) and model-server API keys (`llmbacke
 
 The admin UI is a React single-page app in `frontend/` (React 19, Vite 8, TanStack Router + Query,
 Tailwind CSS 4, Base UI, uPlot). `make frontend` (or the Dockerfile's `frontend` stage) builds it into
-`src/llm_gateway/static/app/`, which `routers/spa.py` serves at `/app`:
+`src/llm_gateway/static/app/`, which `routers/spa.py` serves at root `/`:
 
-- `/app/assets/*` — content-hashed bundles, cached for a year (`immutable`).
-- every other `/app/*` path — `index.html` (`no-store`), so client routes survive a reload.
+- `/assets/*` — content-hashed bundles, cached for a year (`immutable`).
+- every SPA client path (`/`, `/login`, `/servers`, `/observe/*`, …) — `index.html` (`no-store`), so client routes survive a reload.
+- `/app/*` — legacy 302 redirects to the corresponding root paths (`/`).
 - `GET /admin/ui/context` — bootstrap JSON: signed-in user and role, license capabilities, tier,
   registration flag, remember-me days, dev-mode flag, policy scope options.
 
 The UI talks only to the existing JSON APIs under `/admin` and `/auth` with the session cookie and the
 CSRF double-submit header. It ships no inline script and no CDN asset, so the CSP is
 `script-src 'self'`. Pre-2.0 page URLs (`/admin/dashboard`, `/admin/view/*`, `/auth/login`, …)
-redirect to their `/app` routes (`routers/ui.py`). `/static` now only carries the logo and favicon.
+redirect to their root UI routes (`routers/ui.py`). `/static` now only carries the logo and favicon.
 
 Development: `make frontend-dev` runs Vite on :5173 and proxies API calls to `GATEWAY_URL`
 (default `http://localhost:8000`). `make frontend-check` runs Biome, TypeScript and Vitest.
+
+**Adding a top-level UI route** (e.g. `/reports` in v2.1.0) is a two-line backend change: the path
+must be listed in `SPA_EXACT_ROUTES` **and** in the `for _route in (...)` loop that attaches
+`_spa_page` in `routers/spa.py`. Routes nested under an existing group (`/observe/…`,
+`/playground/…`) are covered by `SPA_SUBTREE_PREFIXES` and need nothing. Both lists matter: the
+route loop is what serves `index.html` for the path, and `is_spa_path()` — used by the pure-ASGI
+auth and CSRF middlewares to decide which paths to skip — is what stops a plain page load from
+being treated as an API call and answered with `401`/`404` instead of the shell. Nested routes
+added with a new first segment must be added to `SPA_SUBTREE_PREFIXES` instead.
 
 ---
 

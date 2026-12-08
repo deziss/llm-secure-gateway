@@ -11,7 +11,9 @@ import { Segmented } from "@/components/ui/segmented";
 import { type Health, StatusBadge } from "@/components/ui/status";
 import { Tabs } from "@/components/ui/tabs";
 import { cn } from "@/lib/cn";
+import { usePlaygroundApiKey } from "@/lib/playground-key";
 import { GatewayError, gatewayFetch, modelsOfType, serversQuery } from "../api";
+import { PlaygroundKeyShare } from "../playground-key-share";
 import type { WorkerIn, WorkerOut } from "./embed.worker";
 import {
   baseScale,
@@ -229,7 +231,7 @@ export function EmbedPage() {
   const servers = useQuery(serversQuery);
 
   const [settings, setSettingsState] = useState<Settings>(DEFAULT_SETTINGS);
-  const [apiKey, setApiKey] = useState("");
+  const { apiKey, setApiKey, shared: keyShared, setPlaygroundKeySharing } = usePlaygroundApiKey();
   const [points, setPointsState] = useState<Point[]>([]);
   const [layout, setLayout] = useState<Layout | null>(null);
   const [layoutInfo, setLayoutInfo] = useState("");
@@ -1486,8 +1488,13 @@ export function EmbedPage() {
                   />
                 </label>
                 <p className="text-micro text-ink-faint">
-                  Empty runs as you. With a key, that project's rules apply. Never saved.
+                  Empty runs as you. With a key, that project's rules apply.
                 </p>
+                <PlaygroundKeyShare
+                  className="[&_label]:text-caption"
+                  shared={keyShared}
+                  onSharingChange={setPlaygroundKeySharing}
+                />
               </>
             )}
             {settings.provider === "demo" && (
@@ -1958,7 +1965,9 @@ export function EmbedPage() {
               {points.length === 0 && (
                 <div className="absolute inset-0 z-[2] grid place-items-center p-6 text-center">
                   <div className="max-w-md space-y-3">
-                    <h2 className="text-base font-semibold text-ink">Nothing embedded yet</h2>
+                    <h2 className="text-[1rem] leading-6 font-semibold text-ink">
+                      Nothing embedded yet
+                    </h2>
                     <p className="text-sm text-ink-muted">
                       Type text in the box below, one item per line, or start from a sample set.
                     </p>

@@ -118,6 +118,7 @@
   --radius-control: 0.25rem;
   --radius-panel: 0.125rem;
   --spacing-sidebar: 15rem;
+  --spacing-sidebar-rail: 3.5rem;
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -128,6 +129,7 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     caret-color: var(--color-accent-fg);
+    accent-color: var(--color-accent-fg);
     scrollbar-color: color-mix(in oklab, var(--color-ink-muted) 40%, transparent) transparent;
   }
   ::selection {

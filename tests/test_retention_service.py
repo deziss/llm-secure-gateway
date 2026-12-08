@@ -109,6 +109,11 @@ async def test_retention_zero_days_keeps_everything(db_session, monkeypatch):
     monkeypatch.setattr(config, "RETENTION_DAYS_AUDIT", 0)
     monkeypatch.setattr(config, "RETENTION_DAYS_TRACES", 0)
     monkeypatch.setattr(config, "RETENTION_DAYS_SPEND_METRICS", 0)
+    monkeypatch.setattr(config, "OBS_RETENTION_1M_DAYS", 0)
+    monkeypatch.setattr(config, "OBS_RETENTION_1H_DAYS", 0)
+    monkeypatch.setattr(config, "OBS_RETENTION_1D_DAYS", 0)
+    monkeypatch.setattr(config, "OBS_RETENTION_GPU_1M_DAYS", 0)
+    monkeypatch.setattr(config, "OBS_RETENTION_INCIDENTS_DAYS", 0)
 
     await _seed(db_session)
 

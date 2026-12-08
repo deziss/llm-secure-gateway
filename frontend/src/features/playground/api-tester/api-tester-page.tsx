@@ -1,10 +1,16 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { getRouteApi } from "@tanstack/react-router";
-import { History, Send, Square, Trash2 } from "lucide-react";
+import { History, Search, Send, Square, Trash2 } from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/ui/copy-button";
+import {
+  compareSortValues,
+  SortableTh,
+  type SortState,
+  toggleSort,
+} from "@/components/ui/data-table";
 import { Field, Select, Switch, Textarea } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Page, PageHeader } from "@/components/ui/page";
@@ -14,7 +20,9 @@ import { type Health, StatusBadge } from "@/components/ui/status";
 import { Tabs } from "@/components/ui/tabs";
 import { cn } from "@/lib/cn";
 import { fmtNumber } from "@/lib/format";
+import { usePlaygroundApiKey } from "@/lib/playground-key";
 import { GatewayError, gatewayFetch, modelsOfType, serversQuery } from "../api";
+import { PlaygroundKeyShare } from "../playground-key-share";
 import {
   type ApiForm,
   type ApiResult,
@@ -72,7 +80,7 @@ export function ApiTesterPage() {
   const setTab = (next: ResponseTab) => navigate({ search: { tab: next }, replace: true });
 
   const [form, setForm] = useState<ApiForm>(INITIAL);
-  const [apiKey, setApiKey] = useState("");
+  const { apiKey, setApiKey, shared: keyShared, setPlaygroundKeySharing } = usePlaygroundApiKey();
   const [showEditor, setShowEditor] = useState(false);
   const [fetchedModels, setFetchedModels] = useState<string[] | null>(null);
   const [modelStatus, setModelStatus] = useState<{
@@ -82,6 +90,8 @@ export function ApiTesterPage() {
   const [result, setResult] = useState<ApiResult | null>(null);
   const [bodyView, setBodyView] = useState<"text" | "json">("text");
   const [codeLang, setCodeLang] = useState<"curl" | "python" | "js">("curl");
+  const [headerQuery, setHeaderQuery] = useState("");
+  const [headerSort, setHeaderSort] = useState<SortState>(null);
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
   const abortRef = useRef<AbortController | null>(null);
   const [sending, setSending] = useState(false);
@@ -116,6 +126,24 @@ export function ApiTesterPage() {
       return serverList.find((s) => s.name === form.backend)?.models ?? [];
     return modelsOfType(serverList, form.provider);
   }, [fetchedModels, form.mode, form.backend, form.provider, serverList]);
+
+  const visibleHeaders = useMemo(() => {
+    const raw = result?.headers ?? [];
+    const needle = headerQuery.trim().toLowerCase();
+    const filtered = needle
+      ? raw.filter(([k, v]) => k.toLowerCase().includes(needle) || v.toLowerCase().includes(needle))
+      : raw;
+    if (!headerSort) {
+      return [...filtered].sort(
+        ([a], [b]) =>
+          Number(!!GATEWAY_HEADERS[b]) - Number(!!GATEWAY_HEADERS[a]) || a.localeCompare(b),
+      );
+    }
+    const idx = headerSort.id === "value" ? 1 : 0;
+    return [...filtered].sort(
+      (a, b) => compareSortValues(a[idx], b[idx], headerSort.desc) || a[0].localeCompare(b[0]),
+    );
+  }, [result?.headers, headerQuery, headerSort]);
 
   const update = (patch: Partial<ApiForm>) => setForm((f) => ({ ...f, ...patch }));
 
@@ -290,6 +318,7 @@ export function ApiTesterPage() {
             <form onSubmit={onSubmit} onKeyDown={onFormKey} className="grid gap-3 p-4">
               <Segmented
                 label="Routing mode"
+                fullWidth
                 value={form.mode}
                 options={[
                   { value: "standard", label: "By type" },
@@ -423,7 +452,7 @@ export function ApiTesterPage() {
 
                   <Field
                     label="API key (gateway key)"
-                    hint="From the Projects page. Empty uses your sign-in. Never saved."
+                    hint="From the Projects page. Empty uses your sign-in."
                   >
                     {(p) => (
                       <Input
@@ -436,6 +465,10 @@ export function ApiTesterPage() {
                       />
                     )}
                   </Field>
+                  <PlaygroundKeyShare
+                    shared={keyShared}
+                    onSharingChange={setPlaygroundKeySharing}
+                  />
 
                   <Field label="Message">
                     {(p) => (
@@ -473,6 +506,11 @@ export function ApiTesterPage() {
                       />
                     )}
                   </Field>
+                  <PlaygroundKeyShare
+                    className="mt-3"
+                    shared={keyShared}
+                    onSharingChange={setPlaygroundKeySharing}
+                  />
                 </div>
               )}
 
@@ -697,33 +735,69 @@ export function ApiTesterPage() {
             {tab === "body" && <BodyView result={result} view={bodyView} />}
             {tab === "headers" &&
               (result?.headers.length ? (
-                <table className="w-full text-left font-mono text-caption">
-                  <tbody>
-                    {[...result.headers]
-                      .sort(
-                        ([a], [b]) =>
-                          Number(!!GATEWAY_HEADERS[b]) - Number(!!GATEWAY_HEADERS[a]) ||
-                          a.localeCompare(b),
-                      )
-                      .map(([k, v]) => (
-                        <tr
-                          key={k}
-                          className={cn(
-                            "border-b border-hairline align-top",
-                            GATEWAY_HEADERS[k] && "text-accent-fg",
-                          )}
-                        >
-                          <td
-                            className="whitespace-nowrap py-1 pr-3 text-ink-muted"
-                            title={GATEWAY_HEADERS[k]}
-                          >
-                            {k}
-                          </td>
-                          <td className="break-all py-1 text-ink">{v}</td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
+                <div className="space-y-2">
+                  <div className="relative max-w-xs">
+                    <Search
+                      aria-hidden
+                      className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-faint"
+                    />
+                    <Input
+                      type="search"
+                      aria-label="Filter response headers"
+                      placeholder="Filter headers…"
+                      value={headerQuery}
+                      onChange={(e) => setHeaderQuery(e.target.value)}
+                      className="h-8 bg-raised pl-8 text-xs"
+                    />
+                  </div>
+                  {visibleHeaders.length === 0 ? (
+                    <p className="py-4 text-center text-sm text-ink-muted">
+                      Nothing matches “{headerQuery.trim()}”.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left font-mono text-caption">
+                        <thead>
+                          <tr className="border-b border-hairline">
+                            <SortableTh
+                              id="header"
+                              header="Header"
+                              sort={headerSort}
+                              onSort={(id) => setHeaderSort((prev) => toggleSort(prev, id))}
+                              className="h-8 px-0 py-1.5 pr-3 font-sans text-caption"
+                            />
+                            <SortableTh
+                              id="value"
+                              header="Value"
+                              sort={headerSort}
+                              onSort={(id) => setHeaderSort((prev) => toggleSort(prev, id))}
+                              className="h-8 px-0 py-1.5 font-sans text-caption"
+                            />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {visibleHeaders.map(([k, v]) => (
+                            <tr
+                              key={k}
+                              className={cn(
+                                "border-b border-hairline align-top",
+                                GATEWAY_HEADERS[k] && "text-accent-fg",
+                              )}
+                            >
+                              <td
+                                className="whitespace-nowrap py-1 pr-3 text-ink-muted"
+                                title={GATEWAY_HEADERS[k]}
+                              >
+                                {k}
+                              </td>
+                              <td className="break-all py-1 text-ink">{v}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
               ) : (
                 <p className="text-sm text-ink-muted">
                   Send a request to see the response headers.

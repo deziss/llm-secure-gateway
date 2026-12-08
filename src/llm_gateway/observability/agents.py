@@ -203,7 +203,37 @@ class AgentRecorder:
                              ok=ok, cancelled=False, dur_ms=dur_ms, ttft_ms=None,
                              tokens_in=0, tokens_out=0, cost_usd=0.0, error=error)
 
+    def take(self) -> tuple[list[_RunAgg], list[dict]]:
+        """Atomically take buffered runs/steps for flush; call release() if commit fails."""
+        with self._lock:
+            runs = list(self._runs.values())
+            self._runs.clear()
+            steps = list(self._steps)
+            self._steps.clear()
+            return runs, steps
+
+    def release(self, runs: list[_RunAgg], steps: list[dict]) -> None:
+        """Restore un-committed runs/steps after a failed flush."""
+        with self._lock:
+            for agg in runs:
+                cur = self._runs.get(agg.run_id)
+                if cur is None:
+                    self._runs[agg.run_id] = agg
+                else:
+                    cur.requests += agg.requests
+                    cur.errors += agg.errors
+                    cur.tokens_in += agg.tokens_in
+                    cur.tokens_out += agg.tokens_out
+                    cur.cost_usd += agg.cost_usd
+                    cur.first_ts = min(cur.first_ts, agg.first_ts)
+                    cur.last_ts = max(cur.last_ts, agg.last_ts)
+                    cur.handoffs = (agg.handoffs + cur.handoffs)[:MAX_HANDOFFS]
+            if steps:
+                combined = list(steps) + list(self._steps)
+                self._steps = deque(combined[-_MAX_QUEUE:], maxlen=_MAX_QUEUE)
+
     def drain(self) -> tuple[list[_RunAgg], list[dict]]:
+        """Legacy helper; prefer take()/release() for at-least-once flush."""
         with self._lock:
             runs = list(self._runs.values())
             self._runs.clear()
@@ -237,7 +267,7 @@ def run_status(agg: _RunAgg) -> str:
 
 
 async def flush_agent_records() -> int:
-    """Persist queued runs/steps. Called by the poller tick. Returns rows written."""
+    """Persist queued runs/steps with at-least-once durability. Returns rows written."""
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
     from sqlmodel import select
@@ -245,70 +275,135 @@ async def flush_agent_records() -> int:
     from ..database import get_session_context
     from ..models import AgentRun, AgentStep
 
-    runs, steps = _recorder.drain()
+    runs, steps = _recorder.take()
     if not runs and not steps:
         return 0
+
     written = 0
-    async with get_session_context() as session:
-        bind = session.get_bind()
-        sqlite = "sqlite" in getattr(getattr(bind, "dialect", None), "name", "")
-        ins = (sqlite_insert if sqlite else pg_insert)
-        for agg in runs:
-            existing = await session.get(AgentRun, agg.run_id)
-            parent = agg.parent_agent
-            if existing is not None:
-                already = bool(agg.handoffs) and agg.handoffs[-1].get("to") == agg.agent
-                if not already and agg.agent and existing.agent and agg.agent != existing.agent \
-                        and len(existing.handoffs or []) + len(agg.handoffs) < MAX_HANDOFFS:
-                    agg.handoffs.insert(0, {"from": existing.agent, "to": agg.agent,
-                                            "ts": agg.first_ts.isoformat()})
-                agg.first_ts = min(existing.first_ts, agg.first_ts)
-                agg.requests += existing.requests
-                agg.errors += existing.errors
-                agg.tokens_in += existing.tokens_in
-                agg.tokens_out += existing.tokens_out
-                agg.cost_usd += existing.cost_usd
-            else:
-                if parent is None and agg.session_key:
-                    # Find sibling runs in same session -> parent chain.
-                    sib = (await session.execute(
-                        select(AgentRun.agent).where(AgentRun.session_key == agg.session_key)
-                        .order_by(AgentRun.last_ts.desc()).limit(1)
-                    )).scalars().first()
-                    parent = sib if sib and sib != agg.agent else None
-            values = {
-                "run_id": agg.run_id, "agent": agg.agent, "parent_agent": parent,
-                "session_key": agg.session_key, "owner_id": agg.owner_id,
-                "status": run_status(agg), "requests": agg.requests, "errors": agg.errors,
-                "tokens_in": agg.tokens_in, "tokens_out": agg.tokens_out,
-                "cost_usd": agg.cost_usd, "first_ts": agg.first_ts, "last_ts": agg.last_ts,
-                "handoffs": agg.handoffs,
-            }
-            stmt = ins(AgentRun).values(**values)
-            upd = {k: v for k, v in values.items() if k not in ("run_id", "first_ts")}
-            upd["handoffs"] = stmt.excluded.handoffs
-            await session.execute(stmt.on_conflict_do_update(
-                index_elements=["run_id"], set_=upd))
-            written += 1
-        if steps:
-            # seq collisions across flushes: renumber using max(seq) per run.
-            max_seq: dict[str, int] = {}
-            run_ids = {s["run_id"] for s in steps}
-            rows = (await session.execute(
-                select(AgentStep.run_id, AgentStep.seq).where(AgentStep.run_id.in_(run_ids))
-            )).all()
-            for rid, sq in rows:
-                max_seq[rid] = max(max_seq.get(rid, 0), sq)
-            step_vals = []
-            for s in steps:
-                offset = max_seq.get(s["run_id"], 0)
-                if offset:
-                    s = dict(s)
-                    s["seq"] = offset + s["seq"]
-                step_vals.append(s)
-            await session.execute(ins(AgentStep).values(step_vals))
-            written += len(step_vals)
-        await session.commit()
+    try:
+        async with get_session_context() as session:
+            bind = session.get_bind()
+            sqlite = "sqlite" in getattr(getattr(bind, "dialect", None), "name", "")
+            ins = (sqlite_insert if sqlite else pg_insert)
+
+            if runs:
+                run_ids = [agg.run_id for agg in runs]
+                existing_rows = (await session.execute(
+                    select(AgentRun).where(AgentRun.run_id.in_(run_ids))
+                )).scalars().all()
+                existing_map = {r.run_id: r for r in existing_rows}
+
+                needed_sessions = {
+                    agg.session_key
+                    for agg in runs
+                    if agg.run_id not in existing_map and agg.parent_agent is None and agg.session_key
+                }
+                latest_sibling: dict[str, str] = {}
+                if needed_sessions:
+                    sib_rows = (await session.execute(
+                        select(AgentRun.session_key, AgentRun.agent, AgentRun.last_ts)
+                        .where(AgentRun.session_key.in_(needed_sessions))
+                        .order_by(AgentRun.last_ts.desc())
+                    )).all()
+                    for sk, ag, _lts in sib_rows:
+                        if sk and sk not in latest_sibling:
+                            latest_sibling[sk] = ag
+
+                run_values = []
+                for agg in runs:
+                    existing = existing_map.get(agg.run_id)
+                    parent = agg.parent_agent
+                    handoffs = list(agg.handoffs)
+                    first_ts = agg.first_ts
+                    requests = agg.requests
+                    errors = agg.errors
+                    tokens_in = agg.tokens_in
+                    tokens_out = agg.tokens_out
+                    cost_usd = agg.cost_usd
+                    if existing is not None:
+                        already = bool(handoffs) and handoffs[-1].get("to") == agg.agent
+                        if (
+                            not already
+                            and agg.agent
+                            and existing.agent
+                            and agg.agent != existing.agent
+                            and len(existing.handoffs or []) + len(handoffs) < MAX_HANDOFFS
+                        ):
+                            handoffs.insert(
+                                0, {"from": existing.agent, "to": agg.agent, "ts": first_ts.isoformat()}
+                            )
+                        handoffs = (list(existing.handoffs or []) + handoffs)[:MAX_HANDOFFS]
+                        first_ts = min(existing.first_ts, first_ts)
+                        requests += existing.requests
+                        errors += existing.errors
+                        tokens_in += existing.tokens_in
+                        tokens_out += existing.tokens_out
+                        cost_usd += existing.cost_usd
+                    elif parent is None and agg.session_key:
+                        sib = latest_sibling.get(agg.session_key)
+                        parent = sib if sib and sib != agg.agent else None
+
+                    run_agg_view = type(agg).__new__(type(agg))
+                    run_agg_view.errors = errors
+                    run_agg_view.requests = requests
+                    run_agg_view.last_ts = agg.last_ts
+                    run_values.append({
+                        "run_id": agg.run_id,
+                        "agent": agg.agent,
+                        "parent_agent": parent,
+                        "session_key": agg.session_key,
+                        "owner_id": agg.owner_id,
+                        "status": run_status(run_agg_view),
+                        "requests": requests,
+                        "errors": errors,
+                        "tokens_in": tokens_in,
+                        "tokens_out": tokens_out,
+                        "cost_usd": cost_usd,
+                        "first_ts": first_ts,
+                        "last_ts": agg.last_ts,
+                        "handoffs": handoffs,
+                    })
+
+                chunk = 50 if sqlite else 500
+                for i in range(0, len(run_values), chunk):
+                    batch = run_values[i:i + chunk]
+                    stmt = ins(AgentRun).values(batch)
+                    upd = {
+                        col: getattr(stmt.excluded, col)
+                        for col in batch[0]
+                        if col not in ("run_id", "first_ts")
+                    }
+                    await session.execute(
+                        stmt.on_conflict_do_update(index_elements=["run_id"], set_=upd)
+                    )
+                written += len(run_values)
+
+            if steps:
+                max_seq: dict[str, int] = {}
+                step_run_ids = {s["run_id"] for s in steps}
+                rows = (await session.execute(
+                    select(AgentStep.run_id, AgentStep.seq).where(AgentStep.run_id.in_(step_run_ids))
+                )).all()
+                for rid, sq in rows:
+                    max_seq[rid] = max(max_seq.get(rid, 0), sq)
+                next_seq: dict[str, int] = dict(max_seq)
+                step_vals = []
+                for s in steps:
+                    rid = s["run_id"]
+                    next_seq[rid] = next_seq.get(rid, 0) + 1
+                    s_copy = dict(s)
+                    s_copy["seq"] = next_seq[rid]
+                    step_vals.append(s_copy)
+                step_chunk = 40 if sqlite else 500
+                for i in range(0, len(step_vals), step_chunk):
+                    await session.execute(ins(AgentStep).values(step_vals[i:i + step_chunk]))
+                written += len(step_vals)
+
+            await session.commit()
+    except BaseException:
+        _recorder.release(runs, steps)
+        raise
+
     return written
 
 

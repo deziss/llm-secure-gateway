@@ -181,10 +181,16 @@ class AuthMiddleware:
         request = Request(scope)
 
         # Skip auth for docs, health, root, admin, and the React UI shell
-        # (/app serves only static files; every data call it makes goes to
+        # (UI routes serve only static files; every data call goes to
         # /admin or /auth, which enforce the session themselves).
+        from .routers.spa import is_spa_path
+
         path = request.url.path
-        if path in ["/", "/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico", "/app"] or path.startswith(("/admin", "/auth", "/static", "/app/", "/api/v1/bots", "/api/client-snippets")):
+        if (
+            path in ["/", "/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"]
+            or path.startswith(("/admin", "/auth", "/static", "/api/v1/bots", "/api/client-snippets", "/api/v1/agents/ingest"))
+            or is_spa_path(path)
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -313,8 +319,15 @@ class PolicyMiddleware:
 
         request = Request(scope)
 
-        # Skip for health/admin/docs/auth/static
-        if request.url.path in ["/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"] or request.url.path.startswith(("/admin", "/auth", "/static", "/api/v1/bots")):
+        from .routers.spa import is_spa_path
+
+        # Skip for health/admin/docs/auth/static/SPA routes
+        path = request.url.path
+        if (
+            path in ["/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"]
+            or path.startswith(("/admin", "/auth", "/static", "/api/v1/bots", "/api/v1/agents/ingest"))
+            or is_spa_path(path)
+        ):
             await self.app(scope, receive, send)
             return
 

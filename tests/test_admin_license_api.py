@@ -57,7 +57,7 @@ def test_license_status_endpoint():
         assert data["limits"]["max_backends"] == 10
         assert data["limits"]["max_keys"] == 0
         # Display fields: null means unlimited.
-        assert data["effective_limits"] == {"max_backends": 10, "max_keys": None}
+        assert data["effective_limits"] == {"max_backends": 10, "max_keys": None, "max_projects": None}
 
 def test_license_status_endpoint_enterprise_limits_unlimited():
     from llm_gateway.routers.settings import router
@@ -83,7 +83,7 @@ def test_license_status_endpoint_enterprise_limits_unlimited():
 
         res = TestClient(app).get("/admin/license/status")
         assert res.status_code == 200
-        assert res.json()["effective_limits"] == {"max_backends": None, "max_keys": None}
+        assert res.json()["effective_limits"] == {"max_backends": None, "max_keys": None, "max_projects": None}
 
 def test_license_status_endpoint_capabilities_and_labels():
     from llm_gateway.routers.settings import router

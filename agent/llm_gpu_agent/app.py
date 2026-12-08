@@ -12,6 +12,7 @@ latency does not depend on NVML or rocm-smi call time.
 from __future__ import annotations
 
 import argparse
+import copy
 import hmac
 import json
 import logging
@@ -20,6 +21,7 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
@@ -32,6 +34,12 @@ from . import portwatch
 from . import workload
 from .engines import VLLM, Discovery, budget_from_env, interval_from_env
 from .procs import Memo, ancestor_pids, enrich, model_hints, process_identity
+from .push import (
+    DEFAULT_PUSH_BATCH_MAX,
+    DEFAULT_PUSH_INTERVAL,
+    DEFAULT_SPOOL_MAX_BYTES,
+    _PushWorker,
+)
 
 logger = logging.getLogger("llm_gpu_agent")
 TOKEN_ENV = "GPU_AGENT_TOKEN"
@@ -310,12 +318,14 @@ class AgentState:
     interval, which is what the gateway and the container HEALTHCHECK actually care about.
     """
 
-    def __init__(self, token: str, host: str, poll_interval: float = 2.0) -> None:
+    def __init__(self, token: str, host: str, poll_interval: float = 2.0, max_queue: int = 300) -> None:
         self.token = token
         self.host = host
         self.poll_interval = max(0.1, float(poll_interval))
         self.samples = 0
         self._lock = threading.Lock()
+        self._seq = 0
+        self._queue: deque[dict] = deque(maxlen=max(1, int(max_queue)))
         self._doc: dict = {"host": host, "agent_version": __version__, "generated_at": None,
                            "engines": [], "engines_error": None, "gpus": [],
                            "containers": _empty_containers(),
@@ -323,10 +333,29 @@ class AgentState:
         self._last_sample: Optional[float] = None
 
     def set(self, doc: dict) -> None:
+        ts = doc.get("generated_at") or datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._doc = doc
             self._last_sample = time.monotonic()
             self.samples += 1
+            self._seq += 1
+            self._queue.append({
+                "seq": self._seq,
+                "ts": ts,
+                "gpus": copy.deepcopy(doc.get("gpus") or []),
+                "engines": copy.deepcopy(doc.get("engines") or []),
+                "containers": copy.deepcopy(doc.get("containers")),
+                "port_access": copy.deepcopy(doc.get("port_access")),
+            })
+
+    def drain_samples(self, max_items: int = 30) -> list[dict]:
+        """Pop up to ``max_items`` queued samples in FIFO order for push delivery."""
+        limit = max(1, int(max_items))
+        out: list[dict] = []
+        with self._lock:
+            while self._queue and len(out) < limit:
+                out.append(self._queue.popleft())
+        return out
 
     def get(self) -> dict:
         with self._lock:
@@ -453,6 +482,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "ports of detected engines); pass an empty value for engine ports only")
     p.add_argument("--trusted-ips", default=os.getenv("GPU_AGENT_TRUSTED_IPS"),
                    help="source IPs/CIDRs allowed to reach model ports (gateway, nginx, sidecar)")
+    p.add_argument("--push-url", default=os.getenv("GPU_AGENT_PUSH_URL"),
+                   help="gateway push ingest URL (enables push mode alongside --push-token)")
+    p.add_argument("--push-token", default=os.getenv("GPU_AGENT_PUSH_TOKEN"),
+                   help="Bearer token for gateway push ingest")
+    p.add_argument("--push-interval", type=float,
+                   default=float(os.getenv("GPU_AGENT_PUSH_INTERVAL", str(DEFAULT_PUSH_INTERVAL))),
+                   help="seconds between push batches")
+    p.add_argument("--push-batch-max", type=int,
+                   default=int(os.getenv("GPU_AGENT_PUSH_BATCH_MAX", str(DEFAULT_PUSH_BATCH_MAX))),
+                   help="maximum samples per push POST")
+    p.add_argument("--spool-dir", default=os.getenv("GPU_AGENT_SPOOL_DIR"),
+                   help="on-disk spool directory used when push destination is unreachable")
+    p.add_argument("--spool-max-bytes", type=int,
+                   default=int(os.getenv("GPU_AGENT_SPOOL_MAX_BYTES", str(DEFAULT_SPOOL_MAX_BYTES))),
+                   help="maximum total bytes retained in the push spool directory")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -490,6 +534,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     engines.start()  # keeps the engines cache warm off the poll path too
     docker.start()
 
+    push_worker: Optional[_PushWorker] = None
+    if args.push_url and args.push_token:
+        push_worker = _PushWorker(
+            state,
+            args.push_url,
+            args.push_token,
+            args.host_label,
+            interval=args.push_interval,
+            batch_max=args.push_batch_max,
+            spool_dir=args.spool_dir,
+            spool_max_bytes=args.spool_max_bytes,
+        )
+        push_worker.start()
+        logger.info("push mode enabled -> %s (interval=%.1fs batch_max=%d)",
+                    args.push_url, args.push_interval, args.push_batch_max)
+    elif args.push_url or args.push_token:
+        logger.warning("push mode disabled: both GPU_AGENT_PUSH_URL and GPU_AGENT_PUSH_TOKEN must be set")
+
     srv = make_server(args.host, args.port, state)
     logger.info("llm-gpu-agent %s on %s:%d (host=%s)", __version__, args.host, args.port, args.host_label)
     try:
@@ -497,6 +559,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if push_worker is not None:
+            push_worker.stop()
+            push_worker.join(timeout=5.0)
         poller.stop()
         engines.stop()
         docker.stop()

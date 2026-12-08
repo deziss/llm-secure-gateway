@@ -1,16 +1,20 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, RefreshCw } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { Boxes, Pencil, PlugZap, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
 import { type Column, DataTable } from "@/components/ui/data-table";
+import { Select } from "@/components/ui/field";
 import { Flap, type FlapTone } from "@/components/ui/flap";
 import { Badge, EmptyState, Page, PageHeader } from "@/components/ui/page";
 import { Panel } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type Health, StatusBadge } from "@/components/ui/status";
 import { useUIContext } from "@/features/session/api";
+import { tierLabel } from "@/features/settings/logic";
 import { api } from "@/lib/api";
 import { fmtAge } from "@/lib/format";
 import { useApiMutation } from "@/lib/mutation";
@@ -62,12 +66,39 @@ export function ServersPage() {
   const names = useMemo(() => (rows ?? []).map((s) => s.name), [rows]);
   const { views, recheck } = useHealth(names);
   const [dialog, setDialog] = useState<Dialog>(null);
+  const [typeFilter, setTypeFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
 
   const circuitByName = useMemo(() => {
     const m = new Map<string, CircuitRow>();
     for (const c of circuit.data ?? []) m.set(c.name, c);
     return m;
   }, [circuit.data]);
+
+  const backendTypes = useMemo(
+    () => Array.from(new Set((rows ?? []).map((s) => s.backend_type))).sort(),
+    [rows],
+  );
+
+  const filteredRows = useMemo(
+    () =>
+      rows?.filter((s) => {
+        if (typeFilter && s.backend_type !== typeFilter) return false;
+        if (statusFilter) {
+          if (
+            statusFilter === "online" ||
+            statusFilter === "offline" ||
+            statusFilter === "checking"
+          ) {
+            if ((views[s.name]?.phase ?? "checking") !== statusFilter) return false;
+          } else if (circuitByName.get(s.name)?.state !== statusFilter) {
+            return false;
+          }
+        }
+        return true;
+      }),
+    [rows, typeFilter, statusFilter, views, circuitByName],
+  );
 
   const byName = (name?: string): ModelServer | undefined =>
     name ? rows?.find((s) => s.name === name) : undefined;
@@ -106,7 +137,7 @@ export function ServersPage() {
     (name: string) => api(`/admin/servers/${enc(name)}`, { method: "DELETE" }),
     {
       success: (_r, name) => `Server '${name}' removed`,
-      invalidate: [serversKeys.list, serversKeys.circuit],
+      invalidate: [serversKeys.list, serversKeys.circuit, ["ui-context"]],
     },
   );
 
@@ -142,7 +173,7 @@ export function ServersPage() {
     {
       id: "type",
       header: "Type and health",
-      sortValue: (s) => views[s.name]?.phase ?? "checking",
+      sortValue: (s) => `${views[s.name]?.phase ?? "checking"}-${s.backend_type}`,
       cell: (s) => (
         <div className="grid justify-items-start gap-2">
           <Badge>{serverTypeLabel(s.backend_type)}</Badge>
@@ -189,56 +220,81 @@ export function ServersPage() {
     {
       id: "actions",
       header: <span className="sr-only">Actions</span>,
+      align: "right",
       cell: (s) => (
-        <div className="flex flex-wrap justify-end gap-1">
-          {s.backend_type === "ollama" && isAdmin && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setDialog({ kind: "models", name: s.name })}
-            >
-              Manage models
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => onTest(s)}
-            loading={views[s.name]?.phase === "checking"}
-          >
-            Test connection
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => syncOne.mutate(s.name)}
-            loading={syncOne.isPending && syncOne.variables === s.name}
-          >
-            Sync models
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setDialog({ kind: "form", name: s.name })}
-          >
-            Edit
-          </Button>
-          <Button size="sm" variant="ghost" className="text-down" onClick={() => onDelete(s)}>
-            Delete
-          </Button>
-        </div>
+        <RowActions
+          actions={[
+            {
+              icon: PlugZap,
+              label: `Test ${s.name}`,
+              onClick: () => void onTest(s),
+              loading: views[s.name]?.phase === "checking",
+            },
+            {
+              icon: RefreshCw,
+              label: `Sync ${s.name} models`,
+              onClick: () => syncOne.mutate(s.name),
+              loading: syncOne.isPending && syncOne.variables === s.name,
+            },
+            {
+              icon: Boxes,
+              label: `Manage models on ${s.name}`,
+              hidden: !(s.backend_type === "ollama" && isAdmin),
+              onClick: () => setDialog({ kind: "models", name: s.name }),
+            },
+            {
+              icon: Pencil,
+              label: `Edit ${s.name}`,
+              onClick: () => setDialog({ kind: "form", name: s.name }),
+            },
+            {
+              icon: Trash2,
+              label: `Delete ${s.name}`,
+              tone: "danger",
+              onClick: () => void onDelete(s),
+            },
+          ]}
+        />
       ),
     },
   ];
 
   const listDialogServer = dialog && dialog.kind !== "form" ? byName(dialog.name) : undefined;
   const formServer = dialog?.kind === "form" ? byName(dialog.name) : undefined;
+  const maxBackends = ctx.limits?.max_backends ?? null;
+  const usedBackends = rows ? rows.length : (ctx.usage?.backends ?? 0);
+  const atServerLimit = maxBackends !== null && usedBackends >= maxBackends;
 
   return (
     <Page>
       <PageHeader
         title="Model servers"
-        description="Upstreams the gateway routes to. Health is probed on load; circuit state is the live breaker."
+        description={
+          maxBackends !== null ? (
+            <span>
+              Upstreams the gateway routes to ·{" "}
+              <span className="readout">
+                {usedBackends} of {maxBackends}
+              </span>{" "}
+              servers ({tierLabel(ctx.tier)})
+              {atServerLimit && (
+                <>
+                  {" "}
+                  ·{" "}
+                  <Link
+                    to="/settings"
+                    search={{ tab: "license" }}
+                    className="font-medium text-accent-fg underline"
+                  >
+                    Upgrade
+                  </Link>
+                </>
+              )}
+            </span>
+          ) : (
+            "Upstreams the gateway routes to. Health is probed on load; circuit state is the live breaker."
+          )
+        }
         actions={
           <>
             <Button
@@ -250,7 +306,16 @@ export function ServersPage() {
               <RefreshCw aria-hidden />
               Sync all models
             </Button>
-            <Button variant="primary" onClick={() => setDialog({ kind: "form" })}>
+            <Button
+              variant="primary"
+              disabled={atServerLimit}
+              title={
+                atServerLimit
+                  ? `Server limit reached (${maxBackends} on ${tierLabel(ctx.tier)}). Upgrade under Settings › License.`
+                  : undefined
+              }
+              onClick={() => setDialog({ kind: "form" })}
+            >
               <Plus aria-hidden />
               Add server
             </Button>
@@ -276,25 +341,61 @@ export function ServersPage() {
           ) : (
             <DataTable
               caption="Model servers"
-              rows={rows}
+              rows={filteredRows}
               columns={columns}
               rowKey={(s) => s.name}
               searchText={(s) => `${s.name} ${s.base_url} ${s.backend_type}`}
               searchLabel="Filter servers"
+              toolbar={
+                <>
+                  <Select
+                    aria-label="Filter by backend type"
+                    className="h-8 w-auto text-xs"
+                    value={typeFilter}
+                    onChange={(e) => setTypeFilter(e.target.value)}
+                  >
+                    <option value="">All types</option>
+                    {backendTypes.map((t) => (
+                      <option key={t} value={t}>
+                        {serverTypeLabel(t)}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label="Filter by status or circuit"
+                    className="h-8 w-auto text-xs"
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                  >
+                    <option value="">All statuses</option>
+                    <option value="online">Online</option>
+                    <option value="offline">Offline</option>
+                    <option value="checking">Checking</option>
+                    <option value="closed">Circuit: Closed</option>
+                    <option value="open">Circuit: Open</option>
+                    <option value="half_open">Circuit: Half-open</option>
+                    <option value="idle">Circuit: Idle</option>
+                  </Select>
+                </>
+              }
               initialSort={{ id: "name" }}
               pageSize={25}
               empty={
-                <EmptyState
-                  title="No model servers yet"
-                  action={
-                    <Button variant="primary" onClick={() => setDialog({ kind: "form" })}>
-                      Add server
-                    </Button>
-                  }
-                >
-                  Add an Ollama, vLLM or OpenAI-compatible server. Models appear here after the
-                  first sync.
-                </EmptyState>
+                typeFilter || statusFilter ? (
+                  "No servers match the selected filters."
+                ) : (
+                  <EmptyState
+                    title="No model servers yet"
+                    action={
+                      <Button variant="primary" onClick={() => setDialog({ kind: "form" })}>
+                        Add server
+                      </Button>
+                    }
+                  >
+                    Add an Ollama, vLLM or OpenAI-compatible server. Models appear here after the
+                    first sync.
+                  </EmptyState>
+                )
               }
             />
           )}

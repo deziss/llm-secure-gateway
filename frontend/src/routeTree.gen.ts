@@ -17,16 +17,23 @@ import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as AdminIndexRouteImport } from './routes/_admin/index'
 import { Route as AdminAliasesRouteImport } from './routes/_admin/aliases'
 import { Route as AdminAuditRouteImport } from './routes/_admin/audit'
+import { Route as AdminDataSourcesRouteImport } from './routes/_admin/data-sources'
 import { Route as AdminObservabilityRouteImport } from './routes/_admin/observability'
 import { Route as AdminProjectsRouteImport } from './routes/_admin/projects'
+import { Route as AdminReportsRouteImport } from './routes/_admin/reports'
 import { Route as AdminServersRouteImport } from './routes/_admin/servers'
 import { Route as AdminSettingsRouteImport } from './routes/_admin/settings'
 import { Route as AdminSpendRouteImport } from './routes/_admin/spend'
 import { Route as AdminUsersRouteImport } from './routes/_admin/users'
+import { Route as AdminObserveAlertsRouteImport } from './routes/_admin/observe/alerts'
+import { Route as AdminObserveInfrastructureRouteImport } from './routes/_admin/observe/infrastructure'
+import { Route as AdminObserveTracesRouteImport } from './routes/_admin/observe/traces'
 import { Route as AdminPlaygroundIndexRouteImport } from './routes/_admin/playground/index'
 import { Route as AdminPlaygroundChatRouteImport } from './routes/_admin/playground/chat'
 import { Route as AdminPlaygroundCompareRouteImport } from './routes/_admin/playground/compare'
 import { Route as AdminPlaygroundEmbedRouteImport } from './routes/_admin/playground/embed'
+import { Route as AdminObserveModelsIndexRouteImport } from './routes/_admin/observe/models/index'
+import { Route as AdminObserveModelsServerModelRouteImport } from './routes/_admin/observe/models/$server/$model'
 
 const AdminRoute = AdminRouteImport.update({
   id: '/_admin',
@@ -67,6 +74,11 @@ const AdminAuditRoute = AdminAuditRouteImport.update({
   path: '/audit',
   getParentRoute: () => AdminRoute,
 } as any)
+const AdminDataSourcesRoute = AdminDataSourcesRouteImport.update({
+  id: '/data-sources',
+  path: '/data-sources',
+  getParentRoute: () => AdminRoute,
+} as any)
 const AdminObservabilityRoute = AdminObservabilityRouteImport.update({
   id: '/observability',
   path: '/observability',
@@ -75,6 +87,11 @@ const AdminObservabilityRoute = AdminObservabilityRouteImport.update({
 const AdminProjectsRoute = AdminProjectsRouteImport.update({
   id: '/projects',
   path: '/projects',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminReportsRoute = AdminReportsRouteImport.update({
+  id: '/reports',
+  path: '/reports',
   getParentRoute: () => AdminRoute,
 } as any)
 const AdminServersRoute = AdminServersRouteImport.update({
@@ -97,6 +114,22 @@ const AdminUsersRoute = AdminUsersRouteImport.update({
   path: '/users',
   getParentRoute: () => AdminRoute,
 } as any)
+const AdminObserveAlertsRoute = AdminObserveAlertsRouteImport.update({
+  id: '/observe/alerts',
+  path: '/observe/alerts',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminObserveInfrastructureRoute =
+  AdminObserveInfrastructureRouteImport.update({
+    id: '/observe/infrastructure',
+    path: '/observe/infrastructure',
+    getParentRoute: () => AdminRoute,
+  } as any)
+const AdminObserveTracesRoute = AdminObserveTracesRouteImport.update({
+  id: '/observe/traces',
+  path: '/observe/traces',
+  getParentRoute: () => AdminRoute,
+} as any)
 const AdminPlaygroundIndexRoute = AdminPlaygroundIndexRouteImport.update({
   id: '/playground/',
   path: '/playground/',
@@ -117,6 +150,17 @@ const AdminPlaygroundEmbedRoute = AdminPlaygroundEmbedRouteImport.update({
   path: '/playground/embed',
   getParentRoute: () => AdminRoute,
 } as any)
+const AdminObserveModelsIndexRoute = AdminObserveModelsIndexRouteImport.update({
+  id: '/observe/models/',
+  path: '/observe/models/',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminObserveModelsServerModelRoute =
+  AdminObserveModelsServerModelRouteImport.update({
+    id: '/observe/models/$server/$model',
+    path: '/observe/models/$server/$model',
+    getParentRoute: () => AdminRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AdminIndexRoute
@@ -126,16 +170,23 @@ export interface FileRoutesByFullPath {
   '/reset-password': typeof ResetPasswordRoute
   '/aliases': typeof AdminAliasesRoute
   '/audit': typeof AdminAuditRoute
+  '/data-sources': typeof AdminDataSourcesRoute
   '/observability': typeof AdminObservabilityRoute
   '/projects': typeof AdminProjectsRoute
+  '/reports': typeof AdminReportsRoute
   '/servers': typeof AdminServersRoute
   '/settings': typeof AdminSettingsRoute
   '/spend': typeof AdminSpendRoute
   '/users': typeof AdminUsersRoute
+  '/observe/alerts': typeof AdminObserveAlertsRoute
+  '/observe/infrastructure': typeof AdminObserveInfrastructureRoute
+  '/observe/traces': typeof AdminObserveTracesRoute
   '/playground/chat': typeof AdminPlaygroundChatRoute
   '/playground/compare': typeof AdminPlaygroundCompareRoute
   '/playground/embed': typeof AdminPlaygroundEmbedRoute
   '/playground/': typeof AdminPlaygroundIndexRoute
+  '/observe/models/': typeof AdminObserveModelsIndexRoute
+  '/observe/models/$server/$model': typeof AdminObserveModelsServerModelRoute
 }
 export interface FileRoutesByTo {
   '/forgot-password': typeof ForgotPasswordRoute
@@ -144,17 +195,24 @@ export interface FileRoutesByTo {
   '/reset-password': typeof ResetPasswordRoute
   '/aliases': typeof AdminAliasesRoute
   '/audit': typeof AdminAuditRoute
+  '/data-sources': typeof AdminDataSourcesRoute
   '/observability': typeof AdminObservabilityRoute
   '/projects': typeof AdminProjectsRoute
+  '/reports': typeof AdminReportsRoute
   '/servers': typeof AdminServersRoute
   '/settings': typeof AdminSettingsRoute
   '/spend': typeof AdminSpendRoute
   '/users': typeof AdminUsersRoute
   '/': typeof AdminIndexRoute
+  '/observe/alerts': typeof AdminObserveAlertsRoute
+  '/observe/infrastructure': typeof AdminObserveInfrastructureRoute
+  '/observe/traces': typeof AdminObserveTracesRoute
   '/playground/chat': typeof AdminPlaygroundChatRoute
   '/playground/compare': typeof AdminPlaygroundCompareRoute
   '/playground/embed': typeof AdminPlaygroundEmbedRoute
   '/playground': typeof AdminPlaygroundIndexRoute
+  '/observe/models': typeof AdminObserveModelsIndexRoute
+  '/observe/models/$server/$model': typeof AdminObserveModelsServerModelRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -165,17 +223,24 @@ export interface FileRoutesById {
   '/reset-password': typeof ResetPasswordRoute
   '/_admin/aliases': typeof AdminAliasesRoute
   '/_admin/audit': typeof AdminAuditRoute
+  '/_admin/data-sources': typeof AdminDataSourcesRoute
   '/_admin/observability': typeof AdminObservabilityRoute
   '/_admin/projects': typeof AdminProjectsRoute
+  '/_admin/reports': typeof AdminReportsRoute
   '/_admin/servers': typeof AdminServersRoute
   '/_admin/settings': typeof AdminSettingsRoute
   '/_admin/spend': typeof AdminSpendRoute
   '/_admin/users': typeof AdminUsersRoute
   '/_admin/': typeof AdminIndexRoute
+  '/_admin/observe/alerts': typeof AdminObserveAlertsRoute
+  '/_admin/observe/infrastructure': typeof AdminObserveInfrastructureRoute
+  '/_admin/observe/traces': typeof AdminObserveTracesRoute
   '/_admin/playground/chat': typeof AdminPlaygroundChatRoute
   '/_admin/playground/compare': typeof AdminPlaygroundCompareRoute
   '/_admin/playground/embed': typeof AdminPlaygroundEmbedRoute
   '/_admin/playground/': typeof AdminPlaygroundIndexRoute
+  '/_admin/observe/models/': typeof AdminObserveModelsIndexRoute
+  '/_admin/observe/models/$server/$model': typeof AdminObserveModelsServerModelRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -187,16 +252,23 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/aliases'
     | '/audit'
+    | '/data-sources'
     | '/observability'
     | '/projects'
+    | '/reports'
     | '/servers'
     | '/settings'
     | '/spend'
     | '/users'
+    | '/observe/alerts'
+    | '/observe/infrastructure'
+    | '/observe/traces'
     | '/playground/chat'
     | '/playground/compare'
     | '/playground/embed'
     | '/playground/'
+    | '/observe/models/'
+    | '/observe/models/$server/$model'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/forgot-password'
@@ -205,17 +277,24 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/aliases'
     | '/audit'
+    | '/data-sources'
     | '/observability'
     | '/projects'
+    | '/reports'
     | '/servers'
     | '/settings'
     | '/spend'
     | '/users'
     | '/'
+    | '/observe/alerts'
+    | '/observe/infrastructure'
+    | '/observe/traces'
     | '/playground/chat'
     | '/playground/compare'
     | '/playground/embed'
     | '/playground'
+    | '/observe/models'
+    | '/observe/models/$server/$model'
   id:
     | '__root__'
     | '/_admin'
@@ -225,17 +304,24 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/_admin/aliases'
     | '/_admin/audit'
+    | '/_admin/data-sources'
     | '/_admin/observability'
     | '/_admin/projects'
+    | '/_admin/reports'
     | '/_admin/servers'
     | '/_admin/settings'
     | '/_admin/spend'
     | '/_admin/users'
     | '/_admin/'
+    | '/_admin/observe/alerts'
+    | '/_admin/observe/infrastructure'
+    | '/_admin/observe/traces'
     | '/_admin/playground/chat'
     | '/_admin/playground/compare'
     | '/_admin/playground/embed'
     | '/_admin/playground/'
+    | '/_admin/observe/models/'
+    | '/_admin/observe/models/$server/$model'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -304,6 +390,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminAuditRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/_admin/data-sources': {
+      id: '/_admin/data-sources'
+      path: '/data-sources'
+      fullPath: '/data-sources'
+      preLoaderRoute: typeof AdminDataSourcesRouteImport
+      parentRoute: typeof AdminRoute
+    }
     '/_admin/observability': {
       id: '/_admin/observability'
       path: '/observability'
@@ -316,6 +409,13 @@ declare module '@tanstack/react-router' {
       path: '/projects'
       fullPath: '/projects'
       preLoaderRoute: typeof AdminProjectsRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/reports': {
+      id: '/_admin/reports'
+      path: '/reports'
+      fullPath: '/reports'
+      preLoaderRoute: typeof AdminReportsRouteImport
       parentRoute: typeof AdminRoute
     }
     '/_admin/servers': {
@@ -346,6 +446,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminUsersRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/_admin/observe/alerts': {
+      id: '/_admin/observe/alerts'
+      path: '/observe/alerts'
+      fullPath: '/observe/alerts'
+      preLoaderRoute: typeof AdminObserveAlertsRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/observe/infrastructure': {
+      id: '/_admin/observe/infrastructure'
+      path: '/observe/infrastructure'
+      fullPath: '/observe/infrastructure'
+      preLoaderRoute: typeof AdminObserveInfrastructureRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/observe/traces': {
+      id: '/_admin/observe/traces'
+      path: '/observe/traces'
+      fullPath: '/observe/traces'
+      preLoaderRoute: typeof AdminObserveTracesRouteImport
+      parentRoute: typeof AdminRoute
+    }
     '/_admin/playground/': {
       id: '/_admin/playground/'
       path: '/playground'
@@ -374,39 +495,67 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminPlaygroundEmbedRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/_admin/observe/models/': {
+      id: '/_admin/observe/models/'
+      path: '/observe/models'
+      fullPath: '/observe/models/'
+      preLoaderRoute: typeof AdminObserveModelsIndexRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/observe/models/$server/$model': {
+      id: '/_admin/observe/models/$server/$model'
+      path: '/observe/models/$server/$model'
+      fullPath: '/observe/models/$server/$model'
+      preLoaderRoute: typeof AdminObserveModelsServerModelRouteImport
+      parentRoute: typeof AdminRoute
+    }
   }
 }
 
 interface AdminRouteChildren {
   AdminAliasesRoute: typeof AdminAliasesRoute
   AdminAuditRoute: typeof AdminAuditRoute
+  AdminDataSourcesRoute: typeof AdminDataSourcesRoute
   AdminObservabilityRoute: typeof AdminObservabilityRoute
   AdminProjectsRoute: typeof AdminProjectsRoute
+  AdminReportsRoute: typeof AdminReportsRoute
   AdminServersRoute: typeof AdminServersRoute
   AdminSettingsRoute: typeof AdminSettingsRoute
   AdminSpendRoute: typeof AdminSpendRoute
   AdminUsersRoute: typeof AdminUsersRoute
   AdminIndexRoute: typeof AdminIndexRoute
+  AdminObserveAlertsRoute: typeof AdminObserveAlertsRoute
+  AdminObserveInfrastructureRoute: typeof AdminObserveInfrastructureRoute
+  AdminObserveTracesRoute: typeof AdminObserveTracesRoute
   AdminPlaygroundChatRoute: typeof AdminPlaygroundChatRoute
   AdminPlaygroundCompareRoute: typeof AdminPlaygroundCompareRoute
   AdminPlaygroundEmbedRoute: typeof AdminPlaygroundEmbedRoute
   AdminPlaygroundIndexRoute: typeof AdminPlaygroundIndexRoute
+  AdminObserveModelsIndexRoute: typeof AdminObserveModelsIndexRoute
+  AdminObserveModelsServerModelRoute: typeof AdminObserveModelsServerModelRoute
 }
 
 const AdminRouteChildren: AdminRouteChildren = {
   AdminAliasesRoute: AdminAliasesRoute,
   AdminAuditRoute: AdminAuditRoute,
+  AdminDataSourcesRoute: AdminDataSourcesRoute,
   AdminObservabilityRoute: AdminObservabilityRoute,
   AdminProjectsRoute: AdminProjectsRoute,
+  AdminReportsRoute: AdminReportsRoute,
   AdminServersRoute: AdminServersRoute,
   AdminSettingsRoute: AdminSettingsRoute,
   AdminSpendRoute: AdminSpendRoute,
   AdminUsersRoute: AdminUsersRoute,
   AdminIndexRoute: AdminIndexRoute,
+  AdminObserveAlertsRoute: AdminObserveAlertsRoute,
+  AdminObserveInfrastructureRoute: AdminObserveInfrastructureRoute,
+  AdminObserveTracesRoute: AdminObserveTracesRoute,
   AdminPlaygroundChatRoute: AdminPlaygroundChatRoute,
   AdminPlaygroundCompareRoute: AdminPlaygroundCompareRoute,
   AdminPlaygroundEmbedRoute: AdminPlaygroundEmbedRoute,
   AdminPlaygroundIndexRoute: AdminPlaygroundIndexRoute,
+  AdminObserveModelsIndexRoute: AdminObserveModelsIndexRoute,
+  AdminObserveModelsServerModelRoute: AdminObserveModelsServerModelRoute,
 }
 
 const AdminRouteWithChildren = AdminRoute._addFileChildren(AdminRouteChildren)

@@ -1,12 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { KeyRound, Plus, X } from "lucide-react";
+import { Ban, KeyRound, Plus } from "lucide-react";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
 import { CopyButton } from "@/components/ui/copy-button";
 import { type Column, DataTable } from "@/components/ui/data-table";
+import { Select } from "@/components/ui/field";
 import { EmptyState } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusBadge } from "@/components/ui/status";
 import { hasCap, type UIContext } from "@/features/session/api";
@@ -51,6 +54,17 @@ function InvitesPanel({ enabled }: { enabled: boolean }) {
   const confirm = useConfirm();
   // Listing is open to managers; minting and revoking need the invites capability.
   const invites = useQuery(invitesQuery);
+  const [statusFilter, setStatusFilter] = useState("");
+
+  const filteredInvites = useMemo(
+    () =>
+      invites.data?.filter((i) => {
+        if (statusFilter === "available" && i.is_used) return false;
+        if (statusFilter === "exhausted" && !i.is_used) return false;
+        return true;
+      }),
+    [invites.data, statusFilter],
+  );
   const mint = useApiMutation(() => api<Invite>("/invites", { method: "POST" }), {
     success: "Invite token created",
     invalidate: [settingsKeys.invites],
@@ -118,17 +132,17 @@ function InvitesPanel({ enabled }: { enabled: boolean }) {
       header: <span className="sr-only">Actions</span>,
       align: "right",
       cell: (i) => (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="text-down"
-          aria-label={`Revoke invite ${i.code}`}
-          onClick={() => onRevoke(i)}
-          disabled={!enabled}
-        >
-          <X aria-hidden />
-          Revoke
-        </Button>
+        <RowActions
+          actions={[
+            {
+              icon: Ban,
+              label: `Revoke invite ${i.code}`,
+              tone: "danger",
+              disabled: !enabled,
+              onClick: () => void onRevoke(i),
+            },
+          ]}
+        />
       ),
     },
   ];
@@ -172,16 +186,34 @@ function InvitesPanel({ enabled }: { enabled: boolean }) {
       ) : (
         <DataTable
           caption="Invite tokens"
-          rows={invites.data}
+          rows={filteredInvites}
           columns={columns}
           rowKey={(i) => i.code}
+          searchText={(i) => `${i.code} ${i.created_by ?? ""} ${i.used_by ?? ""}`}
+          searchLabel="Filter invites"
+          toolbar={
+            <Select
+              aria-label="Filter invites by status"
+              className="h-8 w-auto text-xs"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+            >
+              <option value="">All statuses</option>
+              <option value="available">Available</option>
+              <option value="exhausted">Exhausted</option>
+            </Select>
+          }
           initialSort={{ id: "issued", desc: true }}
           empty={
-            <EmptyState title="No invite tokens yet">
-              {enabled
-                ? "Generate a token, then share it with one person. It works once."
-                : "Tokens you generate appear here once invites are enabled on this plan."}
-            </EmptyState>
+            statusFilter ? (
+              "No invite tokens match the selected status."
+            ) : (
+              <EmptyState title="No invite tokens yet">
+                {enabled
+                  ? "Generate a token, then share it with one person. It works once."
+                  : "Tokens you generate appear here once invites are enabled on this plan."}
+              </EmptyState>
+            )
           }
         />
       )}

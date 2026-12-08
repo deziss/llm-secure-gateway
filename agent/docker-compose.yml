@@ -22,6 +22,7 @@ services:
     environment:
       GPU_AGENT_TOKEN: ${GPU_AGENT_TOKEN:?set GPU_AGENT_TOKEN}
       GPU_AGENT_PORT: "9835"
+      GPU_AGENT_WATCH_PORTS: "${GPU_AGENT_WATCH_PORTS:-}"
     # NVIDIA: expose all GPUs through the nvidia container runtime.
     deploy:
       resources:

@@ -102,7 +102,13 @@ OBSERVABILITY_MAX_CONTENT_CHARS = _bounded_int("OBSERVABILITY_MAX_CONTENT_CHARS"
 # Retention windows (days). 0 = keep forever (never purged by the cleanup job).
 RETENTION_DAYS_AUDIT = _bounded_int("RETENTION_DAYS_AUDIT", 0, 0, 3650)            # audit_log
 RETENTION_DAYS_TRACES = _bounded_int("RETENTION_DAYS_TRACES", 90, 0, 3650)         # agent_runs/steps
-RETENTION_DAYS_SPEND_METRICS = _bounded_int("RETENTION_DAYS_SPEND_METRICS", 0, 0, 3650)  # spend_records/rollups
+RETENTION_DAYS_SPEND_METRICS = _bounded_int("RETENTION_DAYS_SPEND_METRICS", 0, 0, 3650)  # spend_records
+# Tiered observability retention windows (days).
+OBS_RETENTION_1M_DAYS = _bounded_int("OBS_RETENTION_1M_DAYS", 7, 0, 3650)          # model_telemetry_rollups (1m)
+OBS_RETENTION_1H_DAYS = _bounded_int("OBS_RETENTION_1H_DAYS", 90, 0, 3650)         # model_telemetry_1h, gpu/node 1h
+OBS_RETENTION_1D_DAYS = _bounded_int("OBS_RETENTION_1D_DAYS", 400, 0, 3650)        # model_telemetry_1d
+OBS_RETENTION_GPU_1M_DAYS = _bounded_int("OBS_RETENTION_GPU_1M_DAYS", 3, 0, 3650)  # gpu_metrics_1m, node_metrics_1m
+OBS_RETENTION_INCIDENTS_DAYS = _bounded_int("OBS_RETENTION_INCIDENTS_DAYS", 90, 0, 3650)  # resolved alert_incidents
 # How often the background retention job runs (seconds, minimum 1h).
 RETENTION_INTERVAL_SECONDS = _bounded_int("RETENTION_INTERVAL_SECONDS", 21600, 3600, 604800)
 

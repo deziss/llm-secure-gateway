@@ -5,11 +5,20 @@ import {
   Database,
   KeyRound,
   Radio,
+  Search,
   ServerCog,
   ShieldCheck,
   Trophy,
   Wallet,
 } from "lucide-react";
+import { useMemo, useState } from "react";
+import {
+  compareSortValues,
+  SortableTh,
+  type SortState,
+  toggleSort,
+} from "@/components/ui/data-table";
+import { Input } from "@/components/ui/input";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type Health, StatusBadge } from "@/components/ui/status";
@@ -181,6 +190,38 @@ export function AttentionPanel({ overview }: { overview: Overview }) {
 
 // ── Edge connectivity ────────────────────────────────────────────────────
 export function EdgePanel({ ips }: { ips?: ActiveIp[] }) {
+  const [q, setQ] = useState("");
+  const [sort, setSort] = useState<SortState>(null);
+
+  const needle = q.trim().toLowerCase();
+  const shown = useMemo(() => {
+    const base = ips ?? [];
+    const filtered = needle
+      ? base.filter((ip) =>
+          [ip.ip_display, ip.real_ip ?? "", ip.client_tool ?? "", ...ip.models]
+            .join(" ")
+            .toLowerCase()
+            .includes(needle),
+        )
+      : base;
+    if (!sort) return filtered;
+    const val = (ip: ActiveIp): string | number => {
+      switch (sort.id) {
+        case "origin":
+          return ip.ip_display;
+        case "last_seen":
+          return ip.last_seen_seconds_ago;
+        case "requests":
+          return ip.request_count;
+        default:
+          return ip.ip_display;
+      }
+    };
+    return [...filtered].sort(
+      (a, b) => compareSortValues(val(a), val(b), sort.desc) || a.ip.localeCompare(b.ip),
+    );
+  }, [ips, needle, sort]);
+
   return (
     <Panel>
       <PanelHeader
@@ -195,40 +236,91 @@ export function EdgePanel({ ips }: { ips?: ActiveIp[] }) {
           No client has called the gateway in the last 5 minutes.
         </p>
       ) : (
-        <div className="max-h-72 overflow-auto border-t border-hairline">
-          <table className="w-full text-sm">
-            <thead className="sticky top-0 bg-raised text-left text-caption text-ink-muted">
-              <tr>
-                <th className="px-5 py-2 font-medium">Origin</th>
-                <th className="px-3 py-2 font-medium">Last activity</th>
-                <th className="px-5 py-2 text-right font-medium">Requests</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-hairline">
-              {ips.map((ip) => (
-                <tr key={ip.ip}>
-                  <td className="px-5 py-2.5">
-                    <p
-                      className="font-mono text-accent-fg"
-                      title={ip.real_ip ? `Forwarded via ${ip.ip} (X-Forwarded-For)` : undefined}
-                    >
-                      {ip.ip_display}
-                    </p>
-                    <p className="truncate text-caption text-ink-muted">
-                      {[ip.client_tool, ip.models.slice(0, 2).join(", ")]
-                        .filter(Boolean)
-                        .join(" · ") || "—"}
-                    </p>
-                  </td>
-                  <td className="num px-3 py-2.5 text-ink-muted">
-                    {ip.last_seen_seconds_ago}s ago
-                  </td>
-                  <td className="num px-5 py-2.5 text-right">{fmtNumber(ip.request_count)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <>
+          <div className="flex items-center justify-between gap-2 border-t border-hairline px-5 py-2">
+            <div className="relative w-full max-w-xs">
+              <Search
+                aria-hidden
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-faint"
+              />
+              <Input
+                type="search"
+                aria-label="Filter edge origins"
+                placeholder="Filter IP, client, or model…"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                className="h-8 pl-8 text-xs"
+              />
+            </div>
+            {needle && (
+              <span className="text-caption text-ink-muted">
+                <span className="readout">{shown.length}</span> of{" "}
+                <span className="readout">{ips.length}</span>
+              </span>
+            )}
+          </div>
+          {shown.length === 0 ? (
+            <p className="border-t border-hairline px-5 py-6 text-center text-sm text-ink-muted">
+              Nothing matches “{q.trim()}”.
+            </p>
+          ) : (
+            <div className="max-h-72 overflow-auto border-t border-hairline">
+              <table className="w-full text-sm">
+                <thead className="sticky top-0 bg-raised text-left text-caption text-ink-muted">
+                  <tr>
+                    <SortableTh
+                      id="origin"
+                      header="Origin"
+                      sort={sort}
+                      onSort={(id) => setSort((prev) => toggleSort(prev, id))}
+                      className="h-9 px-5 py-2 font-medium"
+                    />
+                    <SortableTh
+                      id="last_seen"
+                      header="Last activity"
+                      sort={sort}
+                      onSort={(id) => setSort((prev) => toggleSort(prev, id))}
+                      className="h-9 px-3 py-2 font-medium"
+                    />
+                    <SortableTh
+                      id="requests"
+                      header="Requests"
+                      sort={sort}
+                      onSort={(id) => setSort((prev) => toggleSort(prev, id))}
+                      align="right"
+                      className="h-9 px-5 py-2 font-medium"
+                    />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-hairline">
+                  {shown.map((ip) => (
+                    <tr key={ip.ip}>
+                      <td className="px-5 py-2.5">
+                        <p
+                          className="font-mono text-accent-fg"
+                          title={
+                            ip.real_ip ? `Forwarded via ${ip.ip} (X-Forwarded-For)` : undefined
+                          }
+                        >
+                          {ip.ip_display}
+                        </p>
+                        <p className="truncate text-caption text-ink-muted">
+                          {[ip.client_tool, ip.models.slice(0, 2).join(", ")]
+                            .filter(Boolean)
+                            .join(" · ") || "—"}
+                        </p>
+                      </td>
+                      <td className="num px-3 py-2.5 text-ink-muted">
+                        {ip.last_seen_seconds_ago}s ago
+                      </td>
+                      <td className="num px-5 py-2.5 text-right">{fmtNumber(ip.request_count)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
     </Panel>
   );
@@ -286,7 +378,7 @@ export function SecurityPanel({ security }: { security?: Overview["security"] })
       ) : !security.audit_enabled ? (
         <p className="px-5 pb-5 text-sm text-ink-muted">
           Audit logging is off. Turn on <span className="font-mono">ENABLE_AUDIT_DB</span> in{" "}
-          <a className="text-accent-fg underline" href="/app/settings?tab=compliance">
+          <a className="text-accent-fg underline" href="/settings?tab=compliance">
             Settings › Compliance
           </a>{" "}
           to record denials.

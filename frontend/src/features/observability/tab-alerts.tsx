@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Pencil, PlugZap, Plus, Power, RefreshCw, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { type Column, DataTable } from "@/components/ui/data-table";
@@ -7,6 +7,7 @@ import { Field, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { StatusBadge } from "@/components/ui/status";
 import { api } from "@/lib/api";
 import { fmtAge, parseUtc } from "@/lib/format";
@@ -26,11 +27,17 @@ import type { AlertRule, Incident, PortHost, PortReport } from "./types";
 
 const when = (iso: string | null) => (iso ? (parseUtc(iso)?.toLocaleString() ?? "—") : "—");
 
-function duration(i: Incident) {
+function durSortValue(i: Incident): number | null {
   const start = parseUtc(i.started_at)?.getTime();
   const end = i.resolved_at ? parseUtc(i.resolved_at)?.getTime() : Date.now();
-  if (!start || !end) return "—";
-  const s = Math.max(0, Math.round((end - start) / 1000));
+  if (!start || !end) return null;
+  return Math.max(0, end - start);
+}
+
+function duration(i: Incident) {
+  const ms = durSortValue(i);
+  if (ms == null) return "—";
+  const s = Math.round(ms / 1000);
   return s < 120 ? `${s}s` : s < 7200 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`;
 }
 
@@ -43,6 +50,9 @@ export function AlertsTab() {
   const ruleActions = useRuleActions();
   const [editing, setEditing] = useState<AlertRule | "new" | null>(null);
   const [severity, setSeverity] = useState("all");
+  const [resolvedSeverity, setResolvedSeverity] = useState("all");
+  const [ruleSeverity, setRuleSeverity] = useState("all");
+  const [ruleState, setRuleState] = useState<"all" | "enabled" | "disabled">("all");
   const ack = useApiMutation(
     (id: number) => api(`/admin/alerts/incidents/${id}/ack`, { method: "POST", body: {} }),
     {
@@ -59,6 +69,22 @@ export function AlertsTab() {
         (firing.data ?? []).filter((i) => severity === "all" || i.severity === severity),
       ),
     [firing.data, severity],
+  );
+
+  const resolvedRows = useMemo(
+    () =>
+      resolved.data?.filter((i) => resolvedSeverity === "all" || i.severity === resolvedSeverity),
+    [resolved.data, resolvedSeverity],
+  );
+
+  const filteredRules = useMemo(
+    () =>
+      rules.data?.filter(
+        (r) =>
+          (ruleSeverity === "all" || r.severity === ruleSeverity) &&
+          (ruleState === "all" || (ruleState === "enabled" ? r.enabled : !r.enabled)),
+      ),
+    [rules.data, ruleSeverity, ruleState],
   );
 
   const incidentCols = (acked: boolean): Column<Incident>[] => [
@@ -83,17 +109,20 @@ export function AlertsTab() {
       id: "target",
       header: "Target",
       className: "hidden md:table-cell",
+      sortValue: (i) => i.target ?? "",
       cell: (i) => <span className="readout">{i.target ?? "—"}</span>,
     },
     {
       id: "value",
       header: "Value",
       align: "right",
+      sortValue: (i) => i.value,
       cell: (i) => <span className="readout">{i.value ?? "—"}</span>,
     },
     {
       id: "started",
       header: acked ? "Resolved" : "Started",
+      sortValue: (i) => (acked ? i.resolved_at : i.started_at) ?? "",
       cell: (i) => (
         <span className="text-caption">{acked ? when(i.resolved_at) : when(i.started_at)}</span>
       ),
@@ -102,6 +131,7 @@ export function AlertsTab() {
       id: "dur",
       header: "Duration",
       align: "right",
+      sortValue: durSortValue,
       cell: (i) => <span className="readout">{duration(i)}</span>,
     },
     ...(acked
@@ -111,6 +141,7 @@ export function AlertsTab() {
             id: "ack",
             header: "Ack",
             align: "right" as const,
+            sortValue: (i: Incident) => i.ack_by ?? (i.ack_at ? "1" : ""),
             cell: (i: Incident) =>
               i.ack_by ? (
                 <span className="text-caption text-ink-muted">by {i.ack_by}</span>
@@ -144,11 +175,13 @@ export function AlertsTab() {
       id: "metric",
       header: "Metric",
       className: "hidden md:table-cell",
+      sortValue: (r) => r.metric,
       cell: (r) => <span className="readout">{r.metric}</span>,
     },
     {
       id: "cond",
       header: "Condition",
+      sortValue: (r) => r.threshold,
       cell: (r) => (
         <span className="readout">
           {r.comparator} {r.threshold}
@@ -159,6 +192,7 @@ export function AlertsTab() {
     {
       id: "sev",
       header: "Severity",
+      sortValue: (r) => r.severity,
       cell: (r) => (
         <StatusBadge health={severityHealth(String(r.severity))} label={String(r.severity)} />
       ),
@@ -167,11 +201,13 @@ export function AlertsTab() {
       id: "channels",
       header: "Channels",
       className: "hidden lg:table-cell",
+      sortValue: (r) => r.channels.join(", "),
       cell: (r) => r.channels.join(", ") || "—",
     },
     {
       id: "enabled",
       header: "State",
+      sortValue: (r) => (r.enabled ? 1 : 0),
       cell: (r) => (
         <StatusBadge health={r.enabled ? "ok" : "idle"} label={r.enabled ? "Enabled" : "Off"} />
       ),
@@ -223,6 +259,10 @@ export function AlertsTab() {
           columns={incidentCols(false)}
           rowKey={(i) => String(i.id)}
           loading={firing.isLoading}
+          searchText={(i) =>
+            `${i.rule_name} ${i.summary ?? ""} ${i.metric} ${i.target ?? ""} ${i.severity}`
+          }
+          searchLabel="Filter active incidents…"
           empty={
             <EmptyState title="Nothing is firing">
               Alerts appear here when a rule's threshold is crossed.
@@ -238,10 +278,27 @@ export function AlertsTab() {
         />
         <DataTable<Incident>
           caption="Recently resolved incidents"
-          rows={resolved.data}
+          rows={resolvedRows}
           columns={incidentCols(true)}
           rowKey={(i) => String(i.id)}
           loading={resolved.isLoading}
+          searchText={(i) =>
+            `${i.rule_name} ${i.summary ?? ""} ${i.metric} ${i.target ?? ""} ${i.severity}`
+          }
+          searchLabel="Filter resolved incidents…"
+          toolbar={
+            <Select
+              aria-label="Resolved severity"
+              className="w-36"
+              value={resolvedSeverity}
+              onChange={(e) => setResolvedSeverity(e.target.value)}
+            >
+              <option value="all">All severities</option>
+              <option value="critical">Critical</option>
+              <option value="warning">Warning</option>
+              <option value="info">Info</option>
+            </Select>
+          }
           empty={
             <EmptyState title="No resolved incidents">
               Resolved incidents are kept here for review.
@@ -265,7 +322,7 @@ export function AlertsTab() {
         </div>
         <DataTable<AlertRule>
           caption="Alert rules"
-          rows={rules.data}
+          rows={filteredRules}
           columns={[
             ...ruleCols,
             {
@@ -273,47 +330,66 @@ export function AlertsTab() {
               header: <span className="sr-only">Actions</span>,
               align: "right",
               cell: (r) => (
-                <div className="flex flex-wrap justify-end gap-1">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => ruleActions.test.mutate(r.id)}
-                    loading={ruleActions.test.isPending && ruleActions.test.variables === r.id}
-                  >
-                    Test
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => ruleActions.toggle.mutate({ id: r.id, enabled: !r.enabled })}
-                  >
-                    {r.enabled ? "Turn off" : "Turn on"}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Edit ${r.name}`}
-                    onClick={() => setEditing(r)}
-                  >
-                    <Pencil className="size-4" aria-hidden />
-                  </Button>
-                  {r.custom && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`Delete ${r.name}`}
-                      onClick={() => void ruleActions.removeWithConfirm(r)}
-                    >
-                      <Trash2 className="size-4" aria-hidden />
-                    </Button>
-                  )}
-                </div>
+                <RowActions
+                  actions={[
+                    {
+                      icon: PlugZap,
+                      label: `Test ${r.name}`,
+                      loading: ruleActions.test.isPending && ruleActions.test.variables === r.id,
+                      onClick: () => ruleActions.test.mutate(r.id),
+                    },
+                    {
+                      icon: Power,
+                      label: r.enabled ? `Turn off ${r.name}` : `Turn on ${r.name}`,
+                      tone: "accent",
+                      onClick: () => ruleActions.toggle.mutate({ id: r.id, enabled: !r.enabled }),
+                    },
+                    {
+                      icon: Pencil,
+                      label: `Edit ${r.name}`,
+                      onClick: () => setEditing(r),
+                    },
+                    {
+                      icon: Trash2,
+                      label: `Delete ${r.name}`,
+                      tone: "danger",
+                      hidden: !r.custom,
+                      onClick: () => void ruleActions.removeWithConfirm(r),
+                    },
+                  ]}
+                />
               ),
             },
           ]}
           rowKey={(r) => r.id}
           loading={rules.isLoading}
-          searchText={(r) => `${r.name} ${r.metric}`}
+          searchText={(r) => `${r.name} ${r.description} ${r.metric} ${r.channels.join(" ")}`}
+          searchLabel="Filter rules…"
+          toolbar={
+            <>
+              <Select
+                aria-label="Rule severity"
+                className="w-36"
+                value={ruleSeverity}
+                onChange={(e) => setRuleSeverity(e.target.value)}
+              >
+                <option value="all">All severities</option>
+                <option value="critical">Critical</option>
+                <option value="warning">Warning</option>
+                <option value="info">Info</option>
+              </Select>
+              <Select
+                aria-label="Rule state"
+                className="w-32"
+                value={ruleState}
+                onChange={(e) => setRuleState(e.target.value as "all" | "enabled" | "disabled")}
+              >
+                <option value="all">All states</option>
+                <option value="enabled">Enabled</option>
+                <option value="disabled">Disabled</option>
+              </Select>
+            </>
+          }
           empty={
             <EmptyState title="No rules yet">Create a rule, or import a rules file.</EmptyState>
           }

@@ -7,7 +7,7 @@ import type { Spend, Traffic } from "./api";
 const ts = (iso: string) => (parseUtc(iso)?.getTime() ?? 0) / 1000;
 
 /** Requests as bars (left axis) and p90 TTFT as a line (right axis). */
-export function TelemetryChart({ traffic }: { traffic: Traffic }) {
+export function TelemetryChart({ traffic, height = 240 }: { traffic: Traffic; height?: number }) {
   const data = useMemo<AlignedData>(
     () => [
       traffic.hourly.map((b) => ts(b.timestamp)),
@@ -20,7 +20,7 @@ export function TelemetryChart({ traffic }: { traffic: Traffic }) {
   return (
     <UPlotChart
       data={data}
-      height={240}
+      height={height}
       label={`Requests, errors and p90 time to first token over the last ${traffic.range}`}
       build={() => ({
         legend: { show: true, live: true },
@@ -69,7 +69,13 @@ export function TelemetryChart({ traffic }: { traffic: Traffic }) {
   );
 }
 
-export function LiveTrafficChart({ points }: { points: { label: string; count: number }[] }) {
+export function LiveTrafficChart({
+  points,
+  height = 180,
+}: {
+  points: { label: string; count: number }[];
+  height?: number;
+}) {
   const data = useMemo<AlignedData>(
     () => [points.map((_, i) => i), points.map((p) => p.count)],
     [points],
@@ -77,7 +83,7 @@ export function LiveTrafficChart({ points }: { points: { label: string; count: n
   return (
     <UPlotChart
       data={data}
-      height={180}
+      height={height}
       label={`Requests per minute, last 15 minutes. Latest: ${points.at(-1)?.count ?? 0}`}
       build={() => ({
         legend: { show: false },

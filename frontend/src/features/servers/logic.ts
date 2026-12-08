@@ -111,6 +111,7 @@ export function toCreatePayload(v: ServerFormValues) {
  */
 export function toUpdatePayload(v: ServerFormValues) {
   const body: Record<string, unknown> = {
+    backend_type: v.backendType,
     base_url: normalizeBaseUrl(v.baseUrl),
     translation_mode: v.translationMode,
     normalize_thinking: v.normalizeThinking,

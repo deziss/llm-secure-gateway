@@ -24,24 +24,28 @@ function Tile({
   return (
     <div
       className={cn(
-        "min-w-0 border-t-4 border-hairline bg-raised px-4 py-4",
+        "grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t-4 border-hairline bg-raised px-4 py-3",
         tone === "down" && "border-down",
         tone === "warn" && "border-warn",
       )}
     >
-      <dt className="sign truncate text-ink-muted">{label}</dt>
+      <dt className="sign col-start-1 row-start-1 truncate text-ink-muted" title={label}>
+        {label}
+      </dt>
       <dd
         className={cn(
-          "readout mt-2 text-[1.625rem] leading-tight font-bold text-ink",
+          "readout col-start-2 row-span-2 row-start-1 self-center text-right text-2xl leading-tight font-bold whitespace-nowrap text-ink",
           tone === "down" && "text-down",
         )}
       >
         {value}
         {unit && (
-          <span className="ml-1 font-sans text-base font-semibold text-ink-muted">{unit}</span>
+          <span className="ml-1 font-sans text-sm font-semibold text-ink-muted">{unit}</span>
         )}
       </dd>
-      {sub && <dd className="mt-1 truncate text-caption text-ink-muted">{sub}</dd>}
+      {sub && (
+        <dd className="col-start-1 row-start-2 truncate text-caption text-ink-muted">{sub}</dd>
+      )}
     </div>
   );
 }
@@ -75,15 +79,20 @@ export function KpiBand({
   metrics?: SystemMetrics;
   liveClients?: number;
 }) {
-  const grid = "grid grid-cols-2 gap-2 sm:grid-cols-4";
+  const grid = "grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4";
   if (!overview) {
     return (
       <div className={grid}>
-        {Array.from({ length: 8 }, (_, i) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: static placeholders
-          <div key={i} className="border-t-4 border-hairline bg-raised px-4 py-4">
-            <Skeleton className="h-3 w-24" />
-            <Skeleton className="mt-3 h-7 w-20" />
+        {["req", "err", "ttft", "spend", "tok", "clients", "srv", "mod"].map((k) => (
+          <div
+            key={k}
+            className="flex items-center justify-between gap-3 border-t-4 border-hairline bg-raised px-4 py-3"
+          >
+            <div className="space-y-2">
+              <Skeleton className="h-3 w-24" />
+              <Skeleton className="h-3 w-28" />
+            </div>
+            <Skeleton className="h-7 w-16 shrink-0" />
           </div>
         ))}
       </div>
@@ -126,9 +135,9 @@ export function KpiBand({
         label="p90 first token"
         value={h.ttft_p90_ms == null ? "—" : fmtNumber(Math.round(h.ttft_p90_ms))}
         unit={h.ttft_p90_ms == null ? undefined : "ms"}
-        sub={`p50 ${h.ttft_p50_ms == null ? "—" : `${Math.round(h.ttft_p50_ms)} ms`} · avg ${
-          h.avg_ttft_ms == null ? "—" : `${Math.round(h.avg_ttft_ms)} ms`
-        }`}
+        sub={`p50/avg ${h.ttft_p50_ms == null ? "—" : Math.round(h.ttft_p50_ms)}/${
+          h.avg_ttft_ms == null ? "—" : Math.round(h.avg_ttft_ms)
+        } ms`}
       />
       <Tile
         label="Spend · month"
@@ -139,7 +148,7 @@ export function KpiBand({
             {monthDelta != null && (
               <>
                 {" · "}
-                <Delta pct={monthDelta} upIsGood={false} /> vs last month
+                <Delta pct={monthDelta} upIsGood={false} />
               </>
             )}
           </>
@@ -179,7 +188,7 @@ export function KpiBand({
           ) : (
             <>
               {serversUp}
-              <span className="text-base font-semibold text-ink-muted"> / {serversTotal}</span>
+              <span className="text-sm font-semibold text-ink-muted"> / {serversTotal}</span>
             </>
           )
         }

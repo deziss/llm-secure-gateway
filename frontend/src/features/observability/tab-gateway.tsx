@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { AlignedData } from "uplot";
 import { axis, smoothPath, token, UPlotChart } from "@/components/chart/uplot-chart";
 import { Button } from "@/components/ui/button";
+import { type Column, DataTable } from "@/components/ui/data-table";
 import { Field, Textarea } from "@/components/ui/field";
 import { EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
@@ -11,7 +12,7 @@ import { atLeast, useUIContext } from "@/features/session/api";
 import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
 import { groupsQuery, obsLiveQuery } from "./api";
-import { dashOr, fmtBytes, fmtPctOr } from "./fmt";
+import { dashOr, fmtBytes, fmtFixed, fmtPctOr } from "./fmt";
 import type { ObsPayload } from "./types";
 
 const SAMPLE_LIMIT = 300;
@@ -66,6 +67,44 @@ export function GatewayTab({ live }: { live: ObsPayload }) {
     }))
     .filter((r) => r.bytes > 0)
     .sort((a, b) => b.bytes - a.bytes);
+
+  const threadCols: Column<{ id: number; user_s: number; system_s: number }>[] = [
+    {
+      id: "thread",
+      header: "Thread",
+      sortValue: (t) => t.id,
+      cell: (t) => <span className="readout">{t.id}</span>,
+    },
+    {
+      id: "user",
+      header: "User s",
+      align: "right",
+      sortValue: (t) => t.user_s,
+      cell: (t) => <span className="readout">{fmtFixed(t.user_s, 2)}</span>,
+    },
+    {
+      id: "system",
+      header: "System s",
+      align: "right",
+      sortValue: (t) => t.system_s,
+      cell: (t) => <span className="readout">{fmtFixed(t.system_s, 2)}</span>,
+    },
+  ];
+  const inflightCols: Column<{ key: string; label: string; bytes: number }>[] = [
+    {
+      id: "model",
+      header: "Model",
+      sortValue: (r) => r.label,
+      cell: (r) => <span className="block truncate">{r.label}</span>,
+    },
+    {
+      id: "bytes",
+      header: "Bytes",
+      align: "right",
+      sortValue: (r) => r.bytes,
+      cell: (r) => <span className="readout">{fmtBytes(r.bytes)}</span>,
+    },
+  ];
 
   return (
     <div className="space-y-4">
@@ -134,31 +173,16 @@ export function GatewayTab({ live }: { live: ObsPayload }) {
               Thread details are not available on this platform.
             </p>
           ) : (
-            <div className="max-h-96 overflow-auto">
-              <table className="w-full text-sm">
-                <caption className="sr-only">Threads</caption>
-                <thead>
-                  <tr className="sign text-left text-ink-muted [&>th]:px-4 [&>th]:py-2">
-                    <th scope="col">Thread</th>
-                    <th scope="col" className="text-right">
-                      User s
-                    </th>
-                    <th scope="col" className="text-right">
-                      System s
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {threads.map((t) => (
-                    <tr key={t.id} className="border-t border-hairline [&>td]:px-4 [&>td]:py-2">
-                      <td className="readout">{t.id}</td>
-                      <td className="readout text-right">{t.user_s.toFixed(2)}</td>
-                      <td className="readout text-right">{t.system_s.toFixed(2)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <DataTable
+              compact
+              pageSize={15}
+              caption="Threads"
+              rows={threads}
+              columns={threadCols}
+              rowKey={(t) => String(t.id)}
+              searchText={(t) => String(t.id)}
+              searchLabel="Filter threads"
+            />
           )}
         </Panel>
         <Panel>
@@ -169,25 +193,16 @@ export function GatewayTab({ live }: { live: ObsPayload }) {
           {inflightRows.length === 0 ? (
             <p className="p-4 text-sm text-ink-muted">No responses are being buffered.</p>
           ) : (
-            <table className="w-full text-sm">
-              <caption className="sr-only">In-flight bytes per model</caption>
-              <thead>
-                <tr className="sign text-left text-ink-muted [&>th]:px-4 [&>th]:py-2">
-                  <th scope="col">Model</th>
-                  <th scope="col" className="text-right">
-                    Bytes
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {inflightRows.map((r) => (
-                  <tr key={r.key} className="border-t border-hairline [&>td]:px-4 [&>td]:py-2">
-                    <td className="truncate">{r.label}</td>
-                    <td className="readout text-right">{fmtBytes(r.bytes)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <DataTable
+              compact
+              pageSize={15}
+              caption="In-flight bytes per model"
+              rows={inflightRows}
+              columns={inflightCols}
+              rowKey={(r) => r.key}
+              searchText={(r) => r.label}
+              searchLabel="Filter models"
+            />
           )}
         </Panel>
       </div>
@@ -240,29 +255,37 @@ function TracemallocPanel({
         }
       />
       {tm?.enabled && tm.top.length > 0 ? (
-        <table className="w-full text-sm">
-          <caption className="sr-only">Top allocation sites</caption>
-          <thead>
-            <tr className="sign text-left text-ink-muted [&>th]:px-4 [&>th]:py-2">
-              <th scope="col">Site</th>
-              <th scope="col" className="text-right">
-                Size
-              </th>
-              <th scope="col" className="text-right">
-                Blocks
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {tm.top.map((t) => (
-              <tr key={t.site} className="border-t border-hairline [&>td]:px-4 [&>td]:py-2">
-                <td className="readout truncate">{t.site}</td>
-                <td className="readout text-right">{fmtBytes(t.size_bytes)}</td>
-                <td className="readout text-right">{t.count.toLocaleString()}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <DataTable
+          compact
+          pageSize={15}
+          caption="Top allocation sites"
+          rows={tm.top}
+          rowKey={(t) => t.site}
+          searchText={(t) => t.site}
+          searchLabel="Filter allocation sites"
+          columns={[
+            {
+              id: "site",
+              header: "Site",
+              sortValue: (t) => t.site,
+              cell: (t) => <span className="readout block truncate">{t.site}</span>,
+            },
+            {
+              id: "size",
+              header: "Size",
+              align: "right",
+              sortValue: (t) => t.size_bytes,
+              cell: (t) => <span className="readout">{fmtBytes(t.size_bytes)}</span>,
+            },
+            {
+              id: "blocks",
+              header: "Blocks",
+              align: "right",
+              sortValue: (t) => t.count,
+              cell: (t) => <span className="readout">{t.count.toLocaleString()}</span>,
+            },
+          ]}
+        />
       ) : (
         <p className="p-4 text-sm text-ink-muted">
           {tm?.enabled ? "Collecting the first snapshot." : "Allocation tracing is off."}

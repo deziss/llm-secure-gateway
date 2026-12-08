@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Code2, RotateCw, Trash2 } from "lucide-react";
+import { Ban, Code2, RotateCw } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
@@ -8,6 +8,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Checkbox, Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Badge, EmptyState } from "@/components/ui/page";
+import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 
 type ScopeOption = UIContext["scope_options"][number];
@@ -121,27 +122,28 @@ function KeysBody({
                     {k.prefix}
                     <span className="text-ink-faint">••••••••</span>
                   </span>
-                  <div className="flex flex-wrap gap-1">
-                    <Button size="sm" variant="ghost" onClick={() => onConnect()}>
-                      <Code2 aria-hidden /> Connect
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => onRotate(k)}
-                      loading={rotate.isPending && rotate.variables === k.prefix}
-                    >
-                      <RotateCw aria-hidden /> Rotate
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-down hover:text-down"
-                      onClick={() => onRevoke(k)}
-                    >
-                      <Trash2 aria-hidden /> Revoke
-                    </Button>
-                  </div>
+                  <RowActions
+                    actions={[
+                      {
+                        icon: Code2,
+                        label: `Connect snippets for ${k.prefix}`,
+                        onClick: () => onConnect(),
+                      },
+                      {
+                        icon: RotateCw,
+                        label: `Rotate ${k.prefix}`,
+                        tone: "accent",
+                        loading: rotate.isPending && rotate.variables === k.prefix,
+                        onClick: () => void onRotate(k),
+                      },
+                      {
+                        icon: Ban,
+                        label: `Revoke ${k.prefix}`,
+                        tone: "danger",
+                        onClick: () => void onRevoke(k),
+                      },
+                    ]}
+                  />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-caption text-ink-muted">
                   {k.scopes.map((s) => (
@@ -197,6 +199,7 @@ function IssueKeyForm({
   const [rpm, setRpm] = useState("");
   const [tpm, setTpm] = useState("");
   const [conc, setConc] = useState("");
+  const [budget, setBudget] = useState("");
   const [error, setError] = useState<string>();
 
   const issue = useApiMutation((body: Parameters<typeof issueKey>[0]) => issueKey(body), {
@@ -212,6 +215,12 @@ function IssueKeyForm({
     e.preventDefault();
     if (selected.length === 0) {
       setError("Pick at least one scope.");
+      return;
+    }
+    const budgetText = budget.trim();
+    const parsedBudget = budgetText === "" ? null : Number(budgetText);
+    if (parsedBudget !== null && (!Number.isFinite(parsedBudget) || parsedBudget < 0)) {
+      setError("Monthly budget must be 0 or more.");
       return;
     }
     setError(undefined);
@@ -230,6 +239,7 @@ function IssueKeyForm({
       rate_limit_rpm: num(rpm),
       rate_limit_tpm: num(tpm),
       max_concurrency: num(conc),
+      monthly_budget_usd: parsedBudget,
     });
   }
 
@@ -287,6 +297,21 @@ function IssueKeyForm({
             inputMode="numeric"
             value={conc}
             onChange={(e) => setConc(e.target.value)}
+            className="readout"
+          />
+        )}
+      </Field>
+      <Field label="Monthly budget (USD)" hint="Blank means unlimited.">
+        {(p) => (
+          <Input
+            {...p}
+            type="number"
+            inputMode="decimal"
+            min={0}
+            step="any"
+            placeholder="Unlimited"
+            value={budget}
+            onChange={(e) => setBudget(e.target.value)}
             className="readout"
           />
         )}

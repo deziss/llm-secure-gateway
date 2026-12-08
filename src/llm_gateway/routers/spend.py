@@ -103,10 +103,11 @@ async def update_pricing(
     if not entry:
         raise HTTPException(status_code=404, detail=f"Pricing rule {pricing_id} not found")
 
-    in_rate = req.input_cost_per_1m if req.input_cost_per_1m is not None else entry.input_cost_per_1m
-    out_rate = req.output_cost_per_1m if req.output_cost_per_1m is not None else entry.output_cost_per_1m
-    cached_rate = req.cached_input_cost_per_1m if req.cached_input_cost_per_1m is not None else entry.cached_input_cost_per_1m
-    desc = req.description if req.description is not None else entry.description
+    fields_set = req.model_fields_set
+    in_rate = req.input_cost_per_1m if ("input_cost_per_1m" in fields_set and req.input_cost_per_1m is not None) else entry.input_cost_per_1m
+    out_rate = req.output_cost_per_1m if ("output_cost_per_1m" in fields_set and req.output_cost_per_1m is not None) else entry.output_cost_per_1m
+    cached_rate = req.cached_input_cost_per_1m if "cached_input_cost_per_1m" in fields_set else entry.cached_input_cost_per_1m
+    desc = req.description if "description" in fields_set else entry.description
 
     updated = await upsert_model_pricing(
         session=session,

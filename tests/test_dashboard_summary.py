@@ -16,11 +16,15 @@ def _now():
 
 @pytest.fixture
 async def session():
+    from llm_gateway.observability.store import get_live_stats
+
+    get_live_stats().clear_minute_rollups()
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     async with AsyncSession(engine, expire_on_commit=False) as s:
         yield s
+    get_live_stats().clear_minute_rollups()
     await engine.dispose()
 
 
@@ -157,15 +161,15 @@ async def test_per_card_cache_control_headers(session):
 
     payload = await dashboard._spend(session, dashboard._now())
     req, resp = fake_request(), Response()
-    assert dashboard._cache_headers(payload, resp, req, dashboard._CACHE_CTRL_DAILY) is None
-    assert resp.headers["Cache-Control"] == dashboard._CACHE_CTRL_DAILY
+    assert dashboard._cache_headers(payload, resp, req, dashboard._CACHE_CTRL_MINUTES) is None
+    assert resp.headers["Cache-Control"] == dashboard._CACHE_CTRL_MINUTES
 
     # 304 path keeps the same Cache-Control.
     etag = resp.headers["ETag"]
     req2, resp2 = fake_request({"if-none-match": etag}), Response()
-    cached = dashboard._cache_headers(payload, resp2, req2, dashboard._CACHE_CTRL_MODELS)
+    cached = dashboard._cache_headers(payload, resp2, req2, dashboard._CACHE_CTRL_MINUTES)
     assert cached is not None and cached.status_code == 304
-    assert cached.headers["Cache-Control"] == dashboard._CACHE_CTRL_MODELS
+    assert cached.headers["Cache-Control"] == dashboard._CACHE_CTRL_MINUTES
 
     # Default stays the short dashboard control.
     req3, resp3 = fake_request(), Response()

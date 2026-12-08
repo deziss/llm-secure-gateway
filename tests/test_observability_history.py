@@ -133,7 +133,8 @@ def test_livestats_minute_bucket_accumulation():
     assert r["total_tokens"] == 170
     assert r["ttft_count"] == 1
     assert r["ttft_sum_ms"] == pytest.approx(250.0)
-    assert r["ttft_p50_ms"] == pytest.approx(250.0)
+    assert sum(r["ttft_hist"]) == 1
+    assert 100.0 <= r["ttft_p50_ms"] <= 250.0
     assert r["decode_n"] == 1
     assert r["decode_tps_sum"] == pytest.approx(50.0)
     assert r["itl_count"] == 1
@@ -368,6 +369,12 @@ async def test_history_all_timeframes(db_session: AsyncSession, monkeypatch):
         m1s = next(m for m in d_1s["models"] if m["model"] == "qwen3.8-flash-next")
         assert m1s["total_requests"] >= 1
         assert len(m1s["series"]) == 60
+        # Every per-second point carries a naive-UTC ISO timestamp (frontend x-axis).
+        assert all("timestamp" in p and p["timestamp"] for p in m1s["series"])
+        stamps = [datetime.fromisoformat(p["timestamp"]) for p in m1s["series"]]
+        assert stamps == sorted(stamps)
+        assert all((b - a).total_seconds() == 1 for a, b in zip(stamps, stamps[1:]))
+        assert stamps[-1].year >= 2025  # anchored to wall clock, not monotonic-1970
         assert "avg_rps" in m1s["summary"]
         assert "peak_rps" in m1s["summary"]
         assert "tok_s_decode" in m1s["summary"]
@@ -402,23 +409,23 @@ async def test_history_all_timeframes(db_session: AsyncSession, monkeypatch):
         m6h = next(m for m in d_6h["models"] if m["model"] == "qwen3.8-flash-next")
         assert len(m6h["series"]) == 72
 
-        # E. 12h timeframe
+        # E. 12h timeframe (served from 1h tier -> 3600s buckets)
         r_12h = await client.get("/admin/observability/history?timeframe=12h")
         assert r_12h.status_code == 200
         d_12h = r_12h.json()
         assert d_12h["timeframe"] == "12h"
-        assert d_12h["bucket_interval_s"] == 600
+        assert d_12h["bucket_interval_s"] == 3600
         m12h = next(m for m in d_12h["models"] if m["model"] == "qwen3.8-flash-next")
-        assert len(m12h["series"]) == 72
+        assert len(m12h["series"]) == 12
 
-        # F. 24h timeframe
+        # F. 24h timeframe (served from 1h tier -> 3600s buckets)
         r_24h = await client.get("/admin/observability/history?timeframe=24h")
         assert r_24h.status_code == 200
         d_24h = r_24h.json()
         assert d_24h["timeframe"] == "24h"
-        assert d_24h["bucket_interval_s"] == 1200
+        assert d_24h["bucket_interval_s"] == 3600
         m24h = next(m for m in d_24h["models"] if m["model"] == "qwen3.8-flash-next")
-        assert len(m24h["series"]) == 72
+        assert len(m24h["series"]) == 24
         assert m24h["summary"]["total_requests"] > 200
         assert m24h["summary"]["error_rate_pct"] > 0.0
         assert m24h["summary"]["kv_cache_pct_avg"] == pytest.approx(35.0)
@@ -500,6 +507,66 @@ async def test_dashboard_traffic_24h(db_session: AsyncSession):
         res_miss = await client.get("/admin/dashboard/traffic-24h?server=other")
         assert res_miss.status_code == 200
         assert res_miss.json()["total_requests"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# 4b. 1s series timestamps on both live and idle (dummy) model paths
+# --------------------------------------------------------------------------- #
+def test_1s_history_points_carry_naive_utc_timestamps():
+    """Store-side series points are stamped with real wall-clock UTC seconds."""
+    st = LiveStats()
+    key = ("srv-ts", "vllm", "m-ts")
+    st.dispatch(key)
+    st.finish(key, was_generating=True, success=True, output_tokens=5, decode_seconds=0.2)
+
+    entry = next(m for m in st.get_1s_history(server="srv-ts", model="m-ts") if m["model"] == "m-ts")
+    series = entry["series"]
+    assert len(series) == 60
+    assert all("timestamp" in p and p["timestamp"] for p in series)
+    stamps = [datetime.fromisoformat(p["timestamp"]) for p in series]
+    assert stamps == sorted(stamps)
+    assert all((b - a).total_seconds() == 1 for a, b in zip(stamps, stamps[1:]))
+    # Buckets live on a monotonic clock; timestamps must still be real UTC dates.
+    assert stamps[-1].year >= 2025
+    assert abs((datetime.now(timezone.utc).replace(tzinfo=None) - stamps[-1]).total_seconds()) <= 5
+
+
+@pytest.mark.asyncio
+async def test_1s_history_timestamps_on_live_and_dummy_series(db_session: AsyncSession, monkeypatch):
+    """Idle configured models (dummy series) get the same timestamp field as live ones."""
+    store = LiveStats()
+    monkeypatch.setattr(store_mod, "get_live_stats", lambda: store)
+    monkeypatch.setattr(store_mod, "_LIVE", store)
+    monkeypatch.setattr(
+        poller,
+        "get_snapshot",
+        lambda: {
+            "servers": [
+                {"name": "srv-d", "server_type": "vllm", "status": "ok",
+                 "models": ["busy-model", "idle-model"]},
+            ],
+            "gpu_hosts": [],
+        },
+    )
+
+    store.dispatch(("srv-d", "vllm", "busy-model"))
+
+    app = _build_test_app(db_session, role=Role.ADMIN)
+    async with _client(app) as client:
+        r = await client.get("/admin/observability/history?timeframe=1s&server=srv-d")
+        assert r.status_code == 200
+        models = {m["model"]: m for m in r.json()["models"]}
+        assert set(models) == {"busy-model", "idle-model"}
+        for name in ("busy-model", "idle-model"):
+            series = models[name]["series"]
+            assert len(series) == 60
+            assert all("timestamp" in p and p["timestamp"] for p in series)
+            stamps = [datetime.fromisoformat(p["timestamp"]) for p in series]
+            assert all((b - a).total_seconds() == 1 for a, b in zip(stamps, stamps[1:]))
+        # Dummy and live series describe the same trailing window.
+        live_last = datetime.fromisoformat(models["busy-model"]["series"][-1]["timestamp"])
+        dummy_last = datetime.fromisoformat(models["idle-model"]["series"][-1]["timestamp"])
+        assert abs((live_last - dummy_last).total_seconds()) <= 2
 
 
 # --------------------------------------------------------------------------- #

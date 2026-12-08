@@ -3,10 +3,12 @@ import { Trash2 } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
+import { type Column, DataTable } from "@/components/ui/data-table";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Badge, EmptyState } from "@/components/ui/page";
+import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { atLeast, useUIContext } from "@/features/session/api";
 import { useApiMutation } from "@/lib/mutation";
@@ -14,6 +16,7 @@ import {
   addPermission,
   backendNamesQuery,
   type Owner,
+  type OwnerPermission,
   ownerPermissionsQuery,
   ownersQuery,
   removePermission,
@@ -61,6 +64,51 @@ function PermissionsBody({ owner }: { owner: Owner }) {
     if (ok) remove.mutate(id);
   }
 
+  const columns: Column<OwnerPermission>[] = [
+    {
+      id: "backend",
+      header: "Model server",
+      sortValue: (p) => p.backend_name,
+      cell: (p) => <span className="readout font-semibold">{p.backend_name}</span>,
+    },
+    {
+      id: "models",
+      header: "Allowed models",
+      sortValue: (p) => p.allowed_models.join(", "),
+      cell: (p) => (
+        <div className="flex flex-wrap gap-1">
+          {p.allowed_models.map((m) => (
+            <Badge key={m} className="readout">
+              {m}
+            </Badge>
+          ))}
+        </div>
+      ),
+    },
+    ...(isAdmin
+      ? [
+          {
+            id: "actions",
+            header: <span className="sr-only">Actions</span>,
+            align: "right" as const,
+            className: "w-12",
+            cell: (p: OwnerPermission) => (
+              <RowActions
+                actions={[
+                  {
+                    icon: Trash2,
+                    label: `Remove access to ${p.backend_name}`,
+                    tone: "danger",
+                    onClick: () => void onRemove(p.id, p.backend_name),
+                  },
+                ]}
+              />
+            ),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <div className="grid gap-5">
       {perms.isPending ? (
@@ -68,54 +116,18 @@ function PermissionsBody({ owner }: { owner: Owner }) {
       ) : (perms.data ?? []).length === 0 ? (
         <EmptyState title="No permissions active">Access will be rejected.</EmptyState>
       ) : (
-        <div className="overflow-x-auto rounded-control border border-hairline">
-          <table className="w-full text-sm">
-            <caption className="sr-only">Model permissions for {owner.name}</caption>
-            <thead>
-              <tr className="border-b border-hairline">
-                <th scope="col" className="sign h-10 px-4 text-left text-ink-muted">
-                  Model server
-                </th>
-                <th scope="col" className="sign h-10 px-4 text-left text-ink-muted">
-                  Allowed models
-                </th>
-                {isAdmin && (
-                  <th scope="col" className="w-12">
-                    <span className="sr-only">Actions</span>
-                  </th>
-                )}
-              </tr>
-            </thead>
-            <tbody>
-              {perms.data?.map((p) => (
-                <tr key={p.id} className="border-b border-hairline last:border-0">
-                  <td className="readout px-4 py-2.5 font-semibold">{p.backend_name}</td>
-                  <td className="px-4 py-2.5">
-                    <div className="flex flex-wrap gap-1">
-                      {p.allowed_models.map((m) => (
-                        <Badge key={m} className="readout">
-                          {m}
-                        </Badge>
-                      ))}
-                    </div>
-                  </td>
-                  {isAdmin && (
-                    <td className="px-2 py-2.5 text-right">
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        aria-label={`Remove access to ${p.backend_name}`}
-                        className="text-down hover:text-down"
-                        onClick={() => onRemove(p.id, p.backend_name)}
-                      >
-                        <Trash2 aria-hidden />
-                      </Button>
-                    </td>
-                  )}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="rounded-control border border-hairline">
+          <DataTable
+            compact
+            caption={`Model permissions for ${owner.name}`}
+            rows={perms.data}
+            columns={columns}
+            rowKey={(p) => String(p.id)}
+            pageSize={0}
+            initialSort={{ id: "backend" }}
+            searchText={(p) => `${p.backend_name} ${p.allowed_models.join(" ")}`}
+            searchLabel="Filter permissions"
+          />
         </div>
       )}
       {isAdmin ? (
@@ -155,7 +167,7 @@ function AddPermissionForm({ ownerId }: { ownerId: string }) {
   return (
     <form
       onSubmit={submit}
-      className="grid gap-3 border-t border-hairline pt-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+      className="grid gap-3 border-t border-hairline pt-4 sm:grid-cols-[1fr_1fr_auto] sm:items-start"
     >
       <Field label="Model server">
         {(p) => (
@@ -184,7 +196,7 @@ function AddPermissionForm({ ownerId }: { ownerId: string }) {
           />
         )}
       </Field>
-      <Button type="submit" variant="primary" loading={add.isPending}>
+      <Button type="submit" variant="primary" loading={add.isPending} className="sm:mt-6">
         Grant access
       </Button>
     </form>

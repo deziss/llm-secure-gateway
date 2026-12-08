@@ -4,9 +4,10 @@ import { api } from "@/lib/api";
 export const RANGES = ["1h", "24h", "7d", "30d"] as const;
 export type Range = (typeof RANGES)[number];
 
-/** Refresh cadences. Floors match the server's Cache-Control (dashboard-summary.js:436). */
+/** Refresh cadences. Every non-off cadence is honoured with a 10 s floor. */
 export const LIVE_OPTIONS = [
   { value: 0, label: "Off" },
+  { value: 10_000, label: "10s" },
   { value: 30_000, label: "30s" },
   { value: 60_000, label: "1m" },
   { value: 300_000, label: "5m" },
@@ -153,25 +154,28 @@ export const trafficQuery = (range: Range, live: number) =>
   queryOptions({
     queryKey: ["dashboard", "traffic", range],
     queryFn: () => api<Traffic>(`/admin/dashboard/traffic-24h?range=${range}`),
-    refetchInterval: every(live, 60_000),
+    refetchInterval: every(live, 10_000),
   });
 
-export const spendQuery = queryOptions({
-  queryKey: ["dashboard", "spend"],
-  queryFn: () => api<Spend>("/admin/dashboard/spend"),
-  staleTime: 3_600_000,
-  refetchInterval: 3_600_000,
-});
+export const spendQuery = (live: number) =>
+  queryOptions({
+    queryKey: ["dashboard", "spend"],
+    queryFn: () => api<Spend>("/admin/dashboard/spend"),
+    staleTime: 10_000,
+    refetchInterval: every(live, 10_000),
+  });
 
-export const topModelsQuery = queryOptions({
-  queryKey: ["dashboard", "top-models"],
-  queryFn: () => api<{ top_models: TopModel[] }>("/admin/dashboard/top-models"),
-  staleTime: 300_000,
-  refetchInterval: 600_000,
-});
+export const topModelsQuery = (live: number) =>
+  queryOptions({
+    queryKey: ["dashboard", "top-models"],
+    queryFn: () => api<{ top_models: TopModel[] }>("/admin/dashboard/top-models"),
+    staleTime: 10_000,
+    refetchInterval: every(live, 10_000),
+  });
 
-export const systemMetricsQuery = queryOptions({
-  queryKey: ["admin", "metrics"],
-  queryFn: () => api<SystemMetrics>("/admin/metrics"),
-  refetchInterval: 60_000,
-});
+export const systemMetricsQuery = (live: number) =>
+  queryOptions({
+    queryKey: ["admin", "metrics"],
+    queryFn: () => api<SystemMetrics>("/admin/metrics"),
+    refetchInterval: every(live, 10_000),
+  });

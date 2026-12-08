@@ -131,11 +131,21 @@ _prev_series: dict[tuple[str, str, str], tuple[float, float]] = {}
 _eff_prev: dict[str, dict[str, float]] = {}
 
 
-def drop_rate_state(prefix: str, keep: set[str]) -> None:
+def drop_rate_state(prefix: str, keep: set[str] | None = None) -> None:
     """Forget counter baselines of scrape targets named ``prefix...`` that are not in ``keep``.
 
-    Kubernetes pods come and go on every rollout; without this their baselines pile up.
+    When ``keep`` is None, drops the exact target named ``prefix`` (e.g. a backend
+    whose type changed). Kubernetes pods come and go on every rollout; without this
+    their baselines pile up.
     """
+    if keep is None:
+        _prev_counters.pop(prefix, None)
+        for key in [k for k in _prev_series if k[0] == prefix]:
+            _prev_series.pop(key, None)
+        for key in [k for k in _eff_prev if k == prefix or k.startswith(prefix + ":")]:
+            _eff_prev.pop(key, None)
+        return
+
     def stale(name: str) -> bool:
         return name.startswith(prefix) and name not in keep
 
@@ -378,8 +388,15 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
     qps = _by_label(samples, "vllm:current_qps", "server")
     itl = _by_label(samples, "vllm:avg_itl", "server")
     healthy = _by_label(samples, "vllm:healthy_pods_total", "server")
-    out_tok = _by_label(samples, "vllm:output_tokens_total", "server")
-    in_tok = _by_label(samples, "vllm:input_tokens_total", "server")
+    out_tok = _by_label_names(
+        samples, ("vllm:output_tokens_total", "vllm:generation_tokens_total"), "server"
+    )
+    in_tok = _by_label_names(
+        samples, ("vllm:input_tokens_total", "vllm:prompt_tokens_total"), "server"
+    )
+    kv_by_srv = _by_label_names(
+        samples, ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"), "server"
+    )
     incoming = _by_label(samples, "vllm:num_incoming_requests_total", "model")
     # Efficiency counters arrive per engine (server=<url>); the router also
     # mirrors each engine's cumulative prefix hit ratio as a gauge.
@@ -394,7 +411,8 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
         return v if v is not None and v >= 0 else None  # the router reports -1 for "no data"
 
     engines = []
-    for url in sorted(set(running) | set(out_tok) | set(healthy) | set(pcq) | set(pcr)):
+    for url in sorted(set(running) | set(out_tok) | set(healthy) | set(kv_by_srv) | set(pcq) | set(pcr)):
+        kv_raw = _nonneg(kv_by_srv.get(url))
         engines.append({
             "url": url,
             "model": match_engine_model(url, models),
@@ -405,6 +423,7 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
             "decoding": _int(decoding.get(url)),
             "qps": _nonneg(qps.get(url)),
             "itl_ms": _nonneg(itl.get(url)) * 1000.0 if _nonneg(itl.get(url)) is not None else None,
+            "kv_cache_pct": round(kv_raw * 100.0, 1) if kv_raw is not None else None,
             "out_tok_s": _series_rate(name, "out", url, now, out_tok.get(url)),
             "in_tok_s": _series_rate(name, "in", url, now, in_tok.get(url)),
             **_efficiency(f"{name}:e:{url}", pcq.get(url), pch.get(url), pcr.get(url),
@@ -427,6 +446,7 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
             return sum(vals) if vals else None
 
         itls = [e["itl_ms"] for e in mine if e["itl_ms"] is not None]
+        kvs = [e["kv_cache_pct"] for e in mine if e["kv_cache_pct"] is not None]
         mestat = _efficiency(
             f"{name}:m:{m}",
             sum((pcq.get(e["url"]) or 0.0) for e in mine) if any(e["url"] in pcq for e in mine) else None,
@@ -447,7 +467,7 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
             "waiting": _int(_sum("waiting")),
             "out_tok_s": _sum("out_tok_s"),
             "itl_ms": sum(itls) / len(itls) if itls else None,
-            "kv_cache_pct": None,
+            "kv_cache_pct": round(sum(kvs) / len(kvs), 1) if kvs else None,
             "engines": len(mine),
             **mestat,
         }
@@ -467,11 +487,16 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
             total_eff["eff_prefix_hit_pct"] = round(sum(ratios) / len(ratios), 1)
             total_eff["eff_prefix_counters"] = True
 
+    total_kvs = [e["kv_cache_pct"] for e in engines if e["kv_cache_pct"] is not None]
+    if not total_kvs:
+        unlabeled_kv = _nonneg(promtext.total(samples, "vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"))
+        if unlabeled_kv is not None:
+            total_kvs = [round(unlabeled_kv * 100.0, 1)]
     return {
         "kind": "vllm-router",
         "running": _int(_total("running")),
         "waiting": _int(_total("waiting")),
-        "kv_cache_pct": None,
+        "kv_cache_pct": round(sum(total_kvs) / len(total_kvs), 1) if total_kvs else None,
         "gen_tok_s": _total("out_tok_s"),
         "prompt_tok_s": _total("in_tok_s"),
         "loaded_models": [],

@@ -34,6 +34,44 @@ export function resolveTab(requested: ObsTab, visible: ObsTab[]): ObsTab {
   return visible.includes(requested) ? requested : (visible[0] ?? "models");
 }
 
+/** Maps legacy `/observability?tab=...` queries to the split Observe / Data sources routes. */
+export function legacyObservabilityTarget(tab: string | undefined):
+  | { to: "/observe/models"; search?: { view: "models" | "groups" } }
+  | { to: "/observe/infrastructure"; search: { tab: "gpus" | "nodes" | "deployments" | "gateway" } }
+  | { to: "/observe/traces"; search: { tab: "live" | "agents" } }
+  | { to: "/observe/alerts"; search: { tab: "incidents" | "rules" | "inbox" } }
+  | {
+      to: "/data-sources";
+      search: { tab: "gpu-hosts" | "nodes" | "clusters" | "integrations" | "port-access" };
+    } {
+  switch (tab) {
+    case "groups":
+      return { to: "/observe/models", search: { view: "groups" } };
+    case "gpus":
+    case "hardware":
+      return { to: "/observe/infrastructure", search: { tab: "gpus" } };
+    case "infrastructure":
+    case "nodes":
+      return { to: "/observe/infrastructure", search: { tab: "nodes" } };
+    case "deployments":
+      return { to: "/observe/infrastructure", search: { tab: "deployments" } };
+    case "gateway":
+      return { to: "/observe/infrastructure", search: { tab: "gateway" } };
+    case "traces":
+      return { to: "/observe/traces", search: { tab: "live" } };
+    case "agents":
+      return { to: "/observe/traces", search: { tab: "agents" } };
+    case "alerts":
+      return { to: "/observe/alerts", search: { tab: "incidents" } };
+    case "integrations":
+      return { to: "/data-sources", search: { tab: "integrations" } };
+    case "port-access":
+      return { to: "/data-sources", search: { tab: "port-access" } };
+    default:
+      return { to: "/observe/models" };
+  }
+}
+
 /** Status word for a model-server engine status string. */
 export function engineHealth(status: string | null | undefined): Health {
   switch (status) {
@@ -81,13 +119,14 @@ export function traceFilter(
     q: string;
     status: "all" | "ok" | "throttled" | "server" | "blocked" | "error";
     cache: "all" | "hit" | "miss";
+    provider?: string;
   },
 ): Trace[] {
   const needle = f.q.trim().toLowerCase();
   return traces.filter((t) => {
     if (
       needle &&
-      !`${t.request_id} ${t.model} ${t.provider ?? ""} ${t.owner_id ?? ""}`
+      !`${t.request_id} ${t.model} ${t.provider ?? ""} ${t.owner_id ?? ""} ${t.error_type ?? ""}`
         .toLowerCase()
         .includes(needle)
     )
@@ -95,6 +134,7 @@ export function traceFilter(
     if (f.status !== "all" && traceBucket(t) !== f.status) return false;
     if (f.cache === "hit" && !t.cache_hit) return false;
     if (f.cache === "miss" && t.cache_hit) return false;
+    if (f.provider && f.provider !== "all" && (t.provider ?? "") !== f.provider) return false;
     return true;
   });
 }
@@ -117,13 +157,19 @@ export function integrationState(i: Integration): "active" | "failing" | "off" |
 
 export function filterIntegrations(
   list: Integration[],
-  f: { q: string; state: string },
+  f: { q: string; state: string; signal?: string },
 ): Integration[] {
   const needle = f.q.trim().toLowerCase();
   return list.filter((i) => {
     if (needle && !`${i.title} ${i.name} ${i.description}`.toLowerCase().includes(needle))
       return false;
     if (f.state !== "all" && integrationState(i) !== f.state) return false;
+    if (
+      f.signal &&
+      f.signal !== "all" &&
+      !i.signals.some((s) => s.toLowerCase() === f.signal?.toLowerCase())
+    )
+      return false;
     return true;
   });
 }

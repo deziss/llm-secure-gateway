@@ -10,6 +10,7 @@ import { Page, PageHeader } from "@/components/ui/page";
 import { type Health, StatusBadge } from "@/components/ui/status";
 import { cn } from "@/lib/cn";
 import { fmtNumber } from "@/lib/format";
+import { usePlaygroundApiKey } from "@/lib/playground-key";
 import {
   gatewayFailure,
   gatewayFetch,
@@ -19,6 +20,7 @@ import {
   serversQuery,
 } from "../api";
 import { Markdown } from "../markdown";
+import { PlaygroundKeyShare } from "../playground-key-share";
 import {
   type Accumulator,
   buildChatRequest,
@@ -73,7 +75,7 @@ const readAsDataUrl = (file: File) =>
 export function ChatPage() {
   const [provider, setProvider] = useState<ChatProvider>("ollama");
   const [model, setModel] = useState("");
-  const [apiKey, setApiKey] = useState("");
+  const { apiKey, setApiKey, shared: keyShared, setPlaygroundKeySharing } = usePlaygroundApiKey();
   const [system, setSystem] = useState("You are a helpful assistant.");
   const [temperature, setTemperature] = useState(0.7);
   const [maxTokens, setMaxTokens] = useState(2048);
@@ -151,7 +153,7 @@ export function ChatPage() {
     ]);
     setInput("");
     setImages([]);
-    if (composerRef.current) composerRef.current.style.height = "auto";
+    if (composerRef.current) composerRef.current.style.height = "";
     setBusy(true);
     setStatus({ health: "warn", label: "Sending" });
 
@@ -385,7 +387,7 @@ export function ChatPage() {
             <p className="text-caption text-ink-muted">{modelStatus}</p>
           </div>
 
-          <Field label="Gateway API key" hint="Empty uses your sign-in. Never saved.">
+          <Field label="Gateway API key" hint="Empty uses your sign-in.">
             {(p) => (
               <Input
                 {...p}
@@ -397,6 +399,7 @@ export function ChatPage() {
               />
             )}
           </Field>
+          <PlaygroundKeyShare shared={keyShared} onSharingChange={setPlaygroundKeySharing} />
 
           <Field label="System prompt">
             {(p) => (
@@ -540,6 +543,7 @@ export function ChatPage() {
                 <Button
                   variant="secondary"
                   size="icon"
+                  className="size-11"
                   aria-label="Attach image"
                   title="Attach image"
                   disabled={busy}
@@ -568,12 +572,13 @@ export function ChatPage() {
                 autosize(e.currentTarget);
               }}
               onKeyDown={onComposerKey}
-              className="min-h-11 flex-1 resize-none rounded-panel border border-hairline bg-raised px-3 py-2.5 text-base text-ink placeholder:text-ink-faint focus-visible:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30 md:text-sm"
+              className="min-h-11 flex-1 resize-none rounded-panel border border-hairline bg-raised px-3 py-2.5 text-[1rem] leading-6 text-ink placeholder:text-ink-faint focus-visible:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30 md:text-sm md:leading-[22px]"
             />
             {busy ? (
               <Button
                 variant="secondary"
                 size="icon"
+                className="size-11"
                 aria-label="Stop"
                 title="Stop"
                 onClick={() => abortRef.current?.abort()}
@@ -584,6 +589,7 @@ export function ChatPage() {
               <Button
                 variant="primary"
                 size="icon"
+                className="size-11"
                 aria-label="Send message"
                 title="Send"
                 disabled={!input.trim() && images.length === 0}

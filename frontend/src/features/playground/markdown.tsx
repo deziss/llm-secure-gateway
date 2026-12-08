@@ -85,7 +85,7 @@ export function Markdown({ text, className }: { text: string; className?: string
       className={cn(
         "md-body min-w-0 break-words text-sm leading-relaxed text-ink",
         "[&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0",
-        "[&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:text-base [&_h1]:font-bold [&_h2]:mt-3 [&_h2]:mb-2 [&_h2]:font-bold [&_h3]:mt-3 [&_h3]:mb-1 [&_h3]:font-semibold",
+        "[&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:text-[1rem] [&_h1]:leading-6 [&_h1]:font-bold [&_h1]:text-ink [&_h2]:mt-3 [&_h2]:mb-2 [&_h2]:font-bold [&_h3]:mt-3 [&_h3]:mb-1 [&_h3]:font-semibold",
         "[&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5",
         "[&_a]:text-accent-fg [&_a]:underline [&_a]:underline-offset-2",
         "[&_blockquote]:border-l-2 [&_blockquote]:border-hairline [&_blockquote]:pl-3 [&_blockquote]:text-ink-muted",

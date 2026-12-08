@@ -48,6 +48,8 @@ CONNECT_TIMEOUT_S = 2.5
 READ_TIMEOUT_S = 3.5
 LIVE_KEY_PREFIX = "obs:live:"
 LIVE_TTL_S = 10
+TARGETS_KEY = "obs:cluster:targets"
+ROLLUP_INTERVAL_S = 300.0
 
 # Module-level state. Tests may monkeypatch _clock and the _read_config / _publish hooks.
 _clock: Callable[[], float] = time.monotonic
@@ -141,11 +143,13 @@ async def _read_config() -> tuple[list[dict], list[dict], dict[str, list[str]], 
             for s in servers
         ]
         host_rows = [
-            {"name": h.name, "url": h.url, "source": h.source, "enabled": bool(h.enabled)}
+            {"name": h.name, "url": h.url, "source": h.source, "enabled": bool(h.enabled),
+             "mode": getattr(h, "mode", "pull") or "pull"}
             for h in hosts
         ]
         node_rows = [
-            {"name": n.name, "url": n.url, "source": n.source, "enabled": bool(n.enabled)}
+            {"name": n.name, "url": n.url, "source": n.source, "enabled": bool(n.enabled),
+             "mode": getattr(n, "mode", "pull") or "pull"}
             for n in node_rows_db
         ]
     return targets, host_rows, overrides, node_rows
@@ -331,6 +335,11 @@ async def poll_once(
     later, i.e. within ``OBS_POLL_INTERVAL``).
     """
     global _overrides, _targets, _gpu_targets
+    from .. import leader
+
+    if not await leader.try_acquire_leader():
+        return
+
     interval = interval or _interval()
     deadline = max(3.5, 0.85 * interval) if interval >= 4.0 else 0.8 * interval
     want = kinds or frozenset({"server", "gpu", "node"})
@@ -391,7 +400,10 @@ async def poll_once(
                 )))
         if "gpu" in want:
             for h in hosts:
+                if h.get("mode", "pull") == "push":
+                    continue
                 base = {"name": h["name"], "source": h["source"], "url": h["url"], "enabled": h["enabled"],
+                        "mode": h.get("mode", "pull"),
                         "status": "disabled" if not h["enabled"] else "unreachable", "error": None, "gpus": []}
                 if not h["enabled"]:
                     _hosts[h["name"]] = {**base, "fetched_at": _iso()}
@@ -402,7 +414,10 @@ async def poll_once(
                 )))
         if "node" in want:
             for nd in node_rows:
+                if nd.get("mode", "pull") == "push":
+                    continue
                 base = {"name": nd["name"], "source": nd["source"], "url": nd["url"], "enabled": nd["enabled"],
+                        "mode": nd.get("mode", "pull"),
                         "status": "disabled" if not nd["enabled"] else "unreachable", "error": None}
                 if not nd["enabled"]:
                     _nodes[nd["name"]] = {**base, "fetched_at": _iso()}
@@ -433,6 +448,24 @@ async def poll_once(
     gpu_mod.publish_deploy_flags(targets, list(_servers.values()))
     if "server" in want:
         record_poll_metrics()
+    if "gpu" in want or "node" in want:
+        from ..store import get_hardware_stats
+
+        hw = get_hardware_stats()
+        if "gpu" in want:
+            for h in hosts:
+                if h.get("mode", "pull") == "push":
+                    continue
+                hd = _hosts.get(h["name"])
+                if hd and hd.get("status") == "ok" and hd.get("gpus"):
+                    hw.record_gpu_sample(h["name"], hd["gpus"])
+        if "node" in want:
+            for nd in node_rows:
+                if nd.get("mode", "pull") == "push":
+                    continue
+                nd_data = _nodes.get(nd["name"])
+                if nd_data and nd_data.get("status") == "ok":
+                    hw.record_node_sample(nd["name"], nd_data)
 
 
 def revision() -> int:
@@ -446,7 +479,7 @@ def revision() -> int:
 # --------------------------------------------------------------------------- #
 # Telemetry Rollups Persistence & Pruning
 # --------------------------------------------------------------------------- #
-_last_prune = 0.0
+_last_rollup = 0.0
 _last_rollup_flush_warn = 0.0
 
 
@@ -532,65 +565,21 @@ async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
     flush instead of silently destroying that minute's telemetry.
     """
     from ..store import get_live_stats
+    from ...services.telemetry_rollup import flush_1m_batch
 
     stats = get_live_stats()
     rollups = stats.take_minute_rollups()
     if not rollups:
         return 0
 
-    async def _do_flush(sess: AsyncSession) -> int:
-        count = 0
-        for r in rollups:
-            data = {k: v for k, v in r.items() if k != "ttft_list"}
-            insert_stmt = _get_insert_stmt(sess, ModelTelemetryRollup)
-            stmt = insert_stmt.values(**data)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["bucket_time", "server", "model"],
-                set_={
-                    "server_type": stmt.excluded.server_type,
-                    "requests": ModelTelemetryRollup.requests + stmt.excluded.requests,
-                    "errors": ModelTelemetryRollup.errors + stmt.excluded.errors,
-                    "prompt_tokens": ModelTelemetryRollup.prompt_tokens + stmt.excluded.prompt_tokens,
-                    "completion_tokens": ModelTelemetryRollup.completion_tokens + stmt.excluded.completion_tokens,
-                    "total_tokens": ModelTelemetryRollup.total_tokens + stmt.excluded.total_tokens,
-                    "delta_events": ModelTelemetryRollup.delta_events + stmt.excluded.delta_events,
-                    "ttft_sum_ms": ModelTelemetryRollup.ttft_sum_ms + stmt.excluded.ttft_sum_ms,
-                    "ttft_count": ModelTelemetryRollup.ttft_count + stmt.excluded.ttft_count,
-                    "ttft_p50_ms": func.coalesce(stmt.excluded.ttft_p50_ms, ModelTelemetryRollup.ttft_p50_ms),
-                    "ttft_p90_ms": func.coalesce(stmt.excluded.ttft_p90_ms, ModelTelemetryRollup.ttft_p90_ms),
-                    "itl_sum_ms": ModelTelemetryRollup.itl_sum_ms + stmt.excluded.itl_sum_ms,
-                    "itl_count": ModelTelemetryRollup.itl_count + stmt.excluded.itl_count,
-                    "duration_sum_ms": ModelTelemetryRollup.duration_sum_ms + stmt.excluded.duration_sum_ms,
-                    "decode_tps_sum": ModelTelemetryRollup.decode_tps_sum + stmt.excluded.decode_tps_sum,
-                    "decode_n": ModelTelemetryRollup.decode_n + stmt.excluded.decode_n,
-                    "waiting_sum": ModelTelemetryRollup.waiting_sum + stmt.excluded.waiting_sum,
-                    "generating_sum": ModelTelemetryRollup.generating_sum + stmt.excluded.generating_sum,
-                    "samples_count": ModelTelemetryRollup.samples_count + stmt.excluded.samples_count,
-                    "server_rps_sum": ModelTelemetryRollup.server_rps_sum + stmt.excluded.server_rps_sum,
-                    "server_tok_s_sum": ModelTelemetryRollup.server_tok_s_sum + stmt.excluded.server_tok_s_sum,
-                    "server_running_sum": ModelTelemetryRollup.server_running_sum + stmt.excluded.server_running_sum,
-                    "server_waiting_sum": ModelTelemetryRollup.server_waiting_sum + stmt.excluded.server_waiting_sum,
-                    "kv_cache_pct_sum": ModelTelemetryRollup.kv_cache_pct_sum + stmt.excluded.kv_cache_pct_sum,
-                    "server_scrape_count": ModelTelemetryRollup.server_scrape_count + stmt.excluded.server_scrape_count,
-                    "prefix_hit_pct_sum": ModelTelemetryRollup.prefix_hit_pct_sum + stmt.excluded.prefix_hit_pct_sum,
-                    "prefix_hit_count": ModelTelemetryRollup.prefix_hit_count + stmt.excluded.prefix_hit_count,
-                    "spec_accept_pct_sum": ModelTelemetryRollup.spec_accept_pct_sum + stmt.excluded.spec_accept_pct_sum,
-                    "spec_accept_count": ModelTelemetryRollup.spec_accept_count + stmt.excluded.spec_accept_count,
-                },
-            )
-            await sess.execute(stmt)
-            count += 1
-        await sess.commit()
-        return count
-
     try:
         if session is not None:
-            n = await _do_flush(session)
+            n = await flush_1m_batch(session, rollups)
         else:
             from ...database import get_session_context
 
             async with get_session_context() as sess:
-                n = await _do_flush(sess)
+                n = await flush_1m_batch(sess, rollups)
     except BaseException:
         # Includes CancelledError (e.g. app shutdown mid-flush): release the
         # take so the counters are retried, never silently stranded in-flight.
@@ -598,6 +587,39 @@ async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
         raise
     stats.confirm_minute_rollups(rollups)
     return n
+
+
+async def flush_hardware_rollups(session: AsyncSession | None = None) -> int:
+    """Flush pending 1-minute GPU and node metric rollups (leader-only)."""
+    from ..store import get_hardware_stats
+    from ...services.telemetry_rollup import flush_gpu_1m_batch, flush_node_1m_batch
+
+    hw = get_hardware_stats()
+    gpu_rows, node_rows = hw.take_hw_rollups()
+    if not gpu_rows and not node_rows:
+        return 0
+
+    async def _do(sess: AsyncSession) -> int:
+        n = 0
+        if gpu_rows:
+            n += await flush_gpu_1m_batch(sess, gpu_rows)
+        if node_rows:
+            n += await flush_node_1m_batch(sess, node_rows)
+        return n
+
+    try:
+        if session is not None:
+            total = await _do(session)
+        else:
+            from ...database import get_session_context
+
+            async with get_session_context() as sess:
+                total = await _do(sess)
+    except BaseException:
+        hw.release_hw_rollups(gpu_rows, node_rows)
+        raise
+    hw.confirm_hw_rollups(gpu_rows, node_rows)
+    return total
 
 
 async def prune_old_telemetry_rollups(session: AsyncSession | None = None, days: int = 30) -> int:
@@ -666,6 +688,40 @@ async def publish_replica() -> None:
     )
 
 
+async def publish_targets() -> None:
+    """Publish leader's scraped servers, gpu_hosts, and nodes snapshot to Redis."""
+    client = await _get_redis()
+    if client is None:
+        return
+    payload = {
+        "instance": _instance(),
+        "generated_at": _iso(),
+        "servers": list(_servers.values()),
+        "gpu_hosts": list(_hosts.values()),
+        "nodes": list(_nodes.values()),
+    }
+    ttl = max(15, int(_interval() * 3))
+    await asyncio.wait_for(
+        client.set(TARGETS_KEY, json.dumps(payload, default=str), ex=ttl),
+        timeout=2.0,
+    )
+
+
+async def read_cluster_targets() -> dict | None:
+    """Read cluster target snapshots published by the leader, or None."""
+    client = await _get_redis()
+    if client is None:
+        return None
+    try:
+        raw = await asyncio.wait_for(client.get(TARGETS_KEY), timeout=2.0)
+        if not raw:
+            return None
+        return json.loads(raw)
+    except Exception as e:
+        logger.debug("observability: target read from Redis failed: %s", e)
+        return None
+
+
 async def read_replica_payloads() -> dict[str, dict] | None:
     """{instance: payload} for every live replica, or None when Redis is not configured/reachable."""
     client = await _get_redis()
@@ -705,9 +761,13 @@ def _advance(prev_due: float, step: float, now: float) -> float:
 async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     """Heavy bookkeeping that only needs to run once per model-server tick.
 
-    ``gpu_fast`` just means the GPU cadence is faster than the model-server one;
-    the tail is the same work either way."""
-    global _last_prune, _last_rollup_flush_warn
+    All replicas publish their local LiveStats, flush 1m request counters, and
+    flush agent records. Only the cluster leader flushes hardware rollups,
+    publishes scraped target snapshots, evaluates alerts, and runs 1h/1d rollups.
+    """
+    global _last_rollup, _last_rollup_flush_warn
+    from .. import leader
+
     try:
         await publish_replica()
     except asyncio.CancelledError:
@@ -729,6 +789,33 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
                 "data is retried until it lands): %s", e,
             )
     try:
+        from ..agents import flush_agent_records
+
+        await flush_agent_records()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning("observability: agent flush skipped: %s", e)
+
+    is_ldr = await leader.try_acquire_leader()
+    if not is_ldr:
+        return
+
+    try:
+        await flush_hardware_rollups()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: hardware rollup flush skipped: %s", e)
+
+    try:
+        await publish_targets()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: targets publish skipped: %s", e)
+
+    try:
         # License-gated separately from collection: alert_center alone can be off.
         if _capability("alert_center"):
             from ...alerts.incidents import alert_tick
@@ -738,22 +825,17 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
         raise
     except Exception as e:
         logger.debug("observability: alert tick skipped: %s", e)
-    try:
-        from ..agents import flush_agent_records
 
-        await flush_agent_records()
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        logger.warning("observability: agent flush skipped: %s", e)
-    if _clock() - _last_prune > 3600:
-        _last_prune = _clock()
+    if _clock() - _last_rollup >= ROLLUP_INTERVAL_S:
+        _last_rollup = _clock()
         try:
-            await prune_old_telemetry_rollups()
+            from ...services.telemetry_rollup import run_rollup_once
+
+            await run_rollup_once()
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.debug("observability: retention prune skipped: %s", e)
+            logger.warning("observability: tiered rollup skipped: %s", e)
 
 
 async def poller_loop() -> None:
@@ -765,7 +847,6 @@ async def poller_loop() -> None:
     few milliseconds, so the extra requests cost almost nothing (no extra
     NVML/rocm-smi or /proc work) while GPU numbers on the dashboard look and
     stay live. Model servers keep their own, heavier cadence."""
-    global _last_prune
     interval = _interval()
     gpu_iv = _gpu_interval()
     client = httpx.AsyncClient(timeout=httpx.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S))

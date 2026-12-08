@@ -1,12 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
 import { type Column, DataTable } from "@/components/ui/data-table";
+import { Select } from "@/components/ui/field";
 import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { serversQuery } from "@/features/servers/api";
 import { api } from "@/lib/api";
@@ -50,6 +52,39 @@ export function SpendPage() {
     open: false,
     n: 0,
   });
+  const [modelProviderFilter, setModelProviderFilter] = useState("");
+  const [pricingProviderFilter, setPricingProviderFilter] = useState("");
+  const [pricingSourceFilter, setPricingSourceFilter] = useState("");
+
+  const modelProviders = useMemo(
+    () => Array.from(new Set((models.data ?? []).map((m) => m.provider))).sort(),
+    [models.data],
+  );
+  const pricingProviders = useMemo(
+    () => Array.from(new Set((pricing.data ?? []).map((p) => p.provider))).sort(),
+    [pricing.data],
+  );
+
+  const filteredModels = useMemo(
+    () =>
+      models.data?.filter((m) => {
+        if (modelProviderFilter && m.provider !== modelProviderFilter) return false;
+        return true;
+      }),
+    [models.data, modelProviderFilter],
+  );
+
+  const filteredPricing = useMemo(
+    () =>
+      pricing.data?.filter((p) => {
+        if (pricingProviderFilter && p.provider !== pricingProviderFilter) return false;
+        if (pricingSourceFilter === "provider_catalog" && p.source !== "provider_catalog")
+          return false;
+        if (pricingSourceFilter === "manual" && p.source === "provider_catalog") return false;
+        return true;
+      }),
+    [pricing.data, pricingProviderFilter, pricingSourceFilter],
+  );
 
   const remove = useApiMutation((id: number) => api(`/admin/pricing/${id}`, { method: "DELETE" }), {
     success: "Rate deleted",
@@ -194,18 +229,21 @@ export function SpendPage() {
       header: <span className="sr-only">Actions</span>,
       align: "right",
       cell: (p) => (
-        <div className="flex justify-end gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setDialog((d) => ({ open: true, editing: p, n: d.n + 1 }))}
-          >
-            Edit
-          </Button>
-          <Button size="sm" variant="ghost" className="text-down" onClick={() => onDelete(p)}>
-            Delete
-          </Button>
-        </div>
+        <RowActions
+          actions={[
+            {
+              icon: Pencil,
+              label: `Edit rate for ${p.model}`,
+              onClick: () => setDialog((d) => ({ open: true, editing: p, n: d.n + 1 })),
+            },
+            {
+              icon: Trash2,
+              label: `Delete rate for ${p.model}`,
+              tone: "danger",
+              onClick: () => void onDelete(p),
+            },
+          ]}
+        />
       ),
     },
   ];
@@ -253,6 +291,8 @@ export function SpendPage() {
           columns={ownerColumns}
           rowKey={(r) => r.owner_id}
           loading={owners.isPending}
+          searchText={(r) => r.owner_id}
+          searchLabel="Filter projects"
           initialSort={{ id: "cost", desc: true }}
           empty={
             <EmptyState title="No spend recorded this month">
@@ -270,13 +310,36 @@ export function SpendPage() {
         />
         <DataTable
           caption="Spend by model"
-          rows={models.data}
+          rows={filteredModels}
           columns={modelColumns}
           rowKey={(r) => `${r.provider}/${r.model}`}
           loading={models.isPending}
+          searchText={(r) => `${r.model} ${r.provider}`}
+          searchLabel="Filter models"
+          toolbar={
+            <Select
+              aria-label="Filter model spend by provider"
+              className="h-8 w-auto text-xs"
+              value={modelProviderFilter}
+              onChange={(e) => setModelProviderFilter(e.target.value)}
+            >
+              <option value="">All providers</option>
+              {modelProviders.map((prov) => (
+                <option key={prov} value={prov}>
+                  {prov}
+                </option>
+              ))}
+            </Select>
+          }
           initialSort={{ id: "cost", desc: true }}
           empty={
-            <EmptyState title="No model spend this month">Nothing has been priced yet.</EmptyState>
+            modelProviderFilter ? (
+              "No model spend matches the selected provider."
+            ) : (
+              <EmptyState title="No model spend this month">
+                Nothing has been priced yet.
+              </EmptyState>
+            )
           }
         />
       </Panel>
@@ -313,25 +376,56 @@ export function SpendPage() {
         ) : (
           <DataTable
             caption="Token rates"
-            rows={pricing.data}
+            rows={filteredPricing}
             columns={pricingColumns}
             rowKey={(p) => String(p.id)}
             loading={pricing.isPending}
             searchText={(p) => `${p.model} ${p.provider}`}
             searchLabel="Filter rates"
+            toolbar={
+              <>
+                <Select
+                  aria-label="Filter rates by provider"
+                  className="h-8 w-auto text-xs"
+                  value={pricingProviderFilter}
+                  onChange={(e) => setPricingProviderFilter(e.target.value)}
+                >
+                  <option value="">All providers</option>
+                  {pricingProviders.map((prov) => (
+                    <option key={prov} value={prov}>
+                      {prov}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  aria-label="Filter rates by source"
+                  className="h-8 w-auto text-xs"
+                  value={pricingSourceFilter}
+                  onChange={(e) => setPricingSourceFilter(e.target.value)}
+                >
+                  <option value="">All sources</option>
+                  <option value="provider_catalog">Catalog</option>
+                  <option value="manual">Manual</option>
+                </Select>
+              </>
+            }
             initialSort={{ id: "model" }}
             empty={
-              <EmptyState
-                title="No rates yet"
-                action={
-                  <Button variant="secondary" onClick={() => sync.mutate(undefined)}>
-                    Sync catalog
-                  </Button>
-                }
-              >
-                Sync the provider catalog for list prices, or add a rate for a model the catalog
-                does not know.
-              </EmptyState>
+              pricingProviderFilter || pricingSourceFilter ? (
+                "No token rates match the selected filters."
+              ) : (
+                <EmptyState
+                  title="No rates yet"
+                  action={
+                    <Button variant="secondary" onClick={() => sync.mutate(undefined)}>
+                      Sync catalog
+                    </Button>
+                  }
+                >
+                  Sync the provider catalog for list prices, or add a rate for a model the catalog
+                  does not know.
+                </EmptyState>
+              )
             }
           />
         )}

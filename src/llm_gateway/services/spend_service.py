@@ -411,10 +411,8 @@ async def upsert_model_pricing(
     if existing:
         existing.input_cost_per_1m = float(input_cost_per_1m)
         existing.output_cost_per_1m = float(output_cost_per_1m)
-        if cached_input_cost_per_1m is not None:
-            existing.cached_input_cost_per_1m = float(cached_input_cost_per_1m)
-        if description is not None:
-            existing.description = description
+        existing.cached_input_cost_per_1m = float(cached_input_cost_per_1m) if cached_input_cost_per_1m is not None else None
+        existing.description = description
         existing.source = "manual"
         existing.updated_at = now
         session.add(existing)

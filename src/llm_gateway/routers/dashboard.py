@@ -38,10 +38,9 @@ RANGE_HOURS = {"1h": 1, "24h": 24, "7d": 168, "30d": 720}
 
 # Admin JSON is per-user session data: never cache it in a shared proxy.
 _CACHE_CTRL = "private, max-age=10, stale-while-revalidate=45"
-# Long-duration aggregates: the client refreshes them daily, so a longer
-# private freshness window (plus a generous stale window) is safe and cheap.
-_CACHE_CTRL_DAILY = "private, max-age=3600, stale-while-revalidate=86400"
-_CACHE_CTRL_MODELS = "private, max-age=300, stale-while-revalidate=3600"
+# Aggregates the dashboard polls at (or above) a 10 s cadence: keep browser
+# HTTP-cache freshness at or below the refresh interval so polls see new data.
+_CACHE_CTRL_MINUTES = "private, max-age=60, stale-while-revalidate=600"
 
 
 def _now() -> datetime:
@@ -254,37 +253,14 @@ _rollup_schema_warned = False
 
 async def _rollup_rows(session: AsyncSession, since: datetime, server: Optional[str], model: Optional[str],
                        until: Optional[datetime] = None):
-    """Telemetry rollup rows in [since, until).
-
-    On a deployment whose database predates the rollup migrations, the
-    SELECT fails (missing table/columns). The dashboard should show empty
-    cards, not a 500 that also takes down the alert/cache/security/backend
-    cards sharing the overview endpoint — so degrade to an empty result and
-    log one warning pointing at the migration job.
-    """
+    """Telemetry rollup rows in [since, until) via the tiered planner (no flush-on-read)."""
     global _rollup_schema_warned
-    from ..observability.collect.poller import flush_telemetry_rollups
+    from ..services.telemetry_rollup import query_model_rows_for_range
 
     try:
-        await flush_telemetry_rollups(session)
-    except Exception:
-        # A failed statement aborts the open transaction on Postgres; roll
-        # back so the read below runs against a fresh one.
-        try:
-            await session.rollback()
-        except Exception:
-            pass
-
-    stmt = select(ModelTelemetryRollup).where(ModelTelemetryRollup.bucket_time >= since)
-    if until is not None:
-        stmt = stmt.where(ModelTelemetryRollup.bucket_time < until)
-    if server:
-        stmt = stmt.where(ModelTelemetryRollup.server == server)
-    if model:
-        stmt = stmt.where(ModelTelemetryRollup.model == model)
-    stmt = stmt.order_by(ModelTelemetryRollup.bucket_time.asc())
-    try:
-        return (await session.execute(stmt)).scalars().all()
+        return await query_model_rows_for_range(
+            session, since=since, until=until, server=server, model=model
+        )
     except Exception:
         if not _rollup_schema_warned:
             _rollup_schema_warned = True
@@ -302,10 +278,13 @@ async def _rollup_rows(session: AsyncSession, since: datetime, server: Optional[
 
 
 def _ttft_weighted(rows, field: str) -> Optional[float]:
-    """Count-weighted mean of a per-bucket percentile field. Bucket p50/p90
-    values can't be re-percentiled exactly, so the UI shows these as
-    approximations ("~p50"). Weighting by ttft_count keeps quiet minutes from
-    skewing the window average."""
+    """Compute percentile from merged ttft_hist when available, else count-weighted mean."""
+    from ..observability.store import merge_histograms, percentile_from_hist
+
+    hist = merge_histograms([getattr(r, "ttft_hist", None) for r in rows])
+    if sum(hist) > 0:
+        p = 0.5 if field == "ttft_p50_ms" else 0.9
+        return percentile_from_hist(hist, p)
     num = den = 0.0
     for r in rows:
         v = getattr(r, field, None)
@@ -343,20 +322,32 @@ async def _traffic_range(session: AsyncSession, now: datetime, range_key: str,
         if idx < 0:
             continue
         b = acc.setdefault(idx, {"requests": 0, "tokens": 0, "errors": 0,
-                                "ttft_sum": 0.0, "ttft_count": 0, "p50": [], "p90": []})
+                                "ttft_sum": 0.0, "ttft_count": 0, "p50": [], "p90": [], "hists": []})
         b["requests"] += r.requests
         b["tokens"] += r.total_tokens
         b["errors"] += r.errors
         b["ttft_sum"] += r.ttft_sum_ms
         b["ttft_count"] += r.ttft_count
+        if getattr(r, "ttft_hist", None):
+            b["hists"].append(r.ttft_hist)
         if r.ttft_p50_ms is not None and r.ttft_count > 0:
             b["p50"].append((r.ttft_p50_ms, r.ttft_count))
         if r.ttft_p90_ms is not None and r.ttft_count > 0:
             b["p90"].append((r.ttft_p90_ms, r.ttft_count))
 
+    from ..observability.store import merge_histograms, percentile_from_hist
+
     def wmean(pairs):
         den = sum(c for _, c in pairs)
         return round(sum(v * c for v, c in pairs) / den, 1) if den else None
+
+    def bucket_pct(b_dict, field, p):
+        if not b_dict:
+            return None
+        merged = merge_histograms(b_dict["hists"])
+        if sum(merged) > 0:
+            return percentile_from_hist(merged, p)
+        return wmean(b_dict[field])
 
     series = []
     for i in range(n_buckets):
@@ -371,8 +362,8 @@ async def _traffic_range(session: AsyncSession, now: datetime, range_key: str,
             "total_tokens": b["tokens"] if b else 0,
             "errors": b["errors"] if b else 0,
             "avg_ttft_ms": round(b["ttft_sum"] / b["ttft_count"], 1) if b and b["ttft_count"] else None,
-            "ttft_p50_ms": wmean(b["p50"]) if b else None,
-            "ttft_p90_ms": wmean(b["p90"]) if b else None,
+            "ttft_p50_ms": bucket_pct(b, "p50", 0.5),
+            "ttft_p90_ms": bucket_pct(b, "p90", 0.9),
         })
 
     tot_reqs = sum(r.requests for r in rows)
@@ -506,7 +497,7 @@ async def dashboard_spend(
     """14-day spend trajectory. Daily-bucketed data, so the client refreshes
     it about once a day; Cache-Control reflects that."""
     payload = await _spend(session, _now())
-    cached = _cache_headers(payload, response, request, _CACHE_CTRL_DAILY)
+    cached = _cache_headers(payload, response, request, _CACHE_CTRL_MINUTES)
     return cached if cached is not None else payload
 
 
@@ -521,7 +512,7 @@ async def dashboard_top_models(
     now = _now()
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     payload = {"top_models": await _top_models(session, month_start)}
-    cached = _cache_headers(payload, response, request, _CACHE_CTRL_MODELS)
+    cached = _cache_headers(payload, response, request, _CACHE_CTRL_MINUTES)
     return cached if cached is not None else payload
 
 

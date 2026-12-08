@@ -1,13 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
-import { Eye, KeyRound, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Link } from "@tanstack/react-router";
+import { KeyRound, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
 import { type Column, DataTable } from "@/components/ui/data-table";
+import { Select } from "@/components/ui/field";
 import { Badge, EmptyState, Page, PageHeader } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { StatusBadge } from "@/components/ui/status";
 import { atLeast, hasCap, type UIContext, useUIContext } from "@/features/session/api";
+import { tierLabel } from "@/features/settings/logic";
 import { useApiMutation } from "@/lib/mutation";
 import { deleteProject, type IssuedKey, type Owner, ownersQuery, userEmailsQuery } from "./api";
 import { KeyRevealDialog, KeysDialog } from "./keys-dialog";
@@ -38,7 +42,7 @@ function LockedProjects({ ctx }: { ctx: UIContext }) {
           title="Projects are not in your plan"
           action={
             <a
-              href="/app/settings?tab=license"
+              href="/settings?tab=license"
               className="inline-flex h-9 items-center rounded-control bg-accent px-4 text-sm font-medium text-accent-ink hover:bg-accent-hover"
             >
               View plans
@@ -65,11 +69,24 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
     open: false,
     key: "",
   });
+  const [typeFilter, setTypeFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+
+  const filteredOwners = useMemo(
+    () =>
+      owners.data?.filter((o) => {
+        if (typeFilter && o.type !== typeFilter) return false;
+        if (statusFilter === "active" && !o.is_active) return false;
+        if (statusFilter === "inactive" && o.is_active) return false;
+        return true;
+      }),
+    [owners.data, typeFilter, statusFilter],
+  );
 
   const emailById = new Map((users.data ?? []).map((u) => [u.id, u.email]));
   const remove = useApiMutation((id: string) => deleteProject(id), {
     success: (_r, id) => `Deleted project ${id}.`,
-    invalidate: [ownersQuery.queryKey],
+    invalidate: [ownersQuery.queryKey, ["ui-context"]],
   });
 
   async function onDelete(o: Owner) {
@@ -113,6 +130,7 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
     {
       id: "description",
       header: "Description",
+      sortValue: (o) => o.description ?? "",
       cell: (o) =>
         o.description ? (
           <span className="line-clamp-2 text-caption text-ink-muted">{o.description}</span>
@@ -124,6 +142,7 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
     {
       id: "access",
       header: "Access",
+      sortValue: (o) => (o.is_active ? 2 : 0) + (o.block_endpoints ? 1 : 0),
       cell: (o) => (
         <div className="flex flex-wrap gap-1.5">
           <StatusBadge
@@ -142,47 +161,85 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
       header: <span className="sr-only">Actions</span>,
       align: "right",
       cell: (o) => (
-        <div className="flex justify-end gap-1">
-          <Button size="sm" variant="ghost" onClick={() => setDialogs({ kind: "keys", owner: o })}>
-            <KeyRound aria-hidden /> Keys
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setDialogs({ kind: "perms", owner: o })}>
-            <Eye aria-hidden /> Permissions
-          </Button>
-          {isManager && (
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={`Edit ${o.name}`}
-              onClick={() => setDialogs({ kind: "form", owner: o })}
-            >
-              <Pencil aria-hidden />
-            </Button>
-          )}
-          {isManager && (
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={`Delete ${o.name}`}
-              className="text-down hover:text-down"
-              onClick={() => onDelete(o)}
-            >
-              <Trash2 aria-hidden />
-            </Button>
-          )}
-        </div>
+        <RowActions
+          actions={[
+            {
+              icon: KeyRound,
+              label: `Keys for ${o.name}`,
+              onClick: () => setDialogs({ kind: "keys", owner: o }),
+            },
+            {
+              icon: ShieldCheck,
+              label: `Permissions for ${o.name}`,
+              onClick: () => setDialogs({ kind: "perms", owner: o }),
+            },
+            {
+              icon: Pencil,
+              label: `Edit ${o.name}`,
+              hidden: !isManager,
+              onClick: () => setDialogs({ kind: "form", owner: o }),
+            },
+            {
+              icon: Trash2,
+              label: `Delete ${o.name}`,
+              tone: "danger",
+              hidden: !isManager,
+              onClick: () => void onDelete(o),
+            },
+          ]}
+        />
       ),
     },
   ];
+
+  const maxProjects = ctx.limits?.max_projects ?? null;
+  const usedProjects = owners.data
+    ? owners.data.filter((o) => o.is_active).length
+    : (ctx.usage?.projects ?? 0);
+  const atProjectLimit = maxProjects !== null && usedProjects >= maxProjects;
 
   return (
     <Page>
       <PageHeader
         title="Projects & keys"
-        description="Projects hold API keys, model permissions and access settings."
+        description={
+          maxProjects !== null ? (
+            <span>
+              Projects hold API keys, model permissions and access settings ·{" "}
+              <span className="readout">
+                {usedProjects} of {maxProjects}
+              </span>{" "}
+              projects ({tierLabel(ctx.tier)})
+              {atProjectLimit && (
+                <>
+                  {" "}
+                  ·{" "}
+                  <Link
+                    to="/settings"
+                    search={{ tab: "license" }}
+                    className="font-medium text-accent-fg underline"
+                  >
+                    Upgrade
+                  </Link>
+                </>
+              )}
+            </span>
+          ) : (
+            "Projects hold API keys, model permissions and access settings."
+          )
+        }
         actions={
           isManager && (
-            <Button variant="primary" onClick={() => setDialogs({ kind: "form", owner: "new" })}>
+            <Button
+              variant="primary"
+              disabled={atProjectLimit}
+              title={
+                atProjectLimit
+                  ? `Project limit reached (${maxProjects} on ${tierLabel(ctx.tier)}). Upgrade from Settings › License.`
+                  : undefined
+              }
+              onClick={() => setDialogs({ kind: "form", owner: "new" })}
+            >
               <Plus aria-hidden /> New project
             </Button>
           )
@@ -195,31 +252,59 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
         />
         <DataTable
           caption="Projects"
-          rows={owners.data}
+          rows={filteredOwners}
           loading={owners.isPending}
           rowKey={(o) => o.id}
           columns={columns}
           searchText={(o) => `${o.name} ${o.id} ${o.description ?? ""}`}
           searchLabel="Filter projects"
+          toolbar={
+            <>
+              <Select
+                aria-label="Filter by project type"
+                className="h-8 w-auto text-xs"
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value)}
+              >
+                <option value="">All types</option>
+                <option value="user">Personal</option>
+                <option value="project">Team</option>
+              </Select>
+              <Select
+                aria-label="Filter by project status"
+                className="h-8 w-auto text-xs"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+              >
+                <option value="">All statuses</option>
+                <option value="active">Active</option>
+                <option value="inactive">Inactive</option>
+              </Select>
+            </>
+          }
           initialSort={{ id: "project" }}
           empty={
-            <EmptyState
-              title="No projects yet"
-              action={
-                isManager ? (
-                  <Button
-                    variant="primary"
-                    onClick={() => setDialogs({ kind: "form", owner: "new" })}
-                  >
-                    <Plus aria-hidden /> New project
-                  </Button>
-                ) : undefined
-              }
-            >
-              {isManager
-                ? "Create a project, then issue an API key for it."
-                : "Ask a manager to create a project for you."}
-            </EmptyState>
+            typeFilter || statusFilter ? (
+              "No projects match the selected filters."
+            ) : (
+              <EmptyState
+                title="No projects yet"
+                action={
+                  isManager ? (
+                    <Button
+                      variant="primary"
+                      onClick={() => setDialogs({ kind: "form", owner: "new" })}
+                    >
+                      <Plus aria-hidden /> New project
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {isManager
+                  ? "Create a project, then issue an API key for it."
+                  : "Ask a manager to create a project for you."}
+              </EmptyState>
+            )
           }
         />
       </Panel>

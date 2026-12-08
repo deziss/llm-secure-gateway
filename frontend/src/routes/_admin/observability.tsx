@@ -1,6 +1,6 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { z } from "zod";
-import { ObservabilityPage } from "@/features/observability/observability-page";
+import { legacyObservabilityTarget } from "@/features/observability/logic";
 import { atLeast, uiContextQuery } from "@/features/session/api";
 
 const search = z.object({
@@ -9,6 +9,8 @@ const search = z.object({
       "models",
       "groups",
       "gpus",
+      "hardware",
+      "nodes",
       "infrastructure",
       "deployments",
       "gateway",
@@ -24,9 +26,9 @@ const search = z.object({
 
 export const Route = createFileRoute("/_admin/observability")({
   validateSearch: search,
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, search: s }) => {
     const ctx = await context.queryClient.ensureQueryData(uiContextQuery);
     if (!atLeast(ctx, "manager")) throw redirect({ to: "/" });
+    throw redirect({ ...legacyObservabilityTarget(s.tab), replace: true });
   },
-  component: ObservabilityPage,
 });

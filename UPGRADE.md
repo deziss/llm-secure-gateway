@@ -1,5 +1,17 @@
 # Upgrade Guide
 
+## Upgrading to v2.1.0: Observability 2.1, tiered rollups & push agents
+
+- **Migration `023_obs_tiers`** adds `model_telemetry_1h`, `model_telemetry_1d`, `gpu_metrics_1m`, `gpu_metrics_1h`, `node_metrics_1m`, `node_metrics_1h`, `ttft_hist` and composite `(server, model, bucket_time)` + Postgres BRIN indexes on `model_telemetry_rollups`, `mode` + `token_hash` on `gpu_host` and `node_hosts`, and the partial unique index `uq_alert_incidents_firing` on `alert_incidents`.
+  - Standard compose runs it automatically via `migrate`. On a dev stack:
+    `docker exec -w /app llm-gateway python scripts/migrate.py && docker restart llm-gateway`
+  - Rollback: `python scripts/migrate.py --downgrade` once.
+- **UI routes served at root `/` & Observe split**: The admin UI moved from `/app` to `/` (`base: "/"`). Observability is now the **Observe** sidebar group (`/observe/models`, `/observe/infrastructure`, `/observe/traces`, `/observe/alerts`) plus **System › Data sources** (`/data-sources`). Legacy `/app/*`, `/observability?tab=...`, and `/admin/observability` URLs redirect automatically; reverse proxies routing static assets by path should expose `/assets/*` instead of `/app/assets/*` (keeping `/app/*` if serving old bookmarks directly).
+- **Tiered retention** is unified in `retention_service` (the poller's hard-coded 30-day prune was removed). New env defaults: `OBS_RETENTION_1M_DAYS=7`, `OBS_RETENTION_1H_DAYS=90`, `OBS_RETENTION_1D_DAYS=400`, `OBS_RETENTION_GPU_1M_DAYS=3`, `OBS_RETENTION_INCIDENTS_DAYS=90`. See `docs/OBSERVABILITY.md`.
+- **Push-mode GPU agents (`llm-gpu-agent` 2.1.0+)**: Pull remains default. To push behind NAT/firewalls, set host mode to `push` in **Data sources**, generate a per-host token, and set `GPU_AGENT_PUSH_URL=https://<gateway>/api/v1/agents/ingest` + `GPU_AGENT_PUSH_TOKEN=<token>`.
+- **Reports**: new read-only feature at **Observe › Reports** (`/reports`) with `GET /admin/reports/data` and `POST /admin/reports/pdf`. No migration, no env var, no config. Reverse proxies that route the admin UI by path need `/reports` added next to the other UI paths; PDFs are returned inline as base64 JSON, so no extra buffering is required.
+- **Community projects**: Community tier now enables **Projects & keys** with a quota of **1 active project** (HTTP `402` on creating a second). Paid tiers remain unlimited unless capped via `max_projects`.
+
 ## Upgrading to v2.0.0: new admin UI
 
 - **The admin UI moved to `/app`.** Old URLs redirect, so bookmarks and links in sent emails keep

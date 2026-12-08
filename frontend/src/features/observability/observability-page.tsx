@@ -33,7 +33,8 @@ export function ObservabilityPage() {
   const { tab } = route.useSearch();
   const navigate = route.useNavigate();
   const visible = visibleTabs(ctx);
-  const active = resolveTab(tab, visible);
+  const mappedTab: ObsTab = tab === "hardware" ? "gpus" : tab === "nodes" ? "infrastructure" : tab;
+  const active = resolveTab(mappedTab, visible);
 
   const transport = useObsStream(enabled);
   const live = useQuery({

@@ -27,8 +27,9 @@ export function Tabs<V extends string>({
             key={t.value}
             value={t.value}
             className={cn(
-              "relative -mb-px inline-flex h-10 shrink-0 items-center gap-1.5 border-b-2 border-transparent px-3 text-sm font-medium text-ink-muted transition-colors hover:text-ink",
-              "data-[selected]:border-accent data-[selected]:font-semibold data-[selected]:text-ink",
+              "relative -mb-px inline-flex h-9 shrink-0 items-center gap-1.5 rounded-t-control border-b-2 border-transparent px-3.5 text-sm font-medium text-ink-muted transition-colors hover:bg-inset hover:text-ink",
+              "data-[selected]:border-accent data-[selected]:bg-accent-soft data-[selected]:font-semibold data-[selected]:text-accent-fg data-[selected]:hover:border-accent data-[selected]:hover:bg-accent-soft data-[selected]:hover:text-accent-fg",
+              "aria-selected:border-accent aria-selected:bg-accent-soft aria-selected:font-semibold aria-selected:text-accent-fg",
             )}
           >
             {t.label}

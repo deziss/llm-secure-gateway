@@ -6,10 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.routing import APIRoute
 from fastapi.responses import StreamingResponse
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from ..models import LLMBackend
+from ..models import LLMBackend, BackendType
 from ..services import ConfigService, get_config_service
 from ..database import get_session
 from ..pagination import pagination_params
@@ -40,9 +40,18 @@ class BackendUpdate(BaseModel):
     allowed_endpoints: Optional[List[str]] = None
     metrics_url: Optional[str] = None
     dashboard_url: Optional[str] = None
+    backend_type: Optional[BackendType] = None
+    server_type: Optional[BackendType] = None
     # Sent by the edit form all along but silently dropped until these were declared.
     translation_mode: Optional[str] = None
     normalize_thinking: Optional[bool] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_server_type(cls, data):
+        if isinstance(data, dict) and "server_type" in data and "backend_type" not in data:
+            data = {**data, "backend_type": data["server_type"]}
+        return data
 
 
 def _clean_optional_url(value: Optional[str]) -> Optional[str]:
@@ -157,7 +166,10 @@ async def update_backend(
     session: AsyncSession = Depends(get_session),
     user = Depends(require_manager)
 ) -> LLMBackend:
-    updates = update.dict(exclude_unset=True)
+    updates = update.model_dump(exclude_unset=True) if hasattr(update, "model_dump") else update.dict(exclude_unset=True)
+    updates.pop("server_type", None)
+    if "backend_type" in updates and updates["backend_type"] is None:
+        updates.pop("backend_type")
     # A masked api_key (e.g. "sk-...cdef" from the UI) means "no change".
     if is_masked(str(updates.get("api_key") or "")):
         updates.pop("api_key", None)
@@ -168,11 +180,22 @@ async def update_backend(
     for url_field in ("metrics_url", "dashboard_url"):
         if url_field in updates:
             updates[url_field] = _clean_optional_url(updates[url_field])
+    existing = await service.get_backend(session, name)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Backend not found")
+    old_type = getattr(existing.backend_type, "value", str(existing.backend_type))
+    type_changed = False
+    if "backend_type" in updates:
+        new_type = getattr(updates["backend_type"], "value", str(updates["backend_type"]))
+        type_changed = new_type != old_type
     backend = await service.update_backend(session, name, updates)
     if not backend:
         raise HTTPException(status_code=404, detail="Backend not found")
     await session.commit()
     await session.refresh(backend)
+    if type_changed:
+        from ..observability.collect.servers import drop_rate_state
+        drop_rate_state(name)
     return _masked(backend)
 
 @router.delete("/{name}")

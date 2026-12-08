@@ -6,7 +6,12 @@ from fastapi import HTTPException
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../src")))
 
 from llm_gateway.licensing.models import LicenseState, LicenseTier
-from llm_gateway.licensing.entitlements import check_backend_quota, check_key_quota, require_feature
+from llm_gateway.licensing.entitlements import (
+    check_backend_quota,
+    check_key_quota,
+    check_project_quota,
+    require_feature,
+)
 
 def test_backend_quota_enforcement():
     community_state = LicenseState(
@@ -107,6 +112,26 @@ def test_community_unlimited_flag_never_applies_to_paid_tier(monkeypatch):
             check_backend_quota(current_count=5)
     finally:
         client.state, client.license_key = prev_state, prev_key
+
+
+def test_project_quota_enforcement():
+    community_state = LicenseState(tier=LicenseTier.COMMUNITY)
+    check_project_quota(current_count=0, state=community_state)
+    with pytest.raises(HTTPException) as exc:
+        check_project_quota(current_count=1, state=community_state)
+    assert exc.value.status_code == 402
+    assert "Project limit reached (1 on community tier)" in exc.value.detail
+
+    # Pro and Enterprise allow unlimited projects unless explicitly capped
+    check_project_quota(current_count=50, state=LicenseState(tier=LicenseTier.PRO, is_community=False))
+    check_project_quota(current_count=50, state=LicenseState(tier=LicenseTier.ENTERPRISE, is_community=False))
+
+    # Explicit override caps
+    capped = LicenseState(tier=LicenseTier.PRO, is_community=False, limits={"max_projects": 3})
+    check_project_quota(current_count=2, state=capped)
+    with pytest.raises(HTTPException) as exc2:
+        check_project_quota(current_count=3, state=capped)
+    assert exc2.value.status_code == 402
 
 
 def test_community_unlimited_flag_off_blocks(monkeypatch):

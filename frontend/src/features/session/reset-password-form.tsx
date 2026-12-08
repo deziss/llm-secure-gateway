@@ -9,7 +9,7 @@ import { PasswordInput } from "./password-input";
 
 type Stage = "checking" | "invalid" | "form" | "done";
 
-/** Reached from the emailed link: /app/reset-password?token=... */
+/** Reached from the emailed link: /reset-password?token=... */
 export function ResetPasswordForm({ token }: { token: string }) {
   const [stage, setStage] = useState<Stage>(token ? "checking" : "invalid");
   const [password, setPassword] = useState("");

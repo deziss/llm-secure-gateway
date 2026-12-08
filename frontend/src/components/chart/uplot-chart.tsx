@@ -1,6 +1,26 @@
 import { useEffect, useRef, useState } from "react";
-import uPlot, { type AlignedData, type Options } from "uplot";
-import "uplot/dist/uPlot.min.css";
+import type uPlot from "uplot";
+import type { AlignedData, Options } from "uplot";
+
+type UPlotCtor = typeof uPlot;
+
+let uPlotMod: UPlotCtor | null = null;
+let uPlotPromise: Promise<UPlotCtor> | null = null;
+let cachedBars: uPlot.Series.PathBuilder | undefined;
+let cachedSmooth: uPlot.Series.PathBuilder | undefined;
+
+function loadUPlot(): Promise<UPlotCtor> {
+  if (uPlotMod) return Promise.resolve(uPlotMod);
+  if (!uPlotPromise) {
+    uPlotPromise = Promise.all([import("uplot"), import("uplot/dist/uPlot.min.css")]).then(
+      ([mod]) => {
+        uPlotMod = mod.default;
+        return mod.default;
+      },
+    );
+  }
+  return uPlotPromise;
+}
 
 /** Reads a design token at draw time so charts follow the theme. */
 export const token = (name: string) =>
@@ -23,8 +43,9 @@ export type BuildOptions = (size: {
 }) => Omit<Options, "width" | "height">;
 
 /**
- * Thin uPlot wrapper: sizes to its container, rebuilds on theme change,
- * and updates data in place without recreating the plot.
+ * Thin uPlot wrapper: dynamically imports `uplot` to keep it out of the entry
+ * chunk, sizes to its container, rebuilds on theme change, and updates data
+ * in place without recreating the plot.
  */
 export function UPlotChart({
   data,
@@ -51,17 +72,27 @@ export function UPlotChart({
   useEffect(() => {
     const el = host.current;
     if (!el) return;
-    const width = el.clientWidth || 600;
-    const opts = { ...buildRef.current({ width, height }), width, height } as Options;
-    const u = new uPlot(opts, dataRef.current, el);
-    plot.current = u;
-    const ro = new ResizeObserver(([entry]) => {
-      if (entry) u.setSize({ width: Math.floor(entry.contentRect.width), height });
+    let cancelled = false;
+    let ro: ResizeObserver | null = null;
+    let instance: uPlot | null = null;
+
+    void loadUPlot().then((UPlot) => {
+      if (cancelled || !host.current) return;
+      const width = el.clientWidth || 600;
+      const opts = { ...buildRef.current({ width, height }), width, height } as Options;
+      const u = new UPlot(opts, dataRef.current, el);
+      instance = u;
+      plot.current = u;
+      ro = new ResizeObserver(([entry]) => {
+        if (entry) u.setSize({ width: Math.floor(entry.contentRect.width), height });
+      });
+      ro.observe(el);
     });
-    ro.observe(el);
+
     return () => {
-      ro.disconnect();
-      u.destroy();
+      cancelled = true;
+      ro?.disconnect();
+      instance?.destroy();
       plot.current = null;
     };
   }, [height, themeKey]);
@@ -86,5 +117,16 @@ export function axis(extra: Partial<uPlot.Axis> = {}): uPlot.Axis {
   };
 }
 
-export const barsPath = uPlot.paths.bars?.({ size: [0.7, 48], radius: 0.15 });
-export const smoothPath = uPlot.paths.spline?.();
+export const barsPath: uPlot.Series.PathBuilder = (u, sidx, idx0, idx1) => {
+  if (!cachedBars && uPlotMod) {
+    cachedBars = uPlotMod.paths.bars?.({ size: [0.7, 48], radius: 0.15 });
+  }
+  return cachedBars ? cachedBars(u, sidx, idx0, idx1) : null;
+};
+
+export const smoothPath: uPlot.Series.PathBuilder = (u, sidx, idx0, idx1) => {
+  if (!cachedSmooth && uPlotMod) {
+    cachedSmooth = uPlotMod.paths.spline?.();
+  }
+  return cachedSmooth ? cachedSmooth(u, sidx, idx0, idx1) : null;
+};

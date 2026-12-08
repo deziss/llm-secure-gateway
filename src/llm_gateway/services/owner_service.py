@@ -10,6 +10,9 @@ from ..models import Owner, OwnerType, ProviderKey
 logger = logging.getLogger(__name__)
 
 
+_NULLABLE_OWNER_FIELDS = frozenset({"monthly_budget_usd", "description", "email"})
+
+
 class OwnerService:
     def __init__(self):
         raw_key = os.getenv("ENCRYPTION_KEY")
@@ -50,7 +53,9 @@ class OwnerService:
         if not owner:
             return None
         for key, value in updates.items():
-            if value is not None and hasattr(owner, key):
+            if not hasattr(owner, key):
+                continue
+            if value is not None or key in _NULLABLE_OWNER_FIELDS:
                 setattr(owner, key, value)
         session.add(owner)
         return owner

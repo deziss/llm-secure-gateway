@@ -8,6 +8,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { EmptyState } from "@/components/ui/page";
+import { RowActions } from "@/components/ui/row-actions";
 import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
 import { enc, type ModelServer, type PullLine, pullModel, serversKeys } from "./api";
@@ -168,15 +169,17 @@ export function ManageModelsDialog({
               {server.models.map((m) => (
                 <li key={m} className="flex items-center justify-between gap-3 px-3 py-2">
                   <span className="readout min-w-0 break-all text-sm">{m}</span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Delete model ${m}`}
-                    onClick={() => remove(m)}
-                    disabled={removeModel.isPending}
-                  >
-                    <Trash2 aria-hidden />
-                  </Button>
+                  <RowActions
+                    actions={[
+                      {
+                        icon: Trash2,
+                        label: `Delete model ${m}`,
+                        tone: "danger",
+                        disabled: removeModel.isPending,
+                        onClick: () => void remove(m),
+                      },
+                    ]}
+                  />
                 </li>
               ))}
             </ul>

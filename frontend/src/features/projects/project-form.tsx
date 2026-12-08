@@ -59,7 +59,7 @@ function ProjectForm({ editing, onDone }: { editing: Owner | null; onDone: () =>
         : createProject(projectBody(v, true)),
     {
       success: (_r, v) => (editing ? `Saved ${v.name.trim()}.` : `Created project ${v.id.trim()}.`),
-      invalidate: [ownersQuery.queryKey],
+      invalidate: [ownersQuery.queryKey, ["ui-context"]],
       onSuccess: onDone,
     },
   );
@@ -130,24 +130,45 @@ function ProjectForm({ editing, onDone }: { editing: Owner | null; onDone: () =>
           />
         )}
       </Field>
-      <Field
-        label="Max active API keys"
-        hint={`From ${KEY_MAX_MIN} to ${KEY_MAX_MAX}. Issuing past this limit is refused.`}
-        error={errors.maxKeys}
-      >
-        {(p) => (
-          <Input
-            {...p}
-            type="number"
-            inputMode="numeric"
-            min={KEY_MAX_MIN}
-            max={KEY_MAX_MAX}
-            value={values.maxKeys}
-            onChange={(e) => set("maxKeys", e.target.value)}
-            className="readout max-w-32"
-          />
-        )}
-      </Field>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field
+          label="Max active API keys"
+          hint={`From ${KEY_MAX_MIN} to ${KEY_MAX_MAX}. Issuing past this limit is refused.`}
+          error={errors.maxKeys}
+        >
+          {(p) => (
+            <Input
+              {...p}
+              type="number"
+              inputMode="numeric"
+              min={KEY_MAX_MIN}
+              max={KEY_MAX_MAX}
+              value={values.maxKeys}
+              onChange={(e) => set("maxKeys", e.target.value)}
+              className="readout max-w-32"
+            />
+          )}
+        </Field>
+        <Field
+          label="Monthly budget (USD)"
+          hint="Optional. Blank means unlimited."
+          error={errors.monthlyBudget}
+        >
+          {(p) => (
+            <Input
+              {...p}
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="any"
+              placeholder="Unlimited"
+              value={values.monthlyBudget}
+              onChange={(e) => set("monthlyBudget", e.target.value)}
+              className="readout max-w-40"
+            />
+          )}
+        </Field>
+      </div>
       <Checkbox
         label="Security hardening: block dangerous endpoints for this project"
         checked={values.blockEndpoints}

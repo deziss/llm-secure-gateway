@@ -1,4 +1,4 @@
-"""Old admin-UI URLs keep working: each redirects to its /app route, query intact."""
+"""Old admin-UI URLs keep working: each redirects to its root UI route, query intact."""
 
 import pytest
 
@@ -16,9 +16,9 @@ async def test_legacy_url_redirects(client, old, new):
 @pytest.mark.asyncio
 async def test_query_string_survives(client):
     r = await client.get("/auth/reset-password?token=abc.def", follow_redirects=False)
-    assert r.headers["location"] == "/app/reset-password?token=abc.def"
-    r = await client.get("/auth/login?next=/app/servers", follow_redirects=False)
-    assert r.headers["location"] == "/app/login?next=/app/servers"
+    assert r.headers["location"] == "/reset-password?token=abc.def"
+    r = await client.get("/auth/login?next=/servers", follow_redirects=False)
+    assert r.headers["location"] == "/login?next=/servers"
 
 
 def test_reset_email_links_to_the_app():
@@ -27,7 +27,7 @@ def test_reset_email_links_to_the_app():
     import llm_gateway.services.email_service as es
 
     src = Path(es.__file__).read_text()
-    assert "/app/reset-password?token=" in src
+    assert "/reset-password?token=" in src
     assert "/auth/reset_password" not in src
 
 

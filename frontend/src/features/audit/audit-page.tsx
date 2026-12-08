@@ -62,6 +62,7 @@ export function AuditPage() {
     {
       id: "when",
       header: "When",
+      sortValue: (e) => e.timestamp ?? "",
       cell: (e) => {
         const d = parseUtc(e.timestamp);
         return (
@@ -78,6 +79,7 @@ export function AuditPage() {
     {
       id: "event",
       header: "Event",
+      sortValue: (e) => e.event_type,
       cell: (e) => (
         <span className="readout text-caption font-semibold text-ink">{e.event_type}</span>
       ),
@@ -85,6 +87,7 @@ export function AuditPage() {
     {
       id: "identity",
       header: "Identity",
+      sortValue: (e) => e.identity ?? e.ip_address ?? "",
       cell: (e) => (
         <div className="min-w-0">
           <p className="truncate text-sm text-ink">{e.identity ?? "—"}</p>
@@ -95,6 +98,7 @@ export function AuditPage() {
     {
       id: "resource",
       header: "Resource",
+      sortValue: (e) => e.resource ?? "",
       className: "hidden md:table-cell",
       cell: (e) => (
         <span className="readout block max-w-xs truncate text-caption text-ink-muted">
@@ -105,6 +109,7 @@ export function AuditPage() {
     {
       id: "decision",
       header: "Decision",
+      sortValue: (e) => e.decision,
       cell: (e) => (
         <StatusBadge health={decisionHealth(e.decision)} label={decisionLabel(e.decision)} />
       ),
@@ -112,6 +117,7 @@ export function AuditPage() {
     {
       id: "details",
       header: "Details",
+      sortValue: (e) => metaSummary(e.metadata).head,
       className: "hidden lg:table-cell",
       cell: (e) => <EventDetails meta={e.metadata} />,
     },
@@ -142,7 +148,7 @@ export function AuditPage() {
           <p className="font-semibold">Audit logging is off</p>
           <p className="mt-1 text-ink-muted">
             Events are not being saved. Turn on ENABLE_AUDIT_DB under{" "}
-            <a href="/app/settings?tab=compliance" className="font-medium text-accent-fg underline">
+            <a href="/settings?tab=compliance" className="font-medium text-accent-fg underline">
               Settings, Compliance
             </a>
             .

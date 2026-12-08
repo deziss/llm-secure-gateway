@@ -11,6 +11,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from ..database import get_session_context
@@ -88,16 +89,34 @@ async def apply_findings(findings: list[Finding], notify: bool = True) -> dict:
                 started_at=now, summary=f.summary, detail=f.detail or {},
                 value=f.value, notified_count=0,
             )
-            session.add(inc)
-            await session.flush()
+            try:
+                async with session.begin_nested():
+                    session.add(inc)
+                    await session.flush()
+            except IntegrityError:
+                existing = (await session.execute(
+                    select(AlertIncident).where(
+                        AlertIncident.rule_id == f.rule_id,
+                        AlertIncident.target == f.target,
+                        AlertIncident.state == "firing",
+                    )
+                )).scalars().first()
+                if existing is not None:
+                    existing.value = f.value
+                    existing.summary = f.summary
+                    existing.detail = f.detail
+                    session.add(existing)
+                    firing[key] = existing
+                stats["suppressed"] += 1
+                continue
             stats["fired"] += 1
+            firing[key] = inc
             if notify:
                 if await notify_mod.notify_firing(inc):
                     inc.notified_count += 1
                     inc.last_notified_at = now
                     session.add(inc)
                     stats["notified"] += 1
-                firing[key] = inc
         await session.commit()
     return stats
 

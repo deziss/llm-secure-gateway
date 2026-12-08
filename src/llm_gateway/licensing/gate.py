@@ -49,7 +49,8 @@ def _tier_default(tier: LicenseTier, name: str) -> bool:
         return True
     if tier == LicenseTier.PRO:
         return name in _PAID_DEFAULTS_ON
-    return False
+    # Community includes project management (capped at 1 project via entitlements).
+    return name == "projects"
 
 
 def capability(name: str) -> bool:
@@ -95,17 +96,20 @@ def effective_limits(state: LicenseState) -> Dict[str, Optional[int]]:
     """Display-ready quota map for the admin UI: ``None`` means unlimited.
 
     Pure function on a ``LicenseState`` so it is unit-testable without the
-    licensing singleton. Community defaults (2 backends / 5 keys) stay numbers;
-    enterprise is unlimited on every axis.
+    licensing singleton. Community defaults (2 backends / 5 keys / 1 project) stay
+    numbers; enterprise is unlimited on every axis.
     """
+    from .entitlements import resolve_max_projects
+
     if state.tier == LicenseTier.ENTERPRISE:
-        return {"max_backends": None, "max_keys": None}
+        return {"max_backends": None, "max_keys": None, "max_projects": None}
     # Absent keys must mirror entitlements.check_*_quota, which caps at these
     # tier defaults — the display may never promise more than enforcement grants.
     limits = state.limits if isinstance(state.limits, dict) else {}
     return {
         "max_backends": _limit_or_none(limits.get("max_backends", 2)),
         "max_keys": _limit_or_none(limits.get("max_keys", 5)),
+        "max_projects": resolve_max_projects(state),
     }
 
 

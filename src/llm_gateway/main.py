@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import pathlib
@@ -64,6 +65,40 @@ async def create_default_admin() -> None:
                 session.add(admin_user)
                 await session.commit()
                 logging.getLogger(__name__).info("Updated default admin password to match environment config.")
+
+async def flush_all_buffers() -> None:
+    """Flush every pending in-memory observability buffer to Postgres.
+
+    Called on graceful shutdown so a redeploy/restart doesn't discard the last
+    poll window. Each buffer is flushed separately because the poll loop only
+    flushes hardware rollups on the leader and agent records on any tick — a
+    replica that ingested push-mode agent samples (or proxied LLM steps) as a
+    follower would otherwise drop its un-flushed window on exit. Each flush is
+    at-least-once (take -> confirm/release), so a failure leaves the data in
+    memory rather than destroying it, and one failing buffer never blocks the
+    others. The per-flush timeout keeps a hung DB from pushing shutdown past
+    the container stop grace period.
+
+    Returns when every flush has been attempted; failures are logged, not
+    raised, because shutdown must continue either way.
+    """
+    from .observability.agents import flush_agent_records
+    from .observability.collect.poller import (
+        flush_hardware_rollups,
+        flush_telemetry_rollups,
+    )
+
+    log = logging.getLogger(__name__)
+    for name, flush in (
+        ("telemetry rollup", flush_telemetry_rollups),
+        ("hardware rollup", flush_hardware_rollups),
+        ("agent records", flush_agent_records),
+    ):
+        try:
+            await asyncio.wait_for(flush(), timeout=3)
+        except Exception as exc:
+            log.warning("%s shutdown flush skipped: %s", name, exc)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -145,13 +180,7 @@ async def lifespan(app: FastAPI):
         for t in (poll_task, k8s_task, integ_task, ret_task, rot_task, pv_task):
             if t is not None:
                 t.cancel()
-        # Persist the last in-memory telemetry minutes before the process dies,
-        # so a redeploy/restart doesn't discard the current minute's data.
-        try:
-            from .observability.collect.poller import flush_telemetry_rollups
-            await asyncio.wait_for(flush_telemetry_rollups(), timeout=5)
-        except Exception as exc:
-            logging.getLogger(__name__).warning("telemetry rollup shutdown flush skipped: %s", exc)
+        await flush_all_buffers()
         if lic_task is not None:
             lic_task.cancel()
         try:
@@ -260,6 +289,8 @@ app.include_router(users_router)
 app.include_router(settings_router)
 app.include_router(audit_router)
 app.include_router(dashboard_router)
+from .routers.reports import router as reports_router
+app.include_router(reports_router)
 app.include_router(bots_router)
 app.include_router(aliases_router)
 app.include_router(spend_router)
@@ -270,16 +301,7 @@ app.include_router(notifications_router, dependencies=_alert_center_gate)
 
 app.mount("/static", StaticFiles(directory=str(pathlib.Path(__file__).resolve().parent / "static")), name="static")
 
-# These MUST be registered before the proxy catch-all /{path:path}
-@app.get("/")
-async def root() -> dict:
-    return {
-        "service": "Secure LLM Gateway",
-        "version": _VERSION,
-        "docs": "/docs",
-        "health": "/health",
-    }
-
+# Health and favicon MUST be registered before the proxy catch-all /{path:path}
 @app.get("/health")
 async def health_check() -> dict:
     """Liveness + basic readiness check: verifies DB is reachable."""
@@ -316,6 +338,11 @@ try:
     from .observability.api import router as observability_router
     app.include_router(
         observability_router,
+        dependencies=[Depends(_require_gate_obs("observability"))],
+    )
+    from .observability.ingest import router as ingest_router
+    app.include_router(
+        ingest_router,
         dependencies=[Depends(_require_gate_obs("observability"))],
     )
 except ImportError as exc:

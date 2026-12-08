@@ -4,7 +4,7 @@ from typing import Optional, List, Dict
 from sqlalchemy import DateTime, String, TypeDecorator
 from sqlmodel import SQLModel, Field, Column, Relationship
 from pydantic import computed_field, model_validator
-from sqlalchemy import JSON, UniqueConstraint, Index, Text
+from sqlalchemy import JSON, UniqueConstraint, Index, Text, text as sa_text
 from datetime import datetime, timezone
 
 # All timestamp columns in this database are `TIMESTAMP WITHOUT TIME ZONE` and
@@ -136,6 +136,8 @@ class GpuHost(SQLModel, table=True):
     url: str = Field(description="Base URL of the agent or exporter")
     source: str = Field(default="agent", description="agent | dcgm | nvidia_smi_exporter | amd_exporter")
     enabled: bool = Field(default=True)
+    mode: str = Field(default="pull", max_length=16, description="pull | push")
+    token_hash: Optional[str] = Field(default=None, max_length=128, description="SHA-256 hex digest of push ingest token")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
 
 class ObsIntegration(SQLModel, table=True):
@@ -184,6 +186,7 @@ class APIKeyCreate(SQLModel):
     max_concurrency: Optional[int] = Field(default=None, description="Max concurrent in-flight requests (None=unlimited)")
     rotate_interval_days: Optional[int] = Field(default=None, description="Auto-rotate: schedule a replacement every N days (None=disabled)")
     rotation_grace_days: int = Field(default=7, description="Overlap window in days when this key is rotated")
+    monthly_budget_usd: Optional[float] = Field(default=None, description="Monthly spend limit in USD (None=unlimited)")
 
 class APIKey(SQLModel, table=True):
     key_hash: str = Field(primary_key=True, index=True)
@@ -245,6 +248,7 @@ class OwnerResponse(SQLModel):
     is_active: bool = True
     description: Optional[str] = None
     max_keys: int = 5
+    monthly_budget_usd: Optional[float] = None
     # Linked auth user, so the UI can show who a project belongs to.
     user_id: Optional[str] = None
     created_at: datetime
@@ -334,6 +338,7 @@ class LLMBotResponse(SQLModel):
     enabled: bool
     history_limit: int
     created_at: datetime
+    webhook_url: Optional[str] = None
 
 # ── v0.6.0: Resilience & Financial Governance ────────────────────────
 
@@ -409,12 +414,12 @@ class ModelTelemetryRollup(SQLModel, table=True):
     __tablename__ = "model_telemetry_rollups"
     __table_args__ = (
         UniqueConstraint("bucket_time", "server", "model", name="uq_telemetry_bucket_server_model"),
-        Index("ix_telemetry_bucket_time", "bucket_time"),
         Index("ix_telemetry_server_model", "server", "model"),
+        Index("ix_telemetry_server_model_bucket", "server", "model", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    bucket_time: datetime = Field(index=True, sa_type=DateTime(timezone=False), description="UTC minute bucket (truncated to minute)")
+    bucket_time: datetime = Field(sa_type=DateTime(timezone=False), description="UTC minute bucket (truncated to minute)")
     server: str = Field(index=True, max_length=64)
     server_type: str = Field(default="unknown", max_length=32)
     model: str = Field(index=True, max_length=128)
@@ -434,6 +439,7 @@ class ModelTelemetryRollup(SQLModel, table=True):
     ttft_count: int = Field(default=0)
     ttft_p50_ms: Optional[float] = Field(default=None)
     ttft_p90_ms: Optional[float] = Field(default=None)
+    ttft_hist: List[int] = Field(default_factory=list, sa_column=Column(JSON))
     itl_sum_ms: float = Field(default=0.0)
     itl_count: int = Field(default=0)
     duration_sum_ms: float = Field(default=0.0)
@@ -490,6 +496,14 @@ class AlertIncident(SQLModel, table=True):
     __table_args__ = (
         Index("ix_alert_incidents_state", "state"),
         Index("ix_alert_incidents_rule_target", "rule_id", "target"),
+        Index(
+            "uq_alert_incidents_firing",
+            "rule_id",
+            "target",
+            unique=True,
+            sqlite_where=sa_text("state = 'firing'"),
+            postgresql_where=sa_text("state = 'firing'"),
+        ),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -543,8 +557,210 @@ class NodeHost(SQLModel, table=True):
     source: str = Field(default="node_exporter", max_length=32,
                         description="node_exporter | cadvisor | linux_agent")
     enabled: bool = Field(default=True)
+    mode: str = Field(default="pull", max_length=16, description="pull | push")
+    token_hash: Optional[str] = Field(default=None, max_length=128, description="SHA-256 hex digest of push ingest token")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+
+
+class ModelTelemetry1h(SQLModel, table=True):
+    """1-hour aggregated telemetry rollup per (server, model)."""
+    __tablename__ = "model_telemetry_1h"
+    __table_args__ = (
+        UniqueConstraint("bucket_time", "server", "model", name="uq_telemetry_1h_bucket_server_model"),
+        Index("ix_telemetry_1h_server_model_bucket", "server", "model", "bucket_time"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bucket_time: datetime = Field(sa_type=DateTime(timezone=False))
+    server: str = Field(max_length=64)
+    server_type: str = Field(default="unknown", max_length=32)
+    model: str = Field(max_length=128)
+    requests: int = Field(default=0)
+    errors: int = Field(default=0)
+    prompt_tokens: int = Field(default=0)
+    completion_tokens: int = Field(default=0)
+    total_tokens: int = Field(default=0)
+    delta_events: int = Field(default=0)
+    ttft_sum_ms: float = Field(default=0.0)
+    ttft_count: int = Field(default=0)
+    ttft_p50_ms: Optional[float] = Field(default=None)
+    ttft_p90_ms: Optional[float] = Field(default=None)
+    ttft_hist: List[int] = Field(default_factory=list, sa_column=Column(JSON))
+    itl_sum_ms: float = Field(default=0.0)
+    itl_count: int = Field(default=0)
+    duration_sum_ms: float = Field(default=0.0)
+    decode_tps_sum: float = Field(default=0.0)
+    decode_n: int = Field(default=0)
+    waiting_sum: int = Field(default=0)
+    generating_sum: int = Field(default=0)
+    samples_count: int = Field(default=0)
+    server_rps_sum: float = Field(default=0.0)
+    server_tok_s_sum: float = Field(default=0.0)
+    server_running_sum: int = Field(default=0)
+    server_waiting_sum: int = Field(default=0)
+    kv_cache_pct_sum: float = Field(default=0.0)
+    server_scrape_count: int = Field(default=0)
+    prefix_hit_pct_sum: float = Field(default=0.0)
+    prefix_hit_count: int = Field(default=0)
+    spec_accept_pct_sum: float = Field(default=0.0)
+    spec_accept_count: int = Field(default=0)
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+
+
+class ModelTelemetry1d(SQLModel, table=True):
+    """1-day aggregated telemetry rollup per (server, model)."""
+    __tablename__ = "model_telemetry_1d"
+    __table_args__ = (
+        UniqueConstraint("bucket_time", "server", "model", name="uq_telemetry_1d_bucket_server_model"),
+        Index("ix_telemetry_1d_server_model_bucket", "server", "model", "bucket_time"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bucket_time: datetime = Field(sa_type=DateTime(timezone=False))
+    server: str = Field(max_length=64)
+    server_type: str = Field(default="unknown", max_length=32)
+    model: str = Field(max_length=128)
+    requests: int = Field(default=0)
+    errors: int = Field(default=0)
+    prompt_tokens: int = Field(default=0)
+    completion_tokens: int = Field(default=0)
+    total_tokens: int = Field(default=0)
+    delta_events: int = Field(default=0)
+    ttft_sum_ms: float = Field(default=0.0)
+    ttft_count: int = Field(default=0)
+    ttft_p50_ms: Optional[float] = Field(default=None)
+    ttft_p90_ms: Optional[float] = Field(default=None)
+    ttft_hist: List[int] = Field(default_factory=list, sa_column=Column(JSON))
+    itl_sum_ms: float = Field(default=0.0)
+    itl_count: int = Field(default=0)
+    duration_sum_ms: float = Field(default=0.0)
+    decode_tps_sum: float = Field(default=0.0)
+    decode_n: int = Field(default=0)
+    waiting_sum: int = Field(default=0)
+    generating_sum: int = Field(default=0)
+    samples_count: int = Field(default=0)
+    server_rps_sum: float = Field(default=0.0)
+    server_tok_s_sum: float = Field(default=0.0)
+    server_running_sum: int = Field(default=0)
+    server_waiting_sum: int = Field(default=0)
+    kv_cache_pct_sum: float = Field(default=0.0)
+    server_scrape_count: int = Field(default=0)
+    prefix_hit_pct_sum: float = Field(default=0.0)
+    prefix_hit_count: int = Field(default=0)
+    spec_accept_pct_sum: float = Field(default=0.0)
+    spec_accept_count: int = Field(default=0)
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+
+
+class GpuMetrics1m(SQLModel, table=True):
+    """1-minute aggregated GPU metrics per (host, gpu_index)."""
+    __tablename__ = "gpu_metrics_1m"
+    __table_args__ = (
+        UniqueConstraint("bucket_time", "host", "gpu_index", name="uq_gpu_1m_bucket_host_idx"),
+        Index("ix_gpu_1m_host_idx_bucket", "host", "gpu_index", "bucket_time"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bucket_time: datetime = Field(sa_type=DateTime(timezone=False))
+    host: str = Field(max_length=64)
+    gpu_index: int
+    uuid: Optional[str] = Field(default=None, max_length=128)
+    util_min: Optional[float] = None
+    util_avg: Optional[float] = None
+    util_max: Optional[float] = None
+    mem_pct_min: Optional[float] = None
+    mem_pct_avg: Optional[float] = None
+    mem_pct_max: Optional[float] = None
+    mem_used_mib_avg: Optional[float] = None
+    mem_total_mib: Optional[float] = None
+    temp_min: Optional[float] = None
+    temp_avg: Optional[float] = None
+    temp_max: Optional[float] = None
+    power_min: Optional[float] = None
+    power_avg: Optional[float] = None
+    power_max: Optional[float] = None
+    xid_max: Optional[int] = None
+    ecc_max: Optional[int] = None
+    sample_count: int = Field(default=0)
+
+
+class GpuMetrics1h(SQLModel, table=True):
+    """1-hour aggregated GPU metrics per (host, gpu_index)."""
+    __tablename__ = "gpu_metrics_1h"
+    __table_args__ = (
+        UniqueConstraint("bucket_time", "host", "gpu_index", name="uq_gpu_1h_bucket_host_idx"),
+        Index("ix_gpu_1h_host_idx_bucket", "host", "gpu_index", "bucket_time"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bucket_time: datetime = Field(sa_type=DateTime(timezone=False))
+    host: str = Field(max_length=64)
+    gpu_index: int
+    uuid: Optional[str] = Field(default=None, max_length=128)
+    util_min: Optional[float] = None
+    util_avg: Optional[float] = None
+    util_max: Optional[float] = None
+    mem_pct_min: Optional[float] = None
+    mem_pct_avg: Optional[float] = None
+    mem_pct_max: Optional[float] = None
+    mem_used_mib_avg: Optional[float] = None
+    mem_total_mib: Optional[float] = None
+    temp_min: Optional[float] = None
+    temp_avg: Optional[float] = None
+    temp_max: Optional[float] = None
+    power_min: Optional[float] = None
+    power_avg: Optional[float] = None
+    power_max: Optional[float] = None
+    xid_max: Optional[int] = None
+    ecc_max: Optional[int] = None
+    sample_count: int = Field(default=0)
+
+
+class NodeMetrics1m(SQLModel, table=True):
+    """1-minute aggregated node metrics per host."""
+    __tablename__ = "node_metrics_1m"
+    __table_args__ = (
+        UniqueConstraint("bucket_time", "host", name="uq_node_1m_bucket_host"),
+        Index("ix_node_1m_host_bucket", "host", "bucket_time"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bucket_time: datetime = Field(sa_type=DateTime(timezone=False))
+    host: str = Field(max_length=64)
+    cpu_avg: Optional[float] = None
+    cpu_max: Optional[float] = None
+    mem_pct_avg: Optional[float] = None
+    mem_pct_max: Optional[float] = None
+    disk_pct_avg: Optional[float] = None
+    disk_pct_max: Optional[float] = None
+    net_rx_bps_avg: Optional[float] = None
+    net_tx_bps_avg: Optional[float] = None
+    load_1m_avg: Optional[float] = None
+    sample_count: int = Field(default=0)
+
+
+class NodeMetrics1h(SQLModel, table=True):
+    """1-hour aggregated node metrics per host."""
+    __tablename__ = "node_metrics_1h"
+    __table_args__ = (
+        UniqueConstraint("bucket_time", "host", name="uq_node_1h_bucket_host"),
+        Index("ix_node_1h_host_bucket", "host", "bucket_time"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bucket_time: datetime = Field(sa_type=DateTime(timezone=False))
+    host: str = Field(max_length=64)
+    cpu_avg: Optional[float] = None
+    cpu_max: Optional[float] = None
+    mem_pct_avg: Optional[float] = None
+    mem_pct_max: Optional[float] = None
+    disk_pct_avg: Optional[float] = None
+    disk_pct_max: Optional[float] = None
+    net_rx_bps_avg: Optional[float] = None
+    net_tx_bps_avg: Optional[float] = None
+    load_1m_avg: Optional[float] = None
+    sample_count: int = Field(default=0)
 
 
 class AgentRun(SQLModel, table=True):

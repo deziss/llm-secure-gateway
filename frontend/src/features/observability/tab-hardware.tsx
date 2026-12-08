@@ -1,6 +1,9 @@
-import { type ReactNode, useState } from "react";
-import { type Column, DataTable } from "@/components/ui/data-table";
-import { EmptyState, Stat } from "@/components/ui/page";
+import { Search } from "lucide-react";
+import { type ReactNode, useMemo, useState } from "react";
+import { type Column, DataTable, Pager } from "@/components/ui/data-table";
+import { Select } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Badge, EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Segmented } from "@/components/ui/segmented";
 import { atLeast, useUIContext } from "@/features/session/api";
@@ -8,7 +11,15 @@ import { cn } from "@/lib/cn";
 import { fmtAge, parseUtc } from "@/lib/format";
 import { fmtBytes, fmtFixed, fmtMiB, fmtPctOr, fmtUptime } from "./fmt";
 import { GpuHostAdmin, NodeHostAdmin } from "./host-admin";
-import type { GpuDevice, GpuHost, GpuProcess, NodeHost, ObsGroup, ObsPayload } from "./types";
+import type {
+  GpuDevice,
+  GpuHost,
+  GpuProcess,
+  NodeContainer,
+  NodeHost,
+  ObsGroup,
+  ObsPayload,
+} from "./types";
 
 const num = (v: number | null | undefined, digits = 0) =>
   v == null || !Number.isFinite(v)
@@ -54,10 +65,69 @@ function Pill({ tone, children }: { tone: "ok" | "warn" | "down" | "muted"; chil
 
 const VIEW_KEY = "obs.groupsView";
 
+const GROUPS_CARD_PAGE_SIZE = 16;
+
+function hostMatchesStatus(
+  host: { enabled?: boolean; status?: string },
+  status: "all" | "ok" | "error" | "disabled",
+): boolean {
+  if (status === "all") return true;
+  if (status === "disabled") return host.enabled === false;
+  if (host.enabled === false) return false;
+  if (status === "ok") return !host.status || host.status === "ok";
+  return Boolean(host.status && host.status !== "ok");
+}
+
+function groupHasActiveTraffic(g: ObsGroup): boolean {
+  return (
+    g.totals.rps_60s > 0 ||
+    g.totals.generating > 0 ||
+    g.instances.some((i) => i.has_traffic || i.rps_60s > 0 || (i.generating ?? 0) > 0)
+  );
+}
+
+function groupHasQueuedTraffic(g: ObsGroup): boolean {
+  return (
+    (g.totals.server_waiting ?? g.totals.waiting) > 0 ||
+    g.instances.some((i) => (i.server_waiting ?? i.waiting ?? 0) > 0)
+  );
+}
+
 export function GroupsTab({ live }: { live: ObsPayload }) {
   const [view, setView] = useState<"cards" | "list">(() =>
     localStorage.getItem(VIEW_KEY) === "list" ? "list" : "cards",
   );
+  const [cardPage, setCardPage] = useState(0);
+  const [cardQuery, setCardQuery] = useState("");
+  const [serverFilter, setServerFilter] = useState("");
+  const [trafficFilter, setTrafficFilter] = useState<"all" | "active" | "queued">("all");
+
+  const servers = useMemo(
+    () => Array.from(new Set(live.groups.flatMap((g) => g.instances.map((i) => i.server)))).sort(),
+    [live.groups],
+  );
+
+  const filteredBase = useMemo(
+    () =>
+      live.groups.filter((g) => {
+        if (serverFilter && !g.instances.some((i) => i.server === serverFilter)) return false;
+        if (trafficFilter === "active" && !groupHasActiveTraffic(g)) return false;
+        if (trafficFilter === "queued" && !groupHasQueuedTraffic(g)) return false;
+        return true;
+      }),
+    [live.groups, serverFilter, trafficFilter],
+  );
+
+  const cardGroups = useMemo(() => {
+    const needle = cardQuery.trim().toLowerCase();
+    if (!needle) return filteredBase;
+    return filteredBase.filter((g) =>
+      `${g.group} ${g.instances.map((i) => `${i.model} ${i.server}`).join(" ")}`
+        .toLowerCase()
+        .includes(needle),
+    );
+  }, [filteredBase, cardQuery]);
+
   const pick = (v: "cards" | "list") => {
     setView(v);
     try {
@@ -77,6 +147,40 @@ export function GroupsTab({ live }: { live: ObsPayload }) {
       onChange={pick}
     />
   );
+  const filterControls = (
+    <>
+      <Select
+        aria-label="Filter by server"
+        className="w-40"
+        value={serverFilter}
+        onChange={(e) => {
+          setServerFilter(e.target.value);
+          setCardPage(0);
+        }}
+      >
+        <option value="">All servers</option>
+        {servers.map((s) => (
+          <option key={s} value={s}>
+            {s}
+          </option>
+        ))}
+      </Select>
+      <Select
+        aria-label="Filter by traffic"
+        className="w-36"
+        value={trafficFilter}
+        onChange={(e) => {
+          setTrafficFilter(e.target.value as "all" | "active" | "queued");
+          setCardPage(0);
+        }}
+      >
+        <option value="all">All traffic</option>
+        <option value="active">Active</option>
+        <option value="queued">Queued</option>
+      </Select>
+    </>
+  );
+
   if (!live.groups.length) {
     return (
       <EmptyState title="No model groups yet">
@@ -85,46 +189,51 @@ export function GroupsTab({ live }: { live: ObsPayload }) {
     );
   }
   if (view === "cards") {
+    const pages = Math.max(1, Math.ceil(cardGroups.length / GROUPS_CARD_PAGE_SIZE));
+    const current = Math.min(cardPage, pages - 1);
+    const slice = cardGroups.slice(
+      current * GROUPS_CARD_PAGE_SIZE,
+      (current + 1) * GROUPS_CARD_PAGE_SIZE,
+    );
     return (
       <div className="space-y-3">
-        <div className="flex justify-end">{toggle}</div>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {live.groups.map((g) => (
-            <Panel key={g.group}>
-              <PanelHeader
-                title={g.group}
-                description={`${g.totals.instance_count} ${g.totals.instance_count === 1 ? "instance" : "instances"} · ${g.totals.gpu_count} GPUs`}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full max-w-xs sm:w-56">
+              <Search
+                aria-hidden
+                className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-ink-faint"
               />
-              <dl className="grid grid-cols-2 gap-3 p-4">
-                <Stat label="RPS" value={fmtFixed(g.totals.rps_60s, 2)} />
-                <Stat label="Tok/s" value={fmtFixed(g.totals.tok_s, 1)} />
-                <Stat label="Queue" value={num(g.totals.server_waiting ?? g.totals.waiting)} />
-                <Stat label="GPU util" value={fmtPctOr(g.totals.gpu_util_avg_pct)} />
-                <Stat
-                  label="VRAM"
-                  value={
-                    g.totals.vram_total_mib == null
-                      ? "—"
-                      : `${fmtMiB(g.totals.vram_used_mib)} / ${fmtMiB(g.totals.vram_total_mib)}`
-                  }
-                />
-              </dl>
-              <ul className="divide-y divide-hairline border-t border-hairline">
-                {g.instances.map((i) => (
-                  <li
-                    key={`${i.server}/${i.model}`}
-                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm"
-                  >
-                    <span className="readout truncate">
-                      {i.model} <span className="text-ink-muted">@ {i.server}</span>
-                    </span>
-                    <span className="text-caption text-ink-muted">{i.gpu_note}</span>
-                  </li>
-                ))}
-              </ul>
-            </Panel>
-          ))}
+              <Input
+                type="search"
+                aria-label="Filter groups"
+                placeholder="Filter groups"
+                value={cardQuery}
+                onChange={(e) => {
+                  setCardQuery(e.target.value);
+                  setCardPage(0);
+                }}
+                className="pl-8"
+              />
+            </div>
+            {filterControls}
+          </div>
+          {toggle}
         </div>
+        {cardGroups.length === 0 ? (
+          <EmptyState title="No matching groups">Adjust the search or filters.</EmptyState>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {slice.map((g) => (
+              <CompactGroupCard key={g.group} g={g} />
+            ))}
+          </div>
+        )}
+        {pages > 1 && (
+          <div className="rounded-panel border border-hairline bg-raised">
+            <Pager page={current} pages={pages} total={cardGroups.length} onPage={setCardPage} />
+          </div>
+        )}
       </div>
     );
   }
@@ -206,43 +315,313 @@ export function GroupsTab({ live }: { live: ObsPayload }) {
       <div className="flex justify-end">{toggle}</div>
       <DataTable<ObsGroup>
         caption="Model groups"
-        rows={live.groups}
+        rows={filteredBase}
         columns={cols}
         rowKey={(g) => g.group}
-        searchText={(g) => `${g.group} ${g.instances.map((i) => i.model).join(" ")}`}
-        searchLabel="Filter groups"
-        empty={
-          <EmptyState title="No model groups yet">
-            Groups appear once models are scraped from a model server.
-          </EmptyState>
+        searchText={(g) =>
+          `${g.group} ${g.instances.map((i) => `${i.model} ${i.server}`).join(" ")}`
         }
+        searchLabel="Filter groups"
+        toolbar={filterControls}
+        empty={<EmptyState title="No matching groups">Adjust the search or filters.</EmptyState>}
       />
     </div>
   );
 }
 
-export function GpusTab({ live }: { live: ObsPayload }) {
+function CompactGroupCard({ g }: { g: ObsGroup }) {
+  const queue = g.totals.server_waiting ?? g.totals.waiting;
+  const vramPct =
+    g.totals.vram_total_mib && g.totals.vram_used_mib != null
+      ? Math.min(100, Math.round((g.totals.vram_used_mib / g.totals.vram_total_mib) * 100))
+      : null;
+  const vramText =
+    g.totals.vram_total_mib == null
+      ? "—"
+      : `${fmtMiB(g.totals.vram_used_mib)} / ${fmtMiB(g.totals.vram_total_mib)}`;
+
+  return (
+    <Panel className="flex flex-col border border-hairline">
+      <header className="flex items-center justify-between gap-2 border-b border-hairline px-3 py-2">
+        <h3 className="readout min-w-0 truncate text-sm font-semibold text-ink" title={g.group}>
+          {g.group}
+        </h3>
+        <Badge className="shrink-0">
+          {g.totals.instance_count} inst · {g.totals.gpu_count} GPU
+        </Badge>
+      </header>
+      <dl className="grid grid-cols-3 gap-x-2 gap-y-2 px-3 py-2.5">
+        <div className="min-w-0">
+          <dt className="sign text-micro text-ink-muted">RPS</dt>
+          <dd className="readout text-sm font-bold text-ink">{fmtFixed(g.totals.rps_60s, 2)}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="sign text-micro text-ink-muted">Tok/s</dt>
+          <dd className="readout text-sm font-bold text-ink">{fmtFixed(g.totals.tok_s, 1)}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="sign text-micro text-ink-muted">Queue</dt>
+          <dd className="readout text-sm font-bold text-ink">{num(queue)}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="sign text-micro text-ink-muted">GPU util</dt>
+          <dd className="readout text-sm font-bold text-ink">
+            {fmtPctOr(g.totals.gpu_util_avg_pct)}
+          </dd>
+        </div>
+        <div className="col-span-2 min-w-0">
+          <div className="flex items-baseline justify-between gap-1">
+            <dt className="sign text-micro text-ink-muted">VRAM</dt>
+            {vramPct != null && (
+              <span className="readout text-micro text-ink-muted">{vramPct}%</span>
+            )}
+          </div>
+          <dd className="readout truncate text-xs font-bold text-ink" title={vramText}>
+            {vramText}
+          </dd>
+          {vramPct != null && (
+            <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-inset">
+              <div
+                className={cn("h-full transition-all", vramPct >= 90 ? "bg-warn" : "bg-accent")}
+                style={{ width: `${vramPct}%` }}
+              />
+            </div>
+          )}
+        </div>
+      </dl>
+      <ul className="mt-auto divide-y divide-hairline border-t border-hairline bg-inset/30">
+        {g.instances.map((i) => (
+          <li
+            key={`${i.server}/${i.model}`}
+            className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
+            title={i.gpu_note ?? undefined}
+          >
+            <span className="readout min-w-0 truncate text-ink">
+              {i.model} <span className="text-ink-muted">@ {i.server}</span>
+            </span>
+            {i.gpu_note && (
+              <span className="shrink-0 truncate max-w-32 text-micro text-ink-muted">
+                {i.gpu_note}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Panel>
+  );
+}
+
+export function GpusTab({ live, showAdmin = true }: { live: ObsPayload; showAdmin?: boolean }) {
   const isAdmin = atLeast(useUIContext(), "admin");
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "error" | "disabled">("all");
+
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return live.gpus.filter((h) => {
+      if (!hostMatchesStatus(h, statusFilter)) return false;
+      if (!needle) return true;
+      const haystack = [
+        h.name,
+        h.source,
+        h.url,
+        h.error ?? "",
+        ...h.gpus.flatMap((g) => [
+          g.index == null ? "" : `gpu${g.index}`,
+          ...(g.processes ?? []).flatMap((pr) => [
+            pr.pid == null ? "" : String(pr.pid),
+            pr.name ?? "",
+            pr.engine ?? "",
+            pr.model_hint ?? "",
+            ...(pr.engine_models ?? []),
+            pr.server ?? "",
+          ]),
+        ]),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(needle);
+    });
+  }, [live.gpus, query, statusFilter]);
+
   return (
     <div className="space-y-4">
+      {live.gpus.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full max-w-xs">
+            <Search
+              aria-hidden
+              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-ink-faint"
+            />
+            <Input
+              type="search"
+              aria-label="Filter GPU hosts"
+              placeholder="Filter host, GPU, process, model"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="pl-8"
+            />
+          </div>
+          <Select
+            aria-label="Filter GPU hosts by status"
+            className="w-36"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
+          >
+            <option value="all">All statuses</option>
+            <option value="ok">OK</option>
+            <option value="error">Error</option>
+            <option value="disabled">Disabled</option>
+          </Select>
+        </div>
+      )}
       {live.gpus.length === 0 ? (
         <EmptyState title="No GPU hosts reporting yet">
           GPU hosts report utilisation and memory once an agent is running on the GPU machine.
         </EmptyState>
+      ) : filtered.length === 0 ? (
+        <EmptyState title="No GPU hosts match">Adjust the search or status filter.</EmptyState>
       ) : (
-        live.gpus.map((h) => <GpuHostCard key={h.name} host={h} />)
+        filtered.map((h) => <GpuHostCard key={h.name} host={h} />)
       )}
-      {isAdmin && <GpuHostAdmin serverNames={live.servers.map((s) => s.name)} />}
+      {showAdmin && isAdmin && <GpuHostAdmin serverNames={live.servers.map((s) => s.name)} />}
     </div>
   );
 }
 
+type GpuRowItem = GpuDevice & { _idx: number };
+type GpuProcRow = { gpu: string; gpuIdx: number; pr: GpuProcess; key: string };
+
 function GpuHostCard({ host }: { host: GpuHost }) {
-  const procs: { gpu: string; pr: GpuProcess }[] = [];
+  const gpuRows: GpuRowItem[] = host.gpus.map((g, _idx) => ({ ...g, _idx }));
+  const procs: GpuProcRow[] = [];
   for (const g of host.gpus) {
-    for (const pr of g.processes ?? [])
-      procs.push({ gpu: g.index == null ? "?" : `GPU${g.index}`, pr });
+    const gpu = g.index == null ? "?" : `GPU${g.index}`;
+    const gpuIdx = g.index ?? Number.MAX_SAFE_INTEGER;
+    for (const [idx, pr] of (g.processes ?? []).entries()) {
+      procs.push({
+        gpu,
+        gpuIdx,
+        pr,
+        key: `${gpu}-${pr.pid ?? idx}-${pr.server ?? ""}-${pr.engine ?? ""}-${pr.used_mib ?? ""}-${idx}`,
+      });
+    }
   }
+
+  const gpuCols: Column<GpuRowItem>[] = [
+    {
+      id: "gpu",
+      header: "GPU",
+      sortValue: (g) => g.index ?? Number.MAX_SAFE_INTEGER,
+      cell: (g) => (
+        <span className="readout whitespace-nowrap">{g.index == null ? "?" : `GPU${g.index}`}</span>
+      ),
+    },
+    {
+      id: "util",
+      header: "Util",
+      align: "right",
+      sortValue: (g) => g.util_pct,
+      cell: (g) => <span className="readout whitespace-nowrap">{fmtPctOr(g.util_pct)}</span>,
+    },
+    {
+      id: "vram",
+      header: "VRAM used / total",
+      sortValue: (g) =>
+        g.mem_used_mib != null && g.mem_total_mib ? (g.mem_used_mib / g.mem_total_mib) * 100 : null,
+      cell: (g) => {
+        const pct =
+          g.mem_used_mib != null && g.mem_total_mib
+            ? (g.mem_used_mib / g.mem_total_mib) * 100
+            : null;
+        return (
+          <span className="whitespace-nowrap">
+            <span className="readout">
+              {fmtMiB(g.mem_used_mib)} / {fmtMiB(g.mem_total_mib)}
+            </span>
+            {pct != null && (
+              <span className="ml-1.5 text-caption text-ink-muted">{Math.round(pct)}%</span>
+            )}
+          </span>
+        );
+      },
+    },
+    {
+      id: "temp",
+      header: "Temp",
+      align: "right",
+      sortValue: (g) => g.temp_c,
+      cell: (g) => (
+        <span className="readout whitespace-nowrap">
+          {g.temp_c == null ? "—" : `${num(g.temp_c)} °C`}
+        </span>
+      ),
+    },
+    {
+      id: "power",
+      header: "Power",
+      align: "right",
+      sortValue: (g) => g.power_w,
+      cell: (g) => (
+        <span className="readout whitespace-nowrap">
+          {g.power_w == null && g.power_limit_w == null
+            ? "—"
+            : `${num(g.power_w)} / ${num(g.power_limit_w)} W`}
+        </span>
+      ),
+    },
+  ];
+
+  const procCols: Column<GpuProcRow>[] = [
+    {
+      id: "gpu",
+      header: "GPU",
+      sortValue: (r) => r.gpuIdx,
+      cell: (r) => <span className="readout whitespace-nowrap">{r.gpu}</span>,
+    },
+    {
+      id: "pid",
+      header: "PID",
+      sortValue: (r) => r.pr.pid,
+      cell: (r) => <span className="readout whitespace-nowrap">{r.pr.pid ?? "—"}</span>,
+    },
+    {
+      id: "process",
+      header: "Process",
+      sortValue: (r) => r.pr.name,
+      cell: (r) => <span className="block max-w-28 truncate">{r.pr.name ?? "—"}</span>,
+    },
+    {
+      id: "engine",
+      header: "Engine",
+      sortValue: (r) => r.pr.engine,
+      cell: (r) => <span className="whitespace-nowrap">{r.pr.engine ?? "—"}</span>,
+    },
+    {
+      id: "memory",
+      header: "Memory",
+      align: "right",
+      sortValue: (r) => r.pr.used_mib,
+      cell: (r) => <span className="readout whitespace-nowrap">{fmtMiB(r.pr.used_mib)}</span>,
+    },
+    {
+      id: "model",
+      header: "Model",
+      sortValue: (r) => r.pr.model_hint ?? r.pr.engine_models?.join(", ") ?? null,
+      cell: (r) => (
+        <span className="readout block max-w-36 truncate">
+          {r.pr.model_hint ?? r.pr.engine_models?.join(", ") ?? "—"}
+        </span>
+      ),
+    },
+    {
+      id: "server",
+      header: "Server",
+      sortValue: (r) => r.pr.server,
+      cell: (r) => <span className="whitespace-nowrap">{r.pr.server ?? "—"}</span>,
+    },
+  ];
+
   return (
     <Panel>
       <PanelHeader
@@ -250,120 +629,152 @@ function GpuHostCard({ host }: { host: GpuHost }) {
         description={`${host.source} · ${host.url}`}
         actions={<Freshness host={host} />}
       />
-      <div className="space-y-4 p-4">
+      <div className="space-y-3 p-4">
         {host.error && <p className="text-caption text-down break-all">Error: {host.error}</p>}
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[32rem] text-sm">
-            <caption className="sr-only">GPUs on {host.name}</caption>
-            <thead>
-              <tr className="sign text-left text-ink-muted [&>th]:px-2 [&>th]:py-2">
-                <th scope="col">GPU</th>
-                <th scope="col" className="text-right">
-                  Util
-                </th>
-                <th scope="col">VRAM used / total</th>
-                <th scope="col" className="text-right">
-                  Temp
-                </th>
-                <th scope="col" className="text-right">
-                  Power
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {host.gpus.map((g, i) => (
-                <GpuRow key={g.index ?? `i${i}`} g={g} />
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {procs.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[36rem] text-sm">
-              <caption className="sr-only">GPU processes on {host.name}</caption>
-              <thead>
-                <tr className="sign text-left text-ink-muted [&>th]:px-2 [&>th]:py-2">
-                  <th scope="col">GPU</th>
-                  <th scope="col">PID</th>
-                  <th scope="col">Process</th>
-                  <th scope="col">Engine</th>
-                  <th scope="col" className="text-right">
-                    Memory
-                  </th>
-                  <th scope="col">Model</th>
-                  <th scope="col">Server</th>
-                </tr>
-              </thead>
-              <tbody>
-                {procs.map(({ gpu, pr }) => (
-                  <tr
-                    key={`${gpu}-${pr.pid}-${pr.server ?? ""}-${pr.engine ?? ""}-${pr.used_mib ?? ""}`}
-                    className="border-t border-hairline [&>td]:px-2 [&>td]:py-2"
-                  >
-                    <td className="readout">{gpu}</td>
-                    <td className="readout">{pr.pid ?? "—"}</td>
-                    <td className="truncate">{pr.name ?? "—"}</td>
-                    <td>{pr.engine ?? "—"}</td>
-                    <td className="readout text-right">{fmtMiB(pr.used_mib)}</td>
-                    <td className="readout truncate">
-                      {pr.model_hint ?? pr.engine_models?.join(", ") ?? "—"}
-                    </td>
-                    <td className="truncate">{pr.server ?? "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        <div className={cn("grid gap-4", procs.length > 0 && "md:grid-cols-2")}>
+          <div className="min-w-0 rounded-control border border-hairline">
+            <div className="flex items-center justify-between border-b border-hairline bg-inset/40 px-3 py-1.5">
+              <span className="sign text-micro text-ink-muted">GPUs ({host.gpus.length})</span>
+            </div>
+            <DataTable<GpuRowItem>
+              compact
+              pageSize={0}
+              caption={`GPUs on ${host.name}`}
+              rows={gpuRows}
+              columns={gpuCols}
+              rowKey={(g) => String(g.index ?? `i${g._idx}`)}
+            />
           </div>
-        )}
+          {procs.length > 0 && (
+            <div className="min-w-0 rounded-control border border-hairline">
+              <div className="flex items-center justify-between border-b border-hairline bg-inset/40 px-3 py-1.5">
+                <span className="sign text-micro text-ink-muted">Processes ({procs.length})</span>
+              </div>
+              <DataTable<GpuProcRow>
+                compact
+                pageSize={0}
+                caption={`GPU processes on ${host.name}`}
+                rows={procs}
+                columns={procCols}
+                rowKey={(r) => r.key}
+                searchText={(r) =>
+                  `${r.gpu} ${r.pr.pid ?? ""} ${r.pr.name ?? ""} ${r.pr.engine ?? ""} ${r.pr.model_hint ?? ""} ${r.pr.engine_models?.join(" ") ?? ""} ${r.pr.server ?? ""}`
+                }
+                searchLabel="Filter processes"
+              />
+            </div>
+          )}
+        </div>
       </div>
     </Panel>
   );
 }
 
-function GpuRow({ g }: { g: GpuDevice }) {
-  const pct =
-    g.mem_used_mib != null && g.mem_total_mib ? (g.mem_used_mib / g.mem_total_mib) * 100 : null;
-  return (
-    <tr className="border-t border-hairline [&>td]:px-2 [&>td]:py-2">
-      <td className="readout">{g.index == null ? "?" : `GPU${g.index}`}</td>
-      <td className="readout text-right">{fmtPctOr(g.util_pct)}</td>
-      <td>
-        <span className="readout">
-          {fmtMiB(g.mem_used_mib)} / {fmtMiB(g.mem_total_mib)}
-        </span>
-        {pct != null && (
-          <span className="ml-2 text-caption text-ink-muted">{Math.round(pct)}%</span>
-        )}
-      </td>
-      <td className="readout text-right">{g.temp_c == null ? "—" : `${num(g.temp_c)} °C`}</td>
-      <td className="readout text-right">
-        {g.power_w == null && g.power_limit_w == null
-          ? "—"
-          : `${num(g.power_w)} / ${num(g.power_limit_w)} W`}
-      </td>
-    </tr>
-  );
-}
-
-export function InfrastructureTab({ live }: { live: ObsPayload }) {
+export function InfrastructureTab({
+  live,
+  showAdmin = true,
+}: {
+  live: ObsPayload;
+  showAdmin?: boolean;
+}) {
   const isAdmin = atLeast(useUIContext(), "admin");
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "error" | "disabled">("all");
+
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return live.nodes.filter((n) => {
+      if (!hostMatchesStatus(n, statusFilter)) return false;
+      if (!needle) return true;
+      const haystack = [
+        n.name,
+        n.nodename ?? "",
+        n.source,
+        n.url,
+        n.error ?? "",
+        n.kernel ?? "",
+        ...(n.containers ?? []).map((c) => c.name),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(needle);
+    });
+  }, [live.nodes, query, statusFilter]);
+
   return (
     <div className="space-y-4">
+      {live.nodes.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full max-w-xs">
+            <Search
+              aria-hidden
+              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-ink-faint"
+            />
+            <Input
+              type="search"
+              aria-label="Filter nodes"
+              placeholder="Filter node, kernel, container"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="pl-8"
+            />
+          </div>
+          <Select
+            aria-label="Filter nodes by status"
+            className="w-36"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
+          >
+            <option value="all">All statuses</option>
+            <option value="ok">OK</option>
+            <option value="error">Error</option>
+            <option value="disabled">Disabled</option>
+          </Select>
+        </div>
+      )}
       {live.nodes.length === 0 ? (
         <EmptyState title="No nodes reporting yet">
           Node exporter and cAdvisor endpoints report CPU, memory and container usage for each
           machine.
         </EmptyState>
+      ) : filtered.length === 0 ? (
+        <EmptyState title="No nodes match">Adjust the search or status filter.</EmptyState>
       ) : (
-        live.nodes.map((n) => <NodeCard key={n.name} node={n} />)
+        filtered.map((n) => <NodeCard key={n.name} node={n} />)
       )}
-      {isAdmin && <NodeHostAdmin />}
+      {showAdmin && isAdmin && <NodeHostAdmin />}
     </div>
   );
 }
 
 function NodeCard({ node: n }: { node: NodeHost }) {
   const conts = n.containers ?? [];
+  const containerCols: Column<NodeContainer>[] = [
+    {
+      id: "container",
+      header: "Container",
+      sortValue: (c) => c.name,
+      cell: (c) => <span className="block truncate">{c.name}</span>,
+    },
+    {
+      id: "memory",
+      header: "Memory",
+      align: "right",
+      sortValue: (c) => c.mem_used_bytes,
+      cell: (c) => <span className="readout">{fmtBytes(c.mem_used_bytes)}</span>,
+    },
+    {
+      id: "cpu",
+      header: "CPU seconds (cumulative)",
+      align: "right",
+      sortValue: (c) => c.cpu_seconds_total,
+      cell: (c) => (
+        <span className="readout">
+          {c.cpu_seconds_total == null ? "—" : `${num(c.cpu_seconds_total)} s`}
+        </span>
+      ),
+    },
+  ];
   return (
     <Panel>
       <PanelHeader
@@ -409,32 +820,19 @@ function NodeCard({ node: n }: { node: NodeHost }) {
           />
         </dl>
         {conts.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[28rem] text-sm">
-              <caption className="sr-only">Containers on {n.name}</caption>
-              <thead>
-                <tr className="sign text-left text-ink-muted [&>th]:px-2 [&>th]:py-2">
-                  <th scope="col">Container</th>
-                  <th scope="col" className="text-right">
-                    Memory
-                  </th>
-                  <th scope="col" className="text-right">
-                    CPU seconds (cumulative)
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {conts.map((c) => (
-                  <tr key={c.id} className="border-t border-hairline [&>td]:px-2 [&>td]:py-2">
-                    <td className="truncate">{c.name}</td>
-                    <td className="readout text-right">{fmtBytes(c.mem_used_bytes)}</td>
-                    <td className="readout text-right">
-                      {c.cpu_seconds_total == null ? "—" : `${num(c.cpu_seconds_total)} s`}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div>
+            <div className="rounded-control border border-hairline">
+              <DataTable<NodeContainer>
+                compact
+                pageSize={15}
+                caption={`Containers on ${n.name}`}
+                rows={conts}
+                columns={containerCols}
+                rowKey={(c) => c.id}
+                searchText={(c) => c.name}
+                searchLabel="Filter containers"
+              />
+            </div>
             {n.container_count != null && n.container_count > conts.length && (
               <p className="mt-2 text-caption text-ink-muted">
                 Showing {conts.length} of {n.container_count} containers.

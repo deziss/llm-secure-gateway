@@ -9,6 +9,7 @@ import type {
   AlertRule,
   AlertSummary,
   Com0Config,
+  GpuHistory,
   GpuHostRow,
   History,
   InboxFeed,
@@ -38,6 +39,15 @@ export const historyQuery = (timeframe: string, server?: string, model?: string)
     queryFn: () => api<History>(`/admin/observability/history${qs({ timeframe, server, model })}`),
     staleTime: 30_000,
     refetchInterval: 30_000,
+  });
+
+export const gpuHistoryQuery = (timeframe: string) =>
+  queryOptions({
+    queryKey: ["observability", "gpu-history", timeframe],
+    queryFn: () => api<GpuHistory>(`/admin/observability/gpu-history${qs({ timeframe })}`),
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    retry: false,
   });
 
 export const tracesQuery = queryOptions({

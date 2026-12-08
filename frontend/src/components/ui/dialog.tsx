@@ -39,7 +39,7 @@ export function Dialog({
         >
           <header className="flex items-start justify-between gap-4 border-b border-hairline px-5 py-4">
             <div className="min-w-0">
-              <D.Title className="text-base font-semibold">{title}</D.Title>
+              <D.Title className="text-[1rem] leading-6 font-semibold text-ink">{title}</D.Title>
               {description && (
                 <D.Description className="mt-0.5 text-caption text-ink-muted">
                   {description}

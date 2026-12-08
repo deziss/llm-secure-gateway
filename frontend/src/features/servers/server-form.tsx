@@ -12,7 +12,6 @@ import {
   SERVER_TYPE_GROUPS,
   type ServerFormErrors,
   type ServerFormValues,
-  serverTypeLabel,
   TRANSLATION_OPTIONS,
   toCreatePayload,
   toUpdatePayload,
@@ -20,8 +19,8 @@ import {
 } from "./logic";
 
 /**
- * Add or edit a model server. `server` set = edit (name and type are fixed; the
- * API cannot change either). The parent keys this dialog per open, so state starts clean.
+ * Add or edit a model server. `server` set = edit (name is fixed; backend type
+ * can be updated). The parent keys this dialog per open, so state starts clean.
  */
 export function ServerFormDialog({
   open,
@@ -54,7 +53,7 @@ export function ServerFormDialog({
         mode === "create"
           ? `Server '${values.name.trim()}' added`
           : `Server '${values.name}' updated`,
-      invalidate: [serversKeys.list, serversKeys.circuit],
+      invalidate: [serversKeys.list, serversKeys.circuit, ["ui-context"]],
       onSuccess: () => onOpenChange(false),
     },
   );
@@ -75,7 +74,7 @@ export function ServerFormDialog({
       description={
         mode === "create"
           ? "Register an upstream the gateway can route to. Models are discovered on save when the server answers."
-          : "Changes take effect on the next request. The type cannot change; delete and re-add the server to switch it."
+          : "Changes take effect on the next request."
       }
       footer={
         <>
@@ -87,32 +86,26 @@ export function ServerFormDialog({
       }
     >
       <form id="server-form" onSubmit={submit} noValidate className="grid gap-4">
-        {mode === "create" ? (
-          <Field
-            label="Name"
-            error={errors.name}
-            hint="Unique. Used in aliases, bots and permissions."
-          >
-            {(p) => (
-              <Input
-                {...p}
-                value={values.name}
-                onChange={(e) => set("name", e.target.value)}
-                autoComplete="off"
-                maxLength={128}
-              />
-            )}
-          </Field>
-        ) : (
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Name">{(p) => <Input {...p} value={values.name} disabled />}</Field>
-            <Field label="Type">
-              {(p) => <Input {...p} value={serverTypeLabel(values.backendType)} disabled />}
+        <div className={mode === "edit" ? "grid gap-4 sm:grid-cols-2" : "grid gap-4"}>
+          {mode === "create" ? (
+            <Field
+              label="Name"
+              error={errors.name}
+              hint="Unique. Used in aliases, bots and permissions."
+            >
+              {(p) => (
+                <Input
+                  {...p}
+                  value={values.name}
+                  onChange={(e) => set("name", e.target.value)}
+                  autoComplete="off"
+                  maxLength={128}
+                />
+              )}
             </Field>
-          </div>
-        )}
-
-        {mode === "create" && (
+          ) : (
+            <Field label="Name">{(p) => <Input {...p} value={values.name} disabled />}</Field>
+          )}
           <Field label="Type">
             {(p) => (
               <Select
@@ -132,7 +125,7 @@ export function ServerFormDialog({
               </Select>
             )}
           </Field>
-        )}
+        </div>
 
         <Field
           label="Base URL"

@@ -4,6 +4,7 @@ import {
   engineHealth,
   filterIntegrations,
   integrationState,
+  legacyObservabilityTarget,
   resolveTab,
   sortIncidents,
   traceBucket,
@@ -153,4 +154,53 @@ test("agents tab is visible to managers, alerts only to admins", () => {
   expect(visible).toContain("agents");
   expect(visible).not.toContain("alerts");
   expect(visibleTabs(ctx("admin"))).toContain("alerts");
+});
+
+test("legacy /observability?tab=x redirects to split Observe and Data sources routes", () => {
+  expect(legacyObservabilityTarget("models")).toEqual({ to: "/observe/models" });
+  expect(legacyObservabilityTarget("groups")).toEqual({
+    to: "/observe/models",
+    search: { view: "groups" },
+  });
+  expect(legacyObservabilityTarget("gpus")).toEqual({
+    to: "/observe/infrastructure",
+    search: { tab: "gpus" },
+  });
+  expect(legacyObservabilityTarget("hardware")).toEqual({
+    to: "/observe/infrastructure",
+    search: { tab: "gpus" },
+  });
+  expect(legacyObservabilityTarget("nodes")).toEqual({
+    to: "/observe/infrastructure",
+    search: { tab: "nodes" },
+  });
+  expect(legacyObservabilityTarget("deployments")).toEqual({
+    to: "/observe/infrastructure",
+    search: { tab: "deployments" },
+  });
+  expect(legacyObservabilityTarget("gateway")).toEqual({
+    to: "/observe/infrastructure",
+    search: { tab: "gateway" },
+  });
+  expect(legacyObservabilityTarget("traces")).toEqual({
+    to: "/observe/traces",
+    search: { tab: "live" },
+  });
+  expect(legacyObservabilityTarget("agents")).toEqual({
+    to: "/observe/traces",
+    search: { tab: "agents" },
+  });
+  expect(legacyObservabilityTarget("alerts")).toEqual({
+    to: "/observe/alerts",
+    search: { tab: "incidents" },
+  });
+  expect(legacyObservabilityTarget("integrations")).toEqual({
+    to: "/data-sources",
+    search: { tab: "integrations" },
+  });
+  expect(legacyObservabilityTarget("port-access")).toEqual({
+    to: "/data-sources",
+    search: { tab: "port-access" },
+  });
+  expect(legacyObservabilityTarget(undefined)).toEqual({ to: "/observe/models" });
 });

@@ -16,10 +16,18 @@ export interface ObsModel {
   server_waiting: number | null;
   server_running: number | null;
   tok_s_throughput: number | null;
+  server_rps?: number | null;
   server_tok_s: number | null;
   ttft_p50_ms: number | null;
   kv_cache_pct: number | null;
   gateway_traffic?: boolean;
+  rps_10s?: number | null;
+  tok_s_throughput_live?: number | null;
+  delta_s_avg?: number | null;
+  delta_s_live?: number | null;
+  /** Last 60 one-second dispatched-request counts, oldest first. */
+  rps_trend?: number[] | null;
+  server_status?: string | null;
 }
 
 export interface ObsServer {
@@ -32,6 +40,7 @@ export interface ObsServer {
 
 /** Where a model runs, from the deployments block of the live payload. */
 export interface ObsContainer {
+  id?: string;
   host: string;
   name: string;
   model: string | null;

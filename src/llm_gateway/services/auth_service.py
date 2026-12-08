@@ -51,6 +51,7 @@ class AuthService:
             rate_limit_rpm=data.rate_limit_rpm,
             rate_limit_tpm=getattr(data, "rate_limit_tpm", None),
             max_concurrency=getattr(data, "max_concurrency", None),
+            monthly_budget_usd=getattr(data, "monthly_budget_usd", None),
             rotate_interval_days=getattr(data, "rotate_interval_days", None),
             rotation_grace_days=max(0, int(getattr(data, "rotation_grace_days", 7) or 7)),
         )
@@ -130,6 +131,7 @@ class AuthService:
             rate_limit_rpm=old.rate_limit_rpm,
             rate_limit_tpm=old.rate_limit_tpm,
             max_concurrency=old.max_concurrency,
+            monthly_budget_usd=old.monthly_budget_usd,
             rotate_interval_days=old.rotate_interval_days,
             rotation_grace_days=grace,
         )

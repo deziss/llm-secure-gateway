@@ -63,10 +63,13 @@ Since v0.15.0, the gateway stores multi-scale historical telemetry for every mod
 
 ### History API Endpoints
 
-- **`GET /admin/observability/history?timeframe={1s|1m|1h|6h|12h|24h}`**:
-  Returns aggregated timeseries for all models or a specific model (`server=...&model=...`), including total requests, tokens, average TTFT, peak RPS, and error counts.
+- **`GET /admin/observability/history?timeframe={1s|1m|1h|6h|12h|24h|7d|30d}`**:
+  Uses the tiered query planner (`<= 6h` → 1m `model_telemetry_rollups`, `<= 7d` → `model_telemetry_1h`, `> 7d` → `model_telemetry_1d`), merges any open in-memory minute without writing on read, and returns up to ~300 downsampled buckets per `(server, model)` (including total requests, tokens, TTFT avg/p50/p90, ITL, KV cache %, queue depth, and errors).
+- **`timeframe=1s` is the live path**: it reads the in-memory `LiveStats` ring, not Postgres, and answers one `start_time`/`end_time` window of `bucket_interval_s: 1` — 60 rolling per-second points (`sec_offset` −59…0) for every `(server, model)` that is configured or currently carrying traffic, zero-filled when a configured model received nothing in the window. Because it never touches the rollup tables it costs nothing extra to poll and needs no retention budget, but it can only ever look back 60 seconds.
+- **`GET /admin/observability/gpu-history?timeframe={1h|6h|24h|7d|30d}&host=&gpu_index=`**:
+  Returns historical min/avg/max GPU utilization, VRAM %, temperature, power, XID/ECC maxima (`gpu_metrics_1m` / `gpu_metrics_1h`), and node host CPU/RAM/disk/net timeseries (`node_metrics_1m` / `node_metrics_1h`), merging open in-memory minute samples.
 - **`GET /admin/dashboard/traffic-24h`**:
-  Returns 24 hourly buckets of request volume, token throughput, and latency distribution powering the executive dashboard timeline.
+  Returns aggregated timeline buckets of request volume, token throughput, and latency distribution powering the executive dashboard timeline via the tiered rollup planner.
 
 ### Model Telemetry Deep-Dive Modal
 Clicking any model row on the **Observability** page opens a multi-chart diagnostic modal:
@@ -120,8 +123,20 @@ engine's own counters (vLLM and vLLM routers; llama.cpp/Ollama explain they publ
 | `OBS_PROMETHEUS` | `true` | Serves `/metrics`. `false` makes it return 404. Independent of `ENABLE_TELEMETRY`. |
 | `OBS_METRICS_INTERVAL_S` | `60` | How often OTLP sinks export metrics (minimum 1 s). |
 | `OBS_FORCE_STREAM_USAGE` | `false` | For vLLM and llama.cpp streams, adds `stream_options.include_usage` so exact token counts arrive. It adds one extra `choices: []` chunk the client did not ask for, which is why it is opt-in. |
-| `REDIS_URL` | empty | With several gateway replicas, the admin page merges live stats from all of them (scope `cluster`). Without it the scope is `replica`. |
-| `GPU_AGENT_TOKEN` | empty | Bearer token the gateway sends to a GPU agent (set the same value on the agent host). |
+| `REDIS_URL` | empty | With several gateway replicas, the admin page merges live stats from all of them (scope `cluster`), and `obs:leader` elects a single scraper/alert/rollup leader. Without it the scope is `replica`. |
+| `GPU_AGENT_TOKEN` | empty | Legacy shared bearer token the gateway sends to pull-mode GPU agents (set the same value on the agent host). Push hosts use per-host tokens generated in **System › Data sources**. |
+| `OBS_RETENTION_1M_DAYS` | `7` | Retention in days for 1-minute model rollups (`model_telemetry_rollups`). Must exceed 1h rollup lag (`>= 1`). |
+| `OBS_RETENTION_1H_DAYS` | `90` | Retention in days for 1-hour model/GPU/node rollups (`model_telemetry_1h`, `gpu_metrics_1h`, `node_metrics_1h`). Must exceed 1d rollup lag (`>= 2`). |
+| `OBS_RETENTION_1D_DAYS` | `400` | Retention in days for 1-day model rollups (`model_telemetry_1d`). |
+| `OBS_RETENTION_GPU_1M_DAYS` | `3` | Retention in days for 1-minute hardware rollups (`gpu_metrics_1m`, `node_metrics_1m`). |
+| `OBS_RETENTION_INCIDENTS_DAYS` | `90` | Retention in days for resolved `alert_incidents` (firing incidents are never pruned). |
+| `OBS_PUSH_INTERVAL_S` | `5` | Recommended push cadence (seconds) returned to agents in `POST /api/v1/agents/ingest`. |
+| `GPU_AGENT_PUSH_URL` | empty | *(Agent 2.1.0+)* Gateway ingest URL (e.g. `https://gateway/api/v1/agents/ingest`). Enables push thread alongside pull endpoints. |
+| `GPU_AGENT_PUSH_TOKEN` | empty | *(Agent 2.1.0+)* Per-host Bearer token minted in **System › Data sources** for push authentication. |
+| `GPU_AGENT_PUSH_INTERVAL` | `5.0` | *(Agent 2.1.0+)* Seconds between gzipped batch pushes. |
+| `GPU_AGENT_PUSH_BATCH_MAX` | `30` | *(Agent 2.1.0+)* Maximum samples included per push POST (payload limit 256 KB compressed). |
+| `GPU_AGENT_SPOOL_DIR` | system temp | *(Agent 2.1.0+)* On-disk FIFO spool directory used during gateway outages. |
+| `GPU_AGENT_SPOOL_MAX_BYTES` | `10485760` | *(Agent 2.1.0+)* Maximum on-disk spool size (10 MB) before oldest batches are evicted. |
 
 Sink variables are listed per tool below. Each preset reads only its own variables, and a
 missing required variable is logged and skipped. It does not stop the gateway.
@@ -187,27 +202,28 @@ Retention sweeps delete observability data per tier on a background loop
 default 0 — audit entries are compliance evidence, keep them unless you have
 a policy that says otherwise).
 
-## The admin page
+## The admin pages (v2.1+)
 
-`/admin/observability` is visible to admins and managers. Managers see read-only views.
+Observability is split into the **Observe** group (manager+; Alerts requires admin + `alert_center`) and **System › Data sources** (managers read-only, admins write). Bookmarks to `/admin/observability`, `/observability?tab=...`, or `/app/...` redirect automatically.
 
-| Tab | Shows | Writes (admin) |
+| Page / Route | Content | Writes (admin) |
 |---|---|---|
-| Models | Per server × model: RPS (10 s, 60 s), waiting, generating, tok/s decode and throughput, TTFT p50, server running/waiting, KV cache %, RPS sparkline | none |
-| Groups | One card per model group: VRAM `used / total GiB (%)`, GPU utilisation average and count, Σ RPS, Σ tok/s, Σ queue. Each instance shows its GPUs and an attribution badge. | none here |
-| GPUs | Per GPU host: source, fresh/stale badge, per GPU util %, VRAM MiB and GiB, temperature, power and limit, expandable process list | GPU host CRUD, server-to-GPU link |
-| Gateway | RSS, USS, threads, asyncio tasks, open fds, CPU %, GC counts, per-thread CPU time, in-flight bytes per model, tracemalloc top 20, memory history | tracemalloc toggle, group overrides |
-| Integrations | Each sink: signals, endpoint, last OK, last error, exported and failed counts | none |
-| Agent runs | Coding-agent runs (requests, errors, tokens, cost, handoffs, step waterfall) | none |
-| Alert Center | Incidents, rules — channels now include **com0**; Com0 provider card and gateway inbox | rules, Com0 settings + test, inbox read ops |
+| **Observe › Models** (`/observe/models`) | Fleet KPIs, per-model board (worst first) with Groups toggle, click-through to `/observe/models/<server>/<model>` multi-chart drill-down (TTFT, ITL, KV%, queue, tok/s across `1s / 1h / 6h / 24h / 7d / 30d`) | none |
+| **Observe › Reports** (`/reports`) | Server / model / GPU / node tables for `1h`, `24h`, `7d`, `30d` or a custom date-and-time window, a MiB / GB / GiB memory toggle, and a PDF download narrated by a model you pick from the configured generators (falls back to tables-only). See [API_REFERENCE.md § Reports](API_REFERENCE.md#reports-v210) | none (read-only) |
+| **Observe › Infrastructure** (`/observe/infrastructure`) | GPUs (with 1h–30d history), Nodes (with CPU/RAM/disk/net history), Deployments (engines, Docker, K8s), Gateway process metrics | tracemalloc toggle |
+| **Observe › Traces** (`/observe/traces`) | Live in-memory request waterfall + Agent intelligence runs & anomaly comparisons | none |
+| **Observe › Alerts** (`/observe/alerts`) | Firing/resolved incidents, alert rule editor & dry-run test, Com0 notification inbox | rules, Com0 settings, ack, inbox ops |
+| **System › Data sources** (`/data-sources`) | GPU hosts (`pull`/`push` mode + per-host token minting), Node hosts, Kubernetes clusters, Export integrations, Port access | host/cluster/integration CRUD |
 
 Every percentage appears with its absolute value. A missing value is shown as `—`.
 
-The scope badge says `replica` or `cluster`. With `REDIS_URL` set, `cluster` means the numbers
-are summed across replicas. The instance and replica count are shown next to it.
+The scope badge says `replica` or `cluster`. With `REDIS_URL` set, `cluster` means the numbers are merged across replicas and a single elected leader handles target scraping, alert evaluation, and rollup aggregation.
 
-Live updates arrive over SSE every 3 s. If the stream fails, the page falls back to polling
-every 5 s. Both pause when the tab is hidden.
+Live updates use `LiveHub` topic-filtered SSE streams (`/admin/observability/stream?topics=...`) emitting incremental `patch` frames plus periodic 30 s `snapshot` frames and `Last-Event-ID` resync (15 s heartbeats). The frontend buffers updates via `requestAnimationFrame` with structural sharing and falls back to 5 s polling if SSE disconnects. Each page displays `"Updated Ns ago"`, turning amber when stale (`> 3×` interval).
+
+**Observe › Models** and the model drill-down also carry a `1s` range (v2.1.0): it hits `history?timeframe=1s`, redraws the 60 per-second buckets, and re-polls every second while it is selected. It is the only range that polls; the others refetch on navigation. The dashboard's **Refresh** selector minuses the same idea one level up — `Off / 10s / 30s / 1m / 5m / 15m` with `10s` as the default, and every non-off cadence held to the 10 s server-side floor documented in [API_REFERENCE.md](API_REFERENCE.md#dashboard-data-endpoints).
+
+On a phone the sidebar becomes a drawer, so the top bar carries the brand; on `lg` and wider the sidebar has a collapse control that leaves an icon rail (state remembered in `localStorage` under `nav.collapsed`).
 
 ### tracemalloc
 

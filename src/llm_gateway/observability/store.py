@@ -25,13 +25,64 @@ from typing import Callable, Optional
 WINDOW_S = 60
 SHORT_WINDOW_S = 10
 TTFT_SAMPLES_PER_BUCKET = 64
+TTFT_HIST_EDGES_MS: tuple[int, ...] = (10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000)
+TTFT_HIST_LEN = len(TTFT_HIST_EDGES_MS) + 1
 IDLE_EVICT_S = 120           # a key with nothing in flight and no writes for this long is dropped
 MAX_MODELS_PER_SERVER = 200  # model names are client-supplied; overflow shares the "other" key
 OVERFLOW_MODEL = "other"
-MINUTE_ROLLUP_RETENTION_S = 3600   # keep fully-persisted minute-buckets in memory this long
+MINUTE_ROLLUP_RETENTION_S = 0      # evict confirmed closed minute buckets immediately
 ROLLUP_INFLIGHT_TTL_S = 300        # a flush that neither confirmed nor released in this long is retried
 
 Key = tuple[str, str, str]  # (server, server_type, model)
+
+
+def _new_ttft_hist() -> list[int]:
+    return [0] * TTFT_HIST_LEN
+
+
+def hist_bucket_index(value_ms: float) -> int:
+    for idx, edge in enumerate(TTFT_HIST_EDGES_MS):
+        if value_ms <= edge:
+            return idx
+    return len(TTFT_HIST_EDGES_MS)
+
+
+def add_hist_sample(hist: list[int], value_ms: float) -> None:
+    if len(hist) != TTFT_HIST_LEN:
+        hist[:] = (hist + [0] * TTFT_HIST_LEN)[:TTFT_HIST_LEN]
+    hist[hist_bucket_index(value_ms)] += 1
+
+
+def merge_histograms(hists: list[Optional[list[int]]]) -> list[int]:
+    out = _new_ttft_hist()
+    for h in hists:
+        if not h:
+            continue
+        for i in range(min(len(h), TTFT_HIST_LEN)):
+            out[i] += int(h[i] or 0)
+    return out
+
+
+def percentile_from_hist(hist: Optional[list[int]], p: float) -> Optional[float]:
+    """Compute approximate percentile p in [0, 1] from a fixed TTFT histogram."""
+    if not hist:
+        return None
+    total = sum(int(x or 0) for x in hist[:TTFT_HIST_LEN])
+    if total <= 0:
+        return None
+    target = total * p
+    cum = 0
+    for i in range(TTFT_HIST_LEN):
+        cnt = int(hist[i] or 0) if i < len(hist) else 0
+        if cnt <= 0:
+            continue
+        lo = 0.0 if i == 0 else float(TTFT_HIST_EDGES_MS[i - 1])
+        hi = float(TTFT_HIST_EDGES_MS[i]) if i < len(TTFT_HIST_EDGES_MS) else float(TTFT_HIST_EDGES_MS[-1]) * 2.0
+        if cum + cnt >= target:
+            frac = (target - cum) / cnt
+            return round(lo + frac * (hi - lo), 2)
+        cum += cnt
+    return float(TTFT_HIST_EDGES_MS[-1])
 
 
 def calculate_percentile(values: list[float], p: float) -> Optional[float]:
@@ -87,7 +138,7 @@ class _MinuteBucket:
     delta_events: int = 0
     ttft_sum_ms: float = 0.0
     ttft_count: int = 0
-    ttft_list: list[float] = field(default_factory=list)
+    ttft_hist: list[int] = field(default_factory=_new_ttft_hist)
     decode_tps_sum: float = 0.0
     decode_n: int = 0
     itl_sum_ms: float = 0.0
@@ -339,7 +390,7 @@ class LiveStats:
                 ttft_ms = ttft * 1000.0
                 mb.ttft_sum_ms += ttft_ms
                 mb.ttft_count += 1
-                mb.ttft_list.append(ttft_ms)
+                add_hist_sample(mb.ttft_hist, ttft_ms)
 
             if itl_ms is not None and itl_ms >= 0:
                 mb.itl_sum_ms += itl_ms
@@ -410,8 +461,8 @@ class LiveStats:
     def _format_minute_rollups(self, buckets: list[_MinuteBucket]) -> list[dict]:
         out = []
         for b in buckets:
-            p50 = round(statistics.median(b.ttft_list), 2) if b.ttft_list else None
-            p90 = round(calculate_percentile(b.ttft_list, 0.9), 2) if b.ttft_list else None
+            p50 = percentile_from_hist(b.ttft_hist, 0.5)
+            p90 = percentile_from_hist(b.ttft_hist, 0.9)
             out.append({
                 "bucket_time": b.bucket_time,
                 "server": b.server,
@@ -425,7 +476,7 @@ class LiveStats:
                 "delta_events": b.delta_events,
                 "ttft_sum_ms": b.ttft_sum_ms,
                 "ttft_count": b.ttft_count,
-                "ttft_list": list(b.ttft_list),
+                "ttft_hist": list(b.ttft_hist),
                 "ttft_p50_ms": p50,
                 "ttft_p90_ms": p90,
                 "decode_tps_sum": b.decode_tps_sum,
@@ -496,7 +547,6 @@ class LiveStats:
 
     def confirm_minute_rollups(self, rollups: list[dict]) -> None:
         """Confirm a taken snapshot is committed: credit it to stored counters."""
-        now = time.time()
         with self._lock:
             for r in rollups:
                 key = (r["bucket_time"], r["server"], r["model"])
@@ -506,6 +556,11 @@ class LiveStats:
                     stored[f] = stored.get(f, 0) + r[f]
                 for f in self._ROLLUP_SUM_FIELDS:
                     stored[f] = stored.get(f, 0.0) + r[f]
+                r_hist = r.get("ttft_hist") or []
+                if r_hist:
+                    s_hist = stored.setdefault("ttft_hist", _new_ttft_hist())
+                    for i in range(min(len(r_hist), TTFT_HIST_LEN)):
+                        s_hist[i] += int(r_hist[i] or 0)
             self._evict_minute_rollups_locked()
 
     def release_minute_rollups(self, rollups: list[dict]) -> None:
@@ -554,27 +609,73 @@ class LiveStats:
                 pending[f] = max(0, full[f] - int(stored.get(f, 0)))
             for f in self._ROLLUP_SUM_FIELDS:
                 pending[f] = max(0.0, full[f] - stored.get(f, 0.0))
-            # p50/p90 describe the whole-minute sample set, not the delta; the
-            # DB keeps the most recent value via COALESCE (approximation).
+            stored_hist = stored.get("ttft_hist") or []
+            full_hist = full.get("ttft_hist") or _new_ttft_hist()
+            pending_hist = [
+                max(0, int(full_hist[i]) - (int(stored_hist[i]) if i < len(stored_hist) else 0))
+                for i in range(TTFT_HIST_LEN)
+            ]
+            pending["ttft_hist"] = pending_hist
+            pending["ttft_p50_ms"] = percentile_from_hist(pending_hist, 0.5)
+            pending["ttft_p90_ms"] = percentile_from_hist(pending_hist, 0.9)
             if not pending["requests"] and not pending["errors"] and not pending["total_tokens"] \
                     and not pending["ttft_count"] and not pending["samples_count"] \
                     and not pending["server_scrape_count"] and not pending["itl_count"]:
                 return None
         return pending
 
+    def snapshot_open_minutes(
+        self,
+        server: Optional[str] = None,
+        model: Optional[str] = None,
+        since: Optional[datetime] = None,
+    ) -> list[dict]:
+        """Un-committed pending minute rollups in memory (used by read-time planner)."""
+        with self._lock:
+            out = []
+            for b in self._minute_buckets.values():
+                if server is not None and b.server != server:
+                    continue
+                if model is not None and b.model != model:
+                    continue
+                if since is not None and b.bucket_time < since:
+                    continue
+                pending = self._pending_locked(b)
+                if pending is not None:
+                    out.append(pending)
+            return out
+
     def _evict_minute_rollups_locked(self) -> None:
-        """Bound memory: drop fully-persisted buckets once they age out."""
-        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
-        cutoff = now_dt - timedelta(seconds=MINUTE_ROLLUP_RETENTION_S)
+        """Bound memory: drop confirmed closed minute buckets immediately (or after retention)."""
+        cur_min = self._bucket_time()
+        cutoff = cur_min - timedelta(seconds=max(0, MINUTE_ROLLUP_RETENTION_S))
         stale = []
         for key, b in self._minute_buckets.items():
-            if key[0] >= cutoff or key in self._rollup_inflight:
+            if key in self._rollup_inflight:
+                continue
+            # Keep the open current minute so _rollup_stored prevents double counting on next flush
+            if key[0] >= cur_min or key[0] >= cutoff:
                 continue
             if self._pending_locked(b) is None:
                 stale.append(key)
         for key in stale:
             del self._minute_buckets[key]
             self._rollup_stored.pop(key, None)
+
+    def _sec_to_timestamp(self, now: float, cur_sec: int):
+        """Wall-clock formatter for per-second buckets in ``get_1s_history``.
+
+        ``now`` is either epoch seconds or the monotonic clock used by the
+        process-wide store. Monotonic values must be anchored to the real clock,
+        otherwise the series is stamped with 1970 and cannot be joined with the
+        idle-model series the history endpoint synthesises.
+        """
+        epoch0 = (now if now > 1_000_000_000 else time.time()) - cur_sec
+
+        def fmt(s: int) -> str:
+            return datetime.fromtimestamp(epoch0 + s, tz=timezone.utc).replace(tzinfo=None).isoformat()
+
+        return fmt
 
     def get_1s_history(
         self,
@@ -584,6 +685,7 @@ class LiveStats:
     ) -> list[dict]:
         now = self.now() if now is None else now
         cur_sec = int(now)
+        sec_ts = self._sec_to_timestamp(now, cur_sec)
         out: list[dict] = []
         with self._lock:
             for (k_server, k_server_type, k_model), st in sorted(self._keys.items()):
@@ -630,6 +732,7 @@ class LiveStats:
 
                     points.append({
                         "sec_offset": s - cur_sec,
+                        "timestamp": sec_ts(s),
                         "requests": p_req,
                         "errors": p_err,
                         "tokens": p_tok,
@@ -701,6 +804,13 @@ class LiveStats:
                 active = requests_60 or st.waiting or st.generating or st.inflight_bytes
                 if not active:
                     continue
+                # Compact per-second RPS sparkline: 60 ints, oldest first, newest last.
+                cur_sec = int(now)
+                trend = [
+                    (st.buckets[s % WINDOW_S].requests
+                     if st.buckets[s % WINDOW_S].sec == s else 0)
+                    for s in range(cur_sec - (WINDOW_S - 1), cur_sec + 1)
+                ]
                 out.append({
                     "server": server,
                     "server_type": server_type,
@@ -729,6 +839,7 @@ class LiveStats:
                     "itl_ms": round(itl_sum / itl_n, 1) if itl_n else None,
                     "inflight_bytes": st.inflight_bytes,
                     "tokens_estimated": estimated,
+                    "rps_trend": trend,
                 })
         return out
 
@@ -745,3 +856,442 @@ def get_live_stats() -> LiveStats:
             if _LIVE is None:
                 _LIVE = LiveStats()
     return _LIVE
+
+
+# --------------------------------------------------------------------------- #
+# Hardware (GPU & Node) 1-minute rollup aggregator
+# --------------------------------------------------------------------------- #
+def _opt_min(cur: Optional[float], val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return cur
+    return val if cur is None else min(cur, val)
+
+
+def _opt_max(cur: Optional[float], val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return cur
+    return val if cur is None else max(cur, val)
+
+
+def _opt_max_int(cur: Optional[int], val: Optional[int]) -> Optional[int]:
+    if val is None:
+        return cur
+    return val if cur is None else max(cur, val)
+
+
+def _to_float(v) -> Optional[float]:
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f != f else f
+
+
+def _to_int(v) -> Optional[int]:
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class _GpuMinuteBucket:
+    bucket_time: datetime
+    host: str
+    gpu_index: int
+    uuid: Optional[str] = None
+    util_sum: float = 0.0
+    util_cnt: int = 0
+    util_min: Optional[float] = None
+    util_max: Optional[float] = None
+    mem_pct_sum: float = 0.0
+    mem_pct_cnt: int = 0
+    mem_pct_min: Optional[float] = None
+    mem_pct_max: Optional[float] = None
+    mem_used_mib_sum: float = 0.0
+    mem_used_mib_cnt: int = 0
+    mem_total_mib: Optional[float] = None
+    temp_sum: float = 0.0
+    temp_cnt: int = 0
+    temp_min: Optional[float] = None
+    temp_max: Optional[float] = None
+    power_sum: float = 0.0
+    power_cnt: int = 0
+    power_min: Optional[float] = None
+    power_max: Optional[float] = None
+    xid_max: Optional[int] = None
+    ecc_max: Optional[int] = None
+    sample_count: int = 0
+
+
+@dataclass
+class _NodeMinuteBucket:
+    bucket_time: datetime
+    host: str
+    cpu_sum: float = 0.0
+    cpu_cnt: int = 0
+    cpu_max: Optional[float] = None
+    mem_pct_sum: float = 0.0
+    mem_pct_cnt: int = 0
+    mem_pct_max: Optional[float] = None
+    disk_pct_sum: float = 0.0
+    disk_pct_cnt: int = 0
+    disk_pct_max: Optional[float] = None
+    net_rx_bps_sum: float = 0.0
+    net_rx_bps_cnt: int = 0
+    net_tx_bps_sum: float = 0.0
+    net_tx_bps_cnt: int = 0
+    load_1m_sum: float = 0.0
+    load_1m_cnt: int = 0
+    sample_count: int = 0
+
+
+class HardwareStats:
+    """In-memory 1-minute aggregator for GPU and Node host telemetry with at-least-once flush."""
+
+    _GPU_TRACK_KEYS = (
+        "sample_count", "util_sum", "util_cnt", "mem_pct_sum", "mem_pct_cnt",
+        "mem_used_mib_sum", "mem_used_mib_cnt", "temp_sum", "temp_cnt",
+        "power_sum", "power_cnt",
+    )
+    _NODE_TRACK_KEYS = (
+        "sample_count", "cpu_sum", "cpu_cnt", "mem_pct_sum", "mem_pct_cnt",
+        "disk_pct_sum", "disk_pct_cnt", "net_rx_bps_sum", "net_rx_bps_cnt",
+        "net_tx_bps_sum", "net_tx_bps_cnt", "load_1m_sum", "load_1m_cnt",
+    )
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Optional[Callable[[], datetime]] = None,
+    ) -> None:
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self._lock = threading.Lock()
+        self._gpu_buckets: dict[tuple[datetime, str, int], _GpuMinuteBucket] = {}
+        self._node_buckets: dict[tuple[datetime, str], _NodeMinuteBucket] = {}
+        self._gpu_stored: dict[tuple[datetime, str, int], dict] = {}
+        self._node_stored: dict[tuple[datetime, str], dict] = {}
+        self._gpu_inflight: dict[tuple[datetime, str, int], tuple[float, dict]] = {}
+        self._node_inflight: dict[tuple[datetime, str], tuple[float, dict]] = {}
+        self._prev_net: dict[str, tuple[float, Optional[float], Optional[float]]] = {}
+
+    def _bucket_time(self, now: Optional[float | datetime] = None) -> datetime:
+        if isinstance(now, datetime):
+            if now.tzinfo is not None:
+                now = now.astimezone(timezone.utc).replace(tzinfo=None)
+            return now.replace(second=0, microsecond=0)
+        if self._wall_clock is not None:
+            dt = self._wall_clock()
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt.replace(second=0, microsecond=0)
+        if now is not None and now > 1_000_000_000:
+            return datetime.fromtimestamp(now, tz=timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
+        return datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
+
+    def record_gpu_sample(self, host: str, gpus: list[dict], now: Optional[float | datetime] = None) -> None:
+        if not gpus:
+            return
+        b_time = self._bucket_time(now)
+        with self._lock:
+            for g in gpus:
+                idx = _to_int(g.get("index"))
+                if idx is None:
+                    continue
+                key = (b_time, host, idx)
+                b = self._gpu_buckets.get(key)
+                if b is None:
+                    b = _GpuMinuteBucket(bucket_time=b_time, host=host, gpu_index=idx)
+                    self._gpu_buckets[key] = b
+                if g.get("uuid"):
+                    b.uuid = str(g["uuid"])[:128]
+                util = _to_float(g.get("util_pct"))
+                if util is not None:
+                    b.util_sum += util
+                    b.util_cnt += 1
+                    b.util_min = _opt_min(b.util_min, util)
+                    b.util_max = _opt_max(b.util_max, util)
+                used = _to_float(g.get("mem_used_mib"))
+                total = _to_float(g.get("mem_total_mib"))
+                mem_pct = _to_float(g.get("mem_util_pct"))
+                if mem_pct is None and used is not None and total:
+                    mem_pct = used / total * 100.0
+                if mem_pct is not None:
+                    b.mem_pct_sum += mem_pct
+                    b.mem_pct_cnt += 1
+                    b.mem_pct_min = _opt_min(b.mem_pct_min, mem_pct)
+                    b.mem_pct_max = _opt_max(b.mem_pct_max, mem_pct)
+                if used is not None:
+                    b.mem_used_mib_sum += used
+                    b.mem_used_mib_cnt += 1
+                if total is not None:
+                    b.mem_total_mib = total
+                temp = _to_float(g.get("temp_c"))
+                if temp is not None:
+                    b.temp_sum += temp
+                    b.temp_cnt += 1
+                    b.temp_min = _opt_min(b.temp_min, temp)
+                    b.temp_max = _opt_max(b.temp_max, temp)
+                power = _to_float(g.get("power_w"))
+                if power is not None:
+                    b.power_sum += power
+                    b.power_cnt += 1
+                    b.power_min = _opt_min(b.power_min, power)
+                    b.power_max = _opt_max(b.power_max, power)
+                xid = _to_int(g.get("xid_error"))
+                if xid is not None:
+                    b.xid_max = _opt_max_int(b.xid_max, xid)
+                ecc = _to_int(g.get("ecc_dbe"))
+                if ecc is not None:
+                    b.ecc_max = _opt_max_int(b.ecc_max, ecc)
+                b.sample_count += 1
+
+    def record_node_sample(self, host: str, node: dict, now: Optional[float | datetime] = None) -> None:
+        if not node:
+            return
+        b_time = self._bucket_time(now)
+        mono_now = now if isinstance(now, (int, float)) else self._clock()
+        rx_bps = _to_float(node.get("net_rx_bps"))
+        tx_bps = _to_float(node.get("net_tx_bps"))
+        rx_tot = _to_float(node.get("net_rx_bytes_total"))
+        tx_tot = _to_float(node.get("net_tx_bytes_total"))
+
+        with self._lock:
+            if (rx_bps is None or tx_bps is None) and (rx_tot is not None or tx_tot is not None):
+                prev = self._prev_net.get(host)
+                self._prev_net[host] = (mono_now, rx_tot, tx_tot)
+                if prev is not None and mono_now > prev[0]:
+                    dt = mono_now - prev[0]
+                    if rx_bps is None and rx_tot is not None and prev[1] is not None and rx_tot >= prev[1]:
+                        rx_bps = (rx_tot - prev[1]) / dt
+                    if tx_bps is None and tx_tot is not None and prev[2] is not None and tx_tot >= prev[2]:
+                        tx_bps = (tx_tot - prev[2]) / dt
+
+            key = (b_time, host)
+            b = self._node_buckets.get(key)
+            if b is None:
+                b = _NodeMinuteBucket(bucket_time=b_time, host=host)
+                self._node_buckets[key] = b
+            cpu = _to_float(node.get("cpu_pct"))
+            if cpu is not None:
+                b.cpu_sum += cpu
+                b.cpu_cnt += 1
+                b.cpu_max = _opt_max(b.cpu_max, cpu)
+            mem_pct = _to_float(node.get("mem_used_pct"))
+            if mem_pct is not None:
+                b.mem_pct_sum += mem_pct
+                b.mem_pct_cnt += 1
+                b.mem_pct_max = _opt_max(b.mem_pct_max, mem_pct)
+            disk_pct = _to_float(node.get("disk_pct"))
+            if disk_pct is None and isinstance(node.get("disk"), dict):
+                disk_pct = _to_float(node["disk"].get("used_pct"))
+            if disk_pct is not None:
+                b.disk_pct_sum += disk_pct
+                b.disk_pct_cnt += 1
+                b.disk_pct_max = _opt_max(b.disk_pct_max, disk_pct)
+            if rx_bps is not None:
+                b.net_rx_bps_sum += rx_bps
+                b.net_rx_bps_cnt += 1
+            if tx_bps is not None:
+                b.net_tx_bps_sum += tx_bps
+                b.net_tx_bps_cnt += 1
+            load1 = _to_float(node.get("load1"))
+            if load1 is not None:
+                b.load_1m_sum += load1
+                b.load_1m_cnt += 1
+            b.sample_count += 1
+
+    def _gpu_delta_locked(self, b: _GpuMinuteBucket) -> Optional[tuple[dict, dict]]:
+        key = (b.bucket_time, b.host, b.gpu_index)
+        stored = self._gpu_stored.get(key, {})
+        d_samples = b.sample_count - int(stored.get("sample_count", 0))
+        if d_samples <= 0:
+            return None
+        track: dict = {"sample_count": d_samples}
+        for k in self._GPU_TRACK_KEYS[1:]:
+            val = getattr(b, k) - stored.get(k, 0 if k.endswith("_cnt") else 0.0)
+            track[k] = max(0, val) if k.endswith("_cnt") else max(0.0, val)
+
+        def avg(s_k: str, c_k: str) -> Optional[float]:
+            c = track[c_k]
+            return round(track[s_k] / c, 3) if c > 0 else None
+
+        row = {
+            "bucket_time": b.bucket_time,
+            "host": b.host,
+            "gpu_index": b.gpu_index,
+            "uuid": b.uuid,
+            "util_min": round(b.util_min, 3) if b.util_min is not None else None,
+            "util_avg": avg("util_sum", "util_cnt"),
+            "util_max": round(b.util_max, 3) if b.util_max is not None else None,
+            "mem_pct_min": round(b.mem_pct_min, 3) if b.mem_pct_min is not None else None,
+            "mem_pct_avg": avg("mem_pct_sum", "mem_pct_cnt"),
+            "mem_pct_max": round(b.mem_pct_max, 3) if b.mem_pct_max is not None else None,
+            "mem_used_mib_avg": avg("mem_used_mib_sum", "mem_used_mib_cnt"),
+            "mem_total_mib": round(b.mem_total_mib, 3) if b.mem_total_mib is not None else None,
+            "temp_min": round(b.temp_min, 3) if b.temp_min is not None else None,
+            "temp_avg": avg("temp_sum", "temp_cnt"),
+            "temp_max": round(b.temp_max, 3) if b.temp_max is not None else None,
+            "power_min": round(b.power_min, 3) if b.power_min is not None else None,
+            "power_avg": avg("power_sum", "power_cnt"),
+            "power_max": round(b.power_max, 3) if b.power_max is not None else None,
+            "xid_max": b.xid_max,
+            "ecc_max": b.ecc_max,
+            "sample_count": d_samples,
+        }
+        return row, track
+
+    def _node_delta_locked(self, b: _NodeMinuteBucket) -> Optional[tuple[dict, dict]]:
+        key = (b.bucket_time, b.host)
+        stored = self._node_stored.get(key, {})
+        d_samples = b.sample_count - int(stored.get("sample_count", 0))
+        if d_samples <= 0:
+            return None
+        track: dict = {"sample_count": d_samples}
+        for k in self._NODE_TRACK_KEYS[1:]:
+            val = getattr(b, k) - stored.get(k, 0 if k.endswith("_cnt") else 0.0)
+            track[k] = max(0, val) if k.endswith("_cnt") else max(0.0, val)
+
+        def avg(s_k: str, c_k: str) -> Optional[float]:
+            c = track[c_k]
+            return round(track[s_k] / c, 3) if c > 0 else None
+
+        row = {
+            "bucket_time": b.bucket_time,
+            "host": b.host,
+            "cpu_avg": avg("cpu_sum", "cpu_cnt"),
+            "cpu_max": round(b.cpu_max, 3) if b.cpu_max is not None else None,
+            "mem_pct_avg": avg("mem_pct_sum", "mem_pct_cnt"),
+            "mem_pct_max": round(b.mem_pct_max, 3) if b.mem_pct_max is not None else None,
+            "disk_pct_avg": avg("disk_pct_sum", "disk_pct_cnt"),
+            "disk_pct_max": round(b.disk_pct_max, 3) if b.disk_pct_max is not None else None,
+            "net_rx_bps_avg": avg("net_rx_bps_sum", "net_rx_bps_cnt"),
+            "net_tx_bps_avg": avg("net_tx_bps_sum", "net_tx_bps_cnt"),
+            "load_1m_avg": avg("load_1m_sum", "load_1m_cnt"),
+            "sample_count": d_samples,
+        }
+        return row, track
+
+    def take_hw_rollups(self) -> tuple[list[dict], list[dict]]:
+        now = time.time()
+        with self._lock:
+            self._gpu_inflight = {k: v for k, v in self._gpu_inflight.items() if now - v[0] < ROLLUP_INFLIGHT_TTL_S}
+            self._node_inflight = {k: v for k, v in self._node_inflight.items() if now - v[0] < ROLLUP_INFLIGHT_TTL_S}
+            gpu_rows: list[dict] = []
+            for key, b in self._gpu_buckets.items():
+                if key in self._gpu_inflight:
+                    continue
+                res = self._gpu_delta_locked(b)
+                if res is not None:
+                    row, track = res
+                    self._gpu_inflight[key] = (now, track)
+                    gpu_rows.append(row)
+            node_rows: list[dict] = []
+            for key, b in self._node_buckets.items():
+                if key in self._node_inflight:
+                    continue
+                res = self._node_delta_locked(b)
+                if res is not None:
+                    row, track = res
+                    self._node_inflight[key] = (now, track)
+                    node_rows.append(row)
+            return gpu_rows, node_rows
+
+    def confirm_hw_rollups(self, gpu_rows: list[dict], node_rows: list[dict]) -> None:
+        with self._lock:
+            for r in gpu_rows:
+                key = (r["bucket_time"], r["host"], r["gpu_index"])
+                inflight = self._gpu_inflight.pop(key, None)
+                if inflight:
+                    _, track = inflight
+                    stored = self._gpu_stored.setdefault(key, {})
+                    for k, v in track.items():
+                        stored[k] = stored.get(k, 0 if k.endswith("_cnt") or k == "sample_count" else 0.0) + v
+            for r in node_rows:
+                key = (r["bucket_time"], r["host"])
+                inflight = self._node_inflight.pop(key, None)
+                if inflight:
+                    _, track = inflight
+                    stored = self._node_stored.setdefault(key, {})
+                    for k, v in track.items():
+                        stored[k] = stored.get(k, 0 if k.endswith("_cnt") or k == "sample_count" else 0.0) + v
+            self._evict_hw_locked()
+
+    def release_hw_rollups(self, gpu_rows: list[dict], node_rows: list[dict]) -> None:
+        with self._lock:
+            for r in gpu_rows:
+                self._gpu_inflight.pop((r["bucket_time"], r["host"], r["gpu_index"]), None)
+            for r in node_rows:
+                self._node_inflight.pop((r["bucket_time"], r["host"]), None)
+
+    def _evict_hw_locked(self) -> None:
+        cur_min = self._bucket_time()
+        for key in [k for k, b in self._gpu_buckets.items()
+                    if k[0] < cur_min and k not in self._gpu_inflight
+                    and b.sample_count <= int(self._gpu_stored.get(k, {}).get("sample_count", 0))]:
+            del self._gpu_buckets[key]
+            self._gpu_stored.pop(key, None)
+        for key in [k for k, b in self._node_buckets.items()
+                    if k[0] < cur_min and k not in self._node_inflight
+                    and b.sample_count <= int(self._node_stored.get(k, {}).get("sample_count", 0))]:
+            del self._node_buckets[key]
+            self._node_stored.pop(key, None)
+
+    def snapshot_open_hw(
+        self,
+        host: Optional[str] = None,
+        gpu_index: Optional[int] = None,
+        since: Optional[datetime] = None,
+    ) -> tuple[list[dict], list[dict]]:
+        with self._lock:
+            gpus: list[dict] = []
+            for key, b in self._gpu_buckets.items():
+                if host is not None and b.host != host:
+                    continue
+                if gpu_index is not None and b.gpu_index != gpu_index:
+                    continue
+                if since is not None and b.bucket_time < since:
+                    continue
+                res = self._gpu_delta_locked(b)
+                if res is not None:
+                    gpus.append(res[0])
+            nodes: list[dict] = []
+            for key, b in self._node_buckets.items():
+                if host is not None and b.host != host:
+                    continue
+                if since is not None and b.bucket_time < since:
+                    continue
+                res = self._node_delta_locked(b)
+                if res is not None:
+                    nodes.append(res[0])
+            return gpus, nodes
+
+    def clear_hw_rollups(self) -> None:
+        with self._lock:
+            self._gpu_buckets.clear()
+            self._node_buckets.clear()
+            self._gpu_stored.clear()
+            self._node_stored.clear()
+            self._gpu_inflight.clear()
+            self._node_inflight.clear()
+            self._prev_net.clear()
+
+
+GpuNodeMinuteAggregator = HardwareStats
+
+_HW_STATS: HardwareStats | None = None
+_HW_LOCK = threading.Lock()
+
+
+def get_hardware_stats() -> HardwareStats:
+    global _HW_STATS
+    if _HW_STATS is None:
+        with _HW_LOCK:
+            if _HW_STATS is None:
+                _HW_STATS = HardwareStats()
+    return _HW_STATS

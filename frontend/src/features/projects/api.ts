@@ -13,6 +13,7 @@ export interface Owner {
   block_endpoints: boolean;
   is_active: boolean;
   max_keys: number;
+  monthly_budget_usd?: number | null;
   created_at: string;
   updated_at: string | null;
   /** Not in the current OwnerResponse; read it only if the API starts returning it. */
@@ -66,6 +67,7 @@ export interface ProjectBody {
   description: string | null;
   max_keys: number;
   block_endpoints: boolean;
+  monthly_budget_usd?: number | null;
   is_active?: boolean;
 }
 
@@ -75,6 +77,7 @@ export interface KeyCreateBody {
   rate_limit_rpm?: number;
   rate_limit_tpm?: number;
   max_concurrency?: number;
+  monthly_budget_usd?: number | null;
 }
 
 export interface Snippets {

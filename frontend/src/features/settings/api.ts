@@ -43,6 +43,7 @@ export interface Bot {
   enabled: boolean;
   history_limit: number;
   created_at: string;
+  webhook_url?: string | null;
 }
 
 export const settingsKeys = {

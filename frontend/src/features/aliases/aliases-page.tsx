@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
-import { useState } from "react";
+import { Plus, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
 import { type Column, DataTable } from "@/components/ui/data-table";
+import { Select } from "@/components/ui/field";
 import { Badge, EmptyState, Page, PageHeader } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
@@ -27,6 +29,42 @@ export function AliasesPage() {
   const [aliasOpen, setAliasOpen] = useState(0);
   const [chainOpen, setChainOpen] = useState(0);
   const [dialog, setDialog] = useState<"alias" | "chain" | null>(null);
+  const [aliasServerFilter, setAliasServerFilter] = useState("");
+  const [aliasRoutingFilter, setAliasRoutingFilter] = useState("");
+  const [chainServerFilter, setChainServerFilter] = useState("");
+
+  const aliasServers = useMemo(
+    () => Array.from(new Set((aliases.data ?? []).map((a) => a.backend_name))).sort(),
+    [aliases.data],
+  );
+  const chainServers = useMemo(
+    () =>
+      Array.from(
+        new Set((chains.data ?? []).flatMap((c) => c.targets.map((t) => t.backend_name))),
+      ).sort(),
+    [chains.data],
+  );
+
+  const filteredAliases = useMemo(
+    () =>
+      aliases.data?.filter((a) => {
+        if (aliasServerFilter && a.backend_name !== aliasServerFilter) return false;
+        if (aliasRoutingFilter === "direct" && a.fallback_chain_id != null) return false;
+        if (aliasRoutingFilter === "chain" && a.fallback_chain_id == null) return false;
+        return true;
+      }),
+    [aliases.data, aliasServerFilter, aliasRoutingFilter],
+  );
+
+  const filteredChains = useMemo(
+    () =>
+      chains.data?.filter((c) => {
+        if (chainServerFilter && !c.targets.some((t) => t.backend_name === chainServerFilter))
+          return false;
+        return true;
+      }),
+    [chains.data, chainServerFilter],
+  );
 
   const chainById = new Map((chains.data ?? []).map((c) => [c.id, c]));
 
@@ -106,9 +144,16 @@ export function AliasesPage() {
       header: <span className="sr-only">Actions</span>,
       align: "right",
       cell: (a) => (
-        <Button size="sm" variant="ghost" className="text-down" onClick={() => onDeleteAlias(a)}>
-          Delete
-        </Button>
+        <RowActions
+          actions={[
+            {
+              icon: Trash2,
+              label: `Delete alias ${a.alias}`,
+              tone: "danger",
+              onClick: () => void onDeleteAlias(a),
+            },
+          ]}
+        />
       ),
     },
   ];
@@ -129,6 +174,7 @@ export function AliasesPage() {
     {
       id: "targets",
       header: "Targets",
+      sortValue: (c) => c.targets.length,
       cell: (c) => (
         <ol className="grid gap-1">
           {c.targets.map((t, i) => (
@@ -148,9 +194,16 @@ export function AliasesPage() {
       header: <span className="sr-only">Actions</span>,
       align: "right",
       cell: (c) => (
-        <Button size="sm" variant="ghost" className="text-down" onClick={() => onDeleteChain(c)}>
-          Delete
-        </Button>
+        <RowActions
+          actions={[
+            {
+              icon: Trash2,
+              label: `Delete chain ${c.name}`,
+              tone: "danger",
+              onClick: () => void onDeleteChain(c),
+            },
+          ]}
+        />
       ),
     },
   ];
@@ -202,30 +255,61 @@ export function AliasesPage() {
         ) : (
           <DataTable
             caption="Aliases"
-            rows={aliases.data}
+            rows={filteredAliases}
             columns={aliasColumns}
             rowKey={(a) => a.alias}
             searchText={(a) => `${a.alias} ${a.backend_name} ${a.model_name}`}
             searchLabel="Filter aliases"
+            toolbar={
+              <>
+                <Select
+                  aria-label="Filter aliases by target server"
+                  className="h-8 w-auto text-xs"
+                  value={aliasServerFilter}
+                  onChange={(e) => setAliasServerFilter(e.target.value)}
+                >
+                  <option value="">All servers</option>
+                  {aliasServers.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  aria-label="Filter aliases by routing"
+                  className="h-8 w-auto text-xs"
+                  value={aliasRoutingFilter}
+                  onChange={(e) => setAliasRoutingFilter(e.target.value)}
+                >
+                  <option value="">All routing</option>
+                  <option value="direct">Direct</option>
+                  <option value="chain">With chain</option>
+                </Select>
+              </>
+            }
             initialSort={{ id: "alias" }}
             empty={
-              <EmptyState
-                title="No aliases yet"
-                action={
-                  <Button
-                    variant="primary"
-                    onClick={() => {
-                      setAliasOpen((n) => n + 1);
-                      setDialog("alias");
-                    }}
-                  >
-                    Add alias
-                  </Button>
-                }
-              >
-                An alias lets clients use a short name such as smart-model. Add one after a model
-                server has synced its models.
-              </EmptyState>
+              aliasServerFilter || aliasRoutingFilter ? (
+                "No aliases match the selected filters."
+              ) : (
+                <EmptyState
+                  title="No aliases yet"
+                  action={
+                    <Button
+                      variant="primary"
+                      onClick={() => {
+                        setAliasOpen((n) => n + 1);
+                        setDialog("alias");
+                      }}
+                    >
+                      Add alias
+                    </Button>
+                  }
+                >
+                  An alias lets clients use a short name such as smart-model. Add one after a model
+                  server has synced its models.
+                </EmptyState>
+              )
             }
           />
         )}
@@ -248,30 +332,51 @@ export function AliasesPage() {
         ) : (
           <DataTable
             caption="Fallback chains"
-            rows={chains.data}
+            rows={filteredChains}
             columns={chainColumns}
             rowKey={(c) => String(c.id)}
-            searchText={(c) => c.name}
+            searchText={(c) =>
+              `${c.name} ${c.targets.map((t) => `${t.backend_name} ${t.model}`).join(" ")}`
+            }
             searchLabel="Filter chains"
+            toolbar={
+              <Select
+                aria-label="Filter chains by target server"
+                className="h-8 w-auto text-xs"
+                value={chainServerFilter}
+                onChange={(e) => setChainServerFilter(e.target.value)}
+              >
+                <option value="">All servers</option>
+                {chainServers.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </Select>
+            }
             initialSort={{ id: "id" }}
             empty={
-              <EmptyState
-                title="No fallback chains yet"
-                action={
-                  <Button
-                    variant="secondary"
-                    onClick={() => {
-                      setChainOpen((n) => n + 1);
-                      setDialog("chain");
-                    }}
-                  >
-                    New fallback chain
-                  </Button>
-                }
-              >
-                A chain lists backup servers in order. Attach one to an alias so requests reroute
-                when the first target fails.
-              </EmptyState>
+              chainServerFilter ? (
+                "No fallback chains match the selected server."
+              ) : (
+                <EmptyState
+                  title="No fallback chains yet"
+                  action={
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setChainOpen((n) => n + 1);
+                        setDialog("chain");
+                      }}
+                    >
+                      New fallback chain
+                    </Button>
+                  }
+                >
+                  A chain lists backup servers in order. Attach one to an alias so requests reroute
+                  when the first target fails.
+                </EmptyState>
+              )
             }
           />
         )}

@@ -119,7 +119,7 @@ Liveness probe. No authentication required.
 ```
 
 ### `GET /admin/dashboard`
-Redirects to the admin UI at `/app/` (kept for old bookmarks).
+Redirects to the admin UI at `/` (kept for old bookmarks).
 
 ### `GET /admin/ui/context`
 Bootstrap for the admin UI: `{version, user|null, caps, tier, registration, remember_days,
@@ -704,6 +704,117 @@ Admin role. Dry-run scorer (no request is sent upstream). Body: `{"prompt": "…
 - `GUARDRAIL_OUTPUT_ENABLED` (default: follows `ENABLE_GUARDRAILS`) scans assistant output on both proxy planes. `GUARDRAIL_OUTPUT_ACTION=block` replaces violative content with the notice `[RESPONSE REDACTED BY GATEWAY GUARDRAIL: sensitive content detected]` — streamed as a replacement delta stream for SSE, or as a replacement JSON body; `warn` audits (`guardrail_violation`, where `stream_output` / `messages_output`) and forwards unchanged. Traces carry `llm.guardrail_output_block`.
 - `GUARDRAIL_OUTPUT_PII_MASKING` (default: follows `ENABLE_PII_MASKING`) masks PII in model responses. Streaming deltas are masked field-by-field through an incremental scrubber with a carry window, so a secret split across chunks is still redacted; non-stream bodies are masked atomically. `PII_MASK_CATEGORIES` optionally restricts categories (`financial,identity,contact,credentials`). Audited as `pii_response_masked`; spans carry `llm.pii_response_masked`. The cache and captures only ever see masked text.
 - `PII_PATTERNS` (SystemSetting, JSON) extends or overrides built-in regexes: `{"employee_id": {"pattern": "\\bEMP-\\d{6}\\b", "label": "EMPLOYEE_ID", "category": "identity"}, "phone_us": {"enabled": false}}`. Both request- and response-side masking load it live.
+
+---
+
+## Reports (v2.1.0)
+
+Paths under `/admin/reports`. Both endpoints need the manager or admin role (`403` otherwise).
+
+`GET /admin/dashboard`-style aggregates for an arbitrary window, joined with the GPU / node
+rollups: one payload feeds **Observe › Reports** (`/reports`), and the same payload is rendered
+into a PDF, optionally narrated by one of the gateway's own models. Everything is read from the
+stored rollups (`model_telemetry_rollups`, `gpu_metrics_1m/1h`, `node_metrics_1m/1h`,
+`spend_records`, `model_server`); nothing is scraped at request time.
+
+### `GET /admin/reports/data`
+
+Query parameters:
+
+| Parameter | Values | Notes |
+|---|---|---|
+| `range` | `1h`, `24h`, `7d`, `30d`, `custom` | default `24h`; an unknown value falls back to `24h` |
+| `start` | `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` | only with `range=custom`; **naive UTC** (a trailing `Z` is stripped, a space separator is accepted) |
+| `end` | same formats | date-only `end` means end-of-day; a future `end` is clamped to now |
+
+A custom window must span at least 60 seconds and at most 366 days; anything else returns `400`
+with a readable `detail`. Hardware rollups are picked from the span like the Observability charts:
+spans up to 6 h read the 1-minute tables, longer ones the 1-hour tables.
+
+**Response `200`**
+```json
+{
+  "summary": {
+    "range": "24h", "generated_at": "2026-12-08T06:00:00",
+    "requests": 41230, "errors": 12, "error_rate": 0.0003,
+    "total_tokens": 91234567, "prompt_tokens": 80000000, "completion_tokens": 11234567,
+    "cost_usd": 12.34, "avg_ttft_ms": 231.4, "avg_duration_ms": 4210.7,
+    "servers": 3, "models": 7,
+    "gpu_util_avg_pct": 62.1,
+    "gpu_mem_used": { "mib": 61234.0, "gib": 59.8, "label": "59.80 GiB" },
+    "gpu_mem_total": { "mib": 196608.0, "gib": 192.0, "label": "192.00 GiB" },
+    "node_mem_used": { "mib": null, "gib": null, "label": "—" },
+    "node_mem_total": { "mib": null, "gib": null, "label": "—" },
+    "node_cpu_avg_pct": 18.4
+  },
+  "period_start": "2026-12-07T06:00:00",
+  "period_end": "2026-12-08T06:00:00",
+  "servers": [], "models": [], "gpus": [], "nodes": [],
+  "generators": [{ "server": "vllm-prod", "model": "qwen3-30b-fp8" }]
+}
+```
+
+- `servers[]` — per server: `server`, `server_type`, `requests`, `errors`, `error_rate`,
+  `total_tokens`, `cost_usd`, `avg_ttft_ms`, `avg_duration_ms`, `gpu_util_avg_pct`, and
+  `gpu_mem_used` / `gpu_mem_total` / `node_mem_used` / `node_mem_total` memory objects.
+- `models[]` — one row per `(server, model)`: `requests`, `errors`, `error_rate`, prompt /
+  completion / total `tokens`, `cost_usd`, `avg_ttft_ms`, `p90_ttft_ms` (weighted approximation),
+  `avg_duration_ms`, `decode_tps`.
+- `gpus[]` — per `(host, gpu_index)`: `util_avg_pct`, `util_max_pct`, `mem_used`, `mem_total`,
+  `mem_pct_avg`, `temp_avg_c`, `power_avg_w`, `uuid`.
+- `nodes[]` — per host: `cpu_avg_pct`, `mem_pct_avg`, `disk_pct_avg`, `load_1m_avg`, plus
+  `mem_used` / `mem_total` memory objects.
+- `generators[]` — every `(server, model)` pair the gateway could narrate a report with (up to
+  200). Pass one to `POST /admin/reports/pdf`.
+
+Memory cells are always `{mib, gib, label}` (`label` is `x.xx GiB` at ≥1024 MiB, otherwise
+`NNN MiB`), so the UI can switch units client-side. Node memory **totals** are intentionally
+`null` — the node rollups store percentages only. Unknown values are `null` / `—`, never `0`.
+
+Cost is the exact `spend_records` sum per model over the window, apportioned across a model's
+`(server, model)` rows by their token share (exact when a model runs on one server). With no spend
+rows for a model the cost is `null`, not `0`. Rates and averages are sample-weighted.
+Tables are truncated to 400 rows each. Responses carry `ETag` and
+`Cache-Control: private, max-age=10, stale-while-revalidate=45`, and a matching `If-None-Match`
+returns `304`. If a rollup table does not exist yet, its section is empty (logged server-side as
+a hint to run migrations) rather than failing.
+
+### `POST /admin/reports/pdf`
+
+**Request**
+```json
+{
+  "range": "custom",
+  "start": "2026-12-01T00:00",
+  "end": "2026-12-08",
+  "generator": { "server": "vllm-prod", "model": "qwen3-30b-fp8" },
+  "title": "Week 49 operations"
+}
+```
+
+`start` / `end` are used only when `range` is `custom` (same rules as above). `generator` may be
+`null` (or omitted) for a tables-only PDF; a pair that is not in `generators[]` returns `400` with
+the configured pairs listed. `title` becomes the PDF heading and the file name.
+
+**Response `200`**
+```json
+{
+  "filename": "week-49-operations-custom.pdf",
+  "bytes": "<base64…>",
+  "content_type": "application/pdf",
+  "generated_by": "vllm-prod/qwen3-30b-fp8",
+  "mode": "llm"
+}
+```
+
+`mode` is `"llm"` when the narrative was written by the chosen model and `"table"` otherwise, with
+`generated_by: null` in that case. The narrative comes from `POST {server.base_url}/v1/chat/completions`
+using that server's stored key, capped at 500 tokens and prompted to use only the metrics supplied
+(no invented numbers, no markdown). **Any** narrative failure — unknown or down backend, non-`200`,
+45 s timeout, empty reply — degrades to a tables-only PDF and never a `500`.
+
+The writer (`services/report_pdf.py`) has no third-party dependency: it emits A4 pages with
+base-14 Helvetica, wrapped narrative text, fixed-column tables and automatic page breaks.
 
 ---
 

@@ -1,3 +1,43 @@
+## [2.1.0] - 2026-12-08
+
+Release Notes: Observability 2.1 — split Observe pages, operational Reports with LLM-narrated PDFs, tiered Postgres rollups, push-mode GPU agents (v2.1.0), topic-scoped SSE delta streams, table/nav UI polish, Community 1-project quota, and 2.0 form/API gap closures.
+
+### ✨ Added: Observability 2.1 (UI split, tiered storage & fast live path)
+
+- **Observe navigation & page split**:
+  - **Observe › Models** (`/observe/models`): fleet KPI strip, worst-first models board, Models/Groups toggle, and drill-down detail page (`/observe/models/<server>/<model>`) with TTFT (avg/p50/p90), ITL, KV cache %, queue depth, and tok/s charts across `1h / 6h / 24h / 7d / 30d`.
+  - **Observe › Infrastructure** (`/observe/infrastructure`): GPUs and Nodes (now with historical charts via `/admin/observability/gpu-history`), Deployments, and Gateway tabs.
+  - **Observe › Traces** (`/observe/traces`): live traces waterfall and Agent Intelligence runs.
+  - **Observe › Alerts** (`/observe/alerts`): Incidents, Rules, and Com0 notification inbox (`admin` + `alert_center`).
+  - **System › Data sources** (`/data-sources`): GPU hosts, Node hosts, Kubernetes clusters, Export integrations, and Port Access (admins edit, managers read-only). Legacy `/app/*`, `/observability?tab=...`, and `/admin/observability` redirect seamlessly.
+  - **Observe › Reports** (`/reports`, manager+): one table set for servers, models, GPUs and Nodes over `1h / 24h / 7d / 30d` **or a custom date-and-time range** (naive UTC bounds, 60 s–366 d span), with a `MiB / GB / GiB` memory unit toggle. `GET /admin/reports/data` builds it from the stored rollups (cost measured per model from `spend_records`, apportioned across servers by token share), and `POST /admin/reports/pdf` returns a dependency-free A4 PDF whose narrative is written by a model you pick from the configured generators (`generator: {server, model}`); any narrative failure degrades to a tables-only PDF (`mode: "table"`, `generated_by: null`) instead of failing the download.
+- **Per-second live mode in the UI**: `GET /admin/observability/history?timeframe=1s` returns 60 rolling one-second buckets from the in-memory live stats (no rollup read, configured-but-idle models zero-filled), and **Observe › Models** plus the model drill-down gained a `1s` range that refetches every second.
+- **Tiered Postgres storage & unified retention** (`023_obs_tiers`):
+  - Added `model_telemetry_1h`, `model_telemetry_1d`, `gpu_metrics_1m`, `gpu_metrics_1h`, `node_metrics_1m`, and `node_metrics_1h` tables, fixed-bucket `ttft_hist` for composable percentiles, Postgres BRIN indexes on `bucket_time`, and immediate eviction of confirmed closed minute buckets.
+  - Leader-only `services/telemetry_rollup.py` performs batched multi-row 1m inserts, idempotent 1h/1d rollups every 5 minutes, and tiered query planning (`<= 6h` → 1m, `<= 7d` → 1h, else 1d) with in-memory open-minute merging (reads never flush/write).
+  - Consolidated all retention into `retention_service.py` (`OBS_RETENTION_1M_DAYS=7`, `OBS_RETENTION_1H_DAYS=90`, `OBS_RETENTION_1D_DAYS=400`, `OBS_RETENTION_GPU_1M_DAYS=3`, `OBS_RETENTION_INCIDENTS_DAYS=90`) with startup ordering validation and 5k-id batched deletes.
+- **Push-mode agents (`llm-gpu-agent` 2.1.0) & HA leader election**:
+  - `POST /api/v1/agents/ingest`: per-host SHA-256 Bearer auth, per-token rate limiting, gzip decompression with 256 KB / 1 MB limits, `(host, seq)` idempotency, live state + hardware rollup recording, and Data sources per-host token generation UI. Pull stays default.
+  - `llm-gpu-agent` 2.1.0 adds an opt-in gzip push thread (`GPU_AGENT_PUSH_URL`, `GPU_AGENT_PUSH_TOKEN`, batching up to 30 samples, exponential backoff, bounded 10 MB on-disk FIFO spool).
+  - Multi-replica leader lease (`obs:leader` via Redis NX / Postgres advisory lock) ensures a single replica scrapes pull targets, evaluates alerts, and runs tier rollups, paired with partial unique index `uq_alert_incidents_firing`.
+- **Fast topic-scoped SSE delta streams**:
+  - New `LiveHub` builds one shared snapshot per revision (coalescing concurrent clients), filters `/admin/observability/live` and `/stream` by `?topics=...`, strips redundant `model_stats` from `deployments.engines`, emits incremental `patch` frames + 30 s full snapshots + 15 s heartbeats, and supports `Last-Event-ID` resync.
+  - Frontend `useLiveTopic` batches SSE frames into `requestAnimationFrame` with structural sharing, displays `"Updated Ns ago"` (amber when stale), and virtualizes large tables (`> 100` rows) via `@tanstack/react-virtual`.
+
+### 🎨 UI Polish & Bundle Optimization
+
+- Unified compact 32 px `RowActions` icon buttons with Base UI tooltips, tone-aware hover colours, and automatic `…` overflow menu (`>= 4` actions) across all 15+ tables and dialog tables.
+- Fixed active nav, `Tabs`, and `Segmented` hover styling using `cn()` so active states keep crisp contrast on hover.
+- Lazy-loaded `uplot` and split vendor chunks (`react-vendor`, `tanstack-vendor`, `baseui-vendor`, `icons-vendor`), keeping the main entry chunk at ~145 kB raw (~42 kB gzip).
+- Dashboard **Refresh** selector offers `Off / 10s / 30s / 1m / 5m / 15m` and defaults to **10 s** (still floored by each endpoint's server-side minimum), and the fleet panel now switches between "Models by status" and "Servers by status" with in-panel tabs instead of two separate boards.
+- Mobile shows the brand in the top bar (the sidebar is a drawer there); on desktop the sidebar collapses to an icon rail, remembered in `localStorage` (`nav.collapsed`).
+
+### 🔑 Licensing & 2.0 Gap Closures
+
+- **Community 1-project quota**: Community tier now enables `projects` out of the box with a limit of **1 active project** (`402` on second create; edit/delete/keys stay open), surfaced in the Projects & Servers headers with upgrade links.
+- Exposed `LLMBotResponse.webhook_url` (admin-only copy button), explicit `null` clearing on `PUT /admin/pricing/{id}`, editable `server_type`/`backend_type` on `PATCH /admin/servers/{name}` (with scraper cache reset), and `monthly_budget_usd` on projects and API keys (`APIKeyCreate`, `PATCH /admin/keys/{prefix}`, `OwnerUpdate`/`OwnerResponse`).
+- Fixed `agents.py` `flush_agent_records()` to drop queued runs/steps only after DB commit succeeds and replaced N+1 per-run lookups with batched `IN` queries.
+
 ## [2.0.0] - 2026-12-08
 
 Release Notes: a new admin UI. The Jinja/jQuery pages are replaced by a React app at `/app`.

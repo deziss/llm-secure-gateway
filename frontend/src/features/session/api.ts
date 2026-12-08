@@ -3,6 +3,17 @@ import { api } from "@/lib/api";
 
 export type Role = "admin" | "manager" | "developer" | "viewer" | (string & {});
 
+export interface UILimits {
+  max_projects: number | null;
+  max_backends: number | null;
+  max_keys: number | null;
+}
+
+export interface UIUsage {
+  projects: number;
+  backends: number;
+}
+
 export interface UIContext {
   version: string;
   user: { id: string; email: string; role: Role; is_superuser: boolean } | null;
@@ -12,6 +23,8 @@ export interface UIContext {
   remember_days: number;
   allow_insecure_http: boolean;
   scope_options: { value: string; help: string }[];
+  limits?: UILimits;
+  usage?: UIUsage;
 }
 
 export const uiContextQuery = queryOptions({

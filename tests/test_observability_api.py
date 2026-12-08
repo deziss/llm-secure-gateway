@@ -105,6 +105,8 @@ def snapshot(monkeypatch):
         return {"qwen-7b": ["qwen2.5*"]}
 
     monkeypatch.setattr(api, "load_overrides", fake_overrides)
+    from llm_gateway.observability.live_hub import get_live_hub
+    get_live_hub().clear_cache()
     return servers, hosts
 
 

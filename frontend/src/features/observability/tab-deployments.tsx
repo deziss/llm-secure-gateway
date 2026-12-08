@@ -1,3 +1,15 @@
+import { Search } from "lucide-react";
+import { useMemo, useState } from "react";
+import {
+  type Column,
+  compareSortValues,
+  DataTable,
+  SortableTh,
+  type SortState,
+  toggleSort,
+} from "@/components/ui/data-table";
+import { Select } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status";
@@ -13,9 +25,124 @@ const num = (v: number | null | undefined) => (v == null ? "—" : v.toLocaleStr
 
 const healthLabel = (h: string) => h.charAt(0).toUpperCase() + h.slice(1);
 
-export function DeploymentsTab({ live }: { live: ObsPayload }) {
+function engineSortValue(e: ObsEngine, col: string): string | number | null | undefined {
+  switch (col) {
+    case "server":
+      return e.server;
+    case "engine":
+      return e.kind ?? e.server_type ?? null;
+    case "status":
+      return e.status ?? null;
+    case "rw":
+      return e.running == null && e.waiting == null ? null : (e.running ?? 0) + (e.waiting ?? 0);
+    case "kv":
+      return e.kv_cache_pct;
+    case "tok":
+      return e.gen_tok_s;
+    case "k8s":
+      return e.k8s ? `${e.k8s.cluster}/${e.k8s.namespace}/${e.k8s.name}` : null;
+    default:
+      return null;
+  }
+}
+
+export function DeploymentsTab({
+  live,
+  showAdmin = true,
+}: {
+  live: ObsPayload;
+  showAdmin?: boolean;
+}) {
   const isAdmin = atLeast(useUIContext(), "admin");
   const d = live.deployments;
+
+  const [engineQuery, setEngineQuery] = useState("");
+  const [engineKindFilter, setEngineKindFilter] = useState("");
+  const [engineStatusFilter, setEngineStatusFilter] = useState("");
+  const [engineSort, setEngineSort] = useState<SortState>(null);
+
+  const [containerHostFilter, setContainerHostFilter] = useState("");
+  const [containerEngineFilter, setContainerEngineFilter] = useState("");
+  const [containerStateFilter, setContainerStateFilter] = useState("");
+
+  const engines = d?.engines ?? [];
+  const containers = d?.containers ?? [];
+
+  const engineKinds = useMemo(
+    () =>
+      Array.from(
+        new Set(engines.map((e) => e.kind ?? e.server_type).filter((x): x is string => Boolean(x))),
+      ).sort(),
+    [engines],
+  );
+  const engineStatuses = useMemo(
+    () => Array.from(new Set(engines.map((e) => e.status ?? "unknown"))).sort(),
+    [engines],
+  );
+
+  const filteredEngines = useMemo(() => {
+    const needle = engineQuery.trim().toLowerCase();
+    const out = engines.filter((e) => {
+      const kind = e.kind ?? e.server_type ?? "";
+      if (engineKindFilter && kind !== engineKindFilter) return false;
+      const st = e.status ?? "unknown";
+      if (engineStatusFilter && st !== engineStatusFilter) return false;
+      if (needle) {
+        const errs = [e.error, e.ray_metrics_error, e.ray_dashboard_error]
+          .filter(Boolean)
+          .join(" ");
+        const k8sText = e.k8s
+          ? `${e.k8s.cluster}/${e.k8s.namespace}/${e.k8s.name} ${e.k8s.status}`
+          : "";
+        const rayText = ((e.ray_apps ?? []) as { name?: string }[])
+          .map((a) => a.name ?? "")
+          .join(" ");
+        if (
+          !`${e.server} ${kind} ${st} ${errs} ${k8sText} ${rayText}`.toLowerCase().includes(needle)
+        )
+          return false;
+      }
+      return true;
+    });
+    if (engineSort) {
+      out.sort((a, b) =>
+        compareSortValues(
+          engineSortValue(a, engineSort.id),
+          engineSortValue(b, engineSort.id),
+          engineSort.desc,
+        ),
+      );
+    }
+    return out;
+  }, [engines, engineQuery, engineKindFilter, engineStatusFilter, engineSort]);
+
+  const containerHosts = useMemo(
+    () => Array.from(new Set(containers.map((c) => c.host))).sort(),
+    [containers],
+  );
+  const containerEngines = useMemo(
+    () =>
+      Array.from(
+        new Set(containers.map((c) => c.engine).filter((x): x is string => Boolean(x))),
+      ).sort(),
+    [containers],
+  );
+  const containerStates = useMemo(
+    () => Array.from(new Set(containers.map((c) => c.state ?? "unknown"))).sort(),
+    [containers],
+  );
+
+  const filteredContainers = useMemo(
+    () =>
+      containers.filter((c) => {
+        if (containerHostFilter && c.host !== containerHostFilter) return false;
+        if (containerEngineFilter && (c.engine ?? "") !== containerEngineFilter) return false;
+        if (containerStateFilter && (c.state ?? "unknown") !== containerStateFilter) return false;
+        return true;
+      }),
+    [containers, containerHostFilter, containerEngineFilter, containerStateFilter],
+  );
+
   if (!d) {
     return (
       <EmptyState title="Deployments are not reported yet">Wait for the next scrape.</EmptyState>
@@ -28,6 +155,83 @@ export function DeploymentsTab({ live }: { live: ObsPayload }) {
     ).length +
     d.containers.filter((c) => containerHealth(c) === "down").length +
     d.engines.filter((e) => engineHealth(e.status) === "down").length;
+
+  const containerCols: Column<ObsContainer>[] = [
+    {
+      id: "host",
+      header: "Host",
+      sortValue: (c) => c.host,
+      cell: (c) => c.host,
+    },
+    {
+      id: "container",
+      header: "Container",
+      sortValue: (c) => c.name,
+      cell: (c) => <span className="readout block truncate">{c.name}</span>,
+    },
+    {
+      id: "engine",
+      header: "Engine",
+      sortValue: (c) => c.engine,
+      cell: (c) => c.engine ?? "—",
+    },
+    {
+      id: "model",
+      header: "Model",
+      sortValue: (c) => c.model,
+      cell: (c) => <span className="readout block truncate">{dashOr(c.model)}</span>,
+    },
+    {
+      id: "image",
+      header: "Image",
+      sortValue: (c) => (c.image ? `${c.image}${c.image_tag ? `:${c.image_tag}` : ""}` : null),
+      cell: (c) => (
+        <span className="readout block max-w-60 truncate text-caption">
+          {c.image ? `${c.image}${c.image_tag ? `:${c.image_tag}` : ""}` : "—"}
+        </span>
+      ),
+    },
+    {
+      id: "state",
+      header: "State",
+      sortValue: (c) =>
+        c.oom_killed
+          ? "oom_killed"
+          : c.health
+            ? `${c.state ?? "unknown"} · ${c.health}`
+            : (c.state ?? "unknown"),
+      cell: (c) => {
+        const health = containerHealth(c);
+        const label = c.health ? `${c.state ?? "unknown"} · ${c.health}` : (c.state ?? "unknown");
+        return (
+          <div className="flex flex-wrap items-center gap-1">
+            <StatusBadge health={health} label={label} />
+            {c.oom_killed && <StatusBadge health="down" label="OOM killed" />}
+          </div>
+        );
+      },
+    },
+    {
+      id: "restarts",
+      header: "Restarts",
+      align: "right",
+      sortValue: (c) => c.restart_count,
+      cell: (c) => <span className="readout">{num(c.restart_count)}</span>,
+    },
+    {
+      id: "compose",
+      header: "Compose",
+      sortValue: (c) =>
+        c.compose_project ? `${c.compose_project}/${c.compose_service ?? ""}` : null,
+      cell: (c) => (
+        <span className="text-caption">
+          {c.compose_project ? `${c.compose_project}/${c.compose_service ?? ""}` : "—"}
+        </span>
+      ),
+    },
+  ];
+
+  const onSortEngine = (id: string) => setEngineSort((prev) => toggleSort(prev, id));
 
   return (
     <div className="space-y-4">
@@ -48,32 +252,115 @@ export function DeploymentsTab({ live }: { live: ObsPayload }) {
             Add a model server on the Model servers page.
           </EmptyState>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[44rem] text-sm">
-              <caption className="sr-only">Inference engines</caption>
-              <thead>
-                <tr className="sign text-left text-ink-muted [&>th]:px-4 [&>th]:py-2.5">
-                  <th scope="col">Server</th>
-                  <th scope="col">Engine</th>
-                  <th scope="col">Status</th>
-                  <th scope="col" className="text-right">
-                    Running / waiting
-                  </th>
-                  <th scope="col" className="text-right">
-                    KV cache
-                  </th>
-                  <th scope="col" className="text-right">
-                    Gen tok/s
-                  </th>
-                  <th scope="col">Kubernetes</th>
-                </tr>
-              </thead>
-              <tbody>
-                {d.engines.map((e) => (
-                  <EngineRow key={e.server} e={e} />
-                ))}
-              </tbody>
-            </table>
+          <div>
+            <div className="flex flex-wrap items-center gap-2 border-b border-hairline px-4 py-3">
+              <div className="relative w-full max-w-xs">
+                <Search
+                  aria-hidden
+                  className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-ink-faint"
+                />
+                <Input
+                  type="search"
+                  aria-label="Filter inference engines"
+                  placeholder="Filter server, k8s, error"
+                  value={engineQuery}
+                  onChange={(e) => setEngineQuery(e.target.value)}
+                  className="pl-8"
+                />
+              </div>
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <Select
+                  aria-label="Filter by engine"
+                  className="w-36"
+                  value={engineKindFilter}
+                  onChange={(e) => setEngineKindFilter(e.target.value)}
+                >
+                  <option value="">All engines</option>
+                  {engineKinds.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  aria-label="Filter by status"
+                  className="w-36"
+                  value={engineStatusFilter}
+                  onChange={(e) => setEngineStatusFilter(e.target.value)}
+                >
+                  <option value="">All statuses</option>
+                  {engineStatuses.map((s) => (
+                    <option key={s} value={s}>
+                      {healthLabel(s)}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[44rem] text-sm">
+                <caption className="sr-only">Inference engines</caption>
+                <thead>
+                  <tr className="border-b border-hairline">
+                    <SortableTh
+                      id="server"
+                      header="Server"
+                      sort={engineSort}
+                      onSort={onSortEngine}
+                    />
+                    <SortableTh
+                      id="engine"
+                      header="Engine"
+                      sort={engineSort}
+                      onSort={onSortEngine}
+                    />
+                    <SortableTh
+                      id="status"
+                      header="Status"
+                      sort={engineSort}
+                      onSort={onSortEngine}
+                    />
+                    <SortableTh
+                      id="rw"
+                      header="Running / waiting"
+                      align="right"
+                      sort={engineSort}
+                      onSort={onSortEngine}
+                    />
+                    <SortableTh
+                      id="kv"
+                      header="KV cache"
+                      align="right"
+                      sort={engineSort}
+                      onSort={onSortEngine}
+                    />
+                    <SortableTh
+                      id="tok"
+                      header="Gen tok/s"
+                      align="right"
+                      sort={engineSort}
+                      onSort={onSortEngine}
+                    />
+                    <SortableTh
+                      id="k8s"
+                      header="Kubernetes"
+                      sort={engineSort}
+                      onSort={onSortEngine}
+                    />
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredEngines.map((e) => (
+                    <EngineRow key={e.server} e={e} />
+                  ))}
+                </tbody>
+              </table>
+              {filteredEngines.length === 0 && (
+                <div className="px-4 py-10 text-center text-sm text-ink-muted">
+                  No inference engines match the current filters.
+                </div>
+              )}
+            </div>
           </div>
         )}
       </Panel>
@@ -93,30 +380,66 @@ export function DeploymentsTab({ live }: { live: ObsPayload }) {
             Containers appear when a GPU agent with Docker access reports them.
           </EmptyState>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[60rem] text-sm">
-              <caption className="sr-only">Docker containers</caption>
-              <thead>
-                <tr className="sign text-left text-ink-muted [&>th]:px-4 [&>th]:py-2.5">
-                  <th scope="col">Host</th>
-                  <th scope="col">Container</th>
-                  <th scope="col">Engine</th>
-                  <th scope="col">Model</th>
-                  <th scope="col">Image</th>
-                  <th scope="col">State</th>
-                  <th scope="col" className="text-right">
-                    Restarts
-                  </th>
-                  <th scope="col">Compose</th>
-                </tr>
-              </thead>
-              <tbody>
-                {d.containers.map((c) => (
-                  <ContainerRow key={`${c.host}/${c.name}`} c={c} />
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <DataTable<ObsContainer>
+            compact
+            pageSize={25}
+            caption="Docker containers"
+            rows={filteredContainers}
+            columns={containerCols}
+            rowKey={(c) => `${c.host}/${c.name}`}
+            searchText={(c) =>
+              `${c.name} ${c.model ?? ""} ${c.image ?? ""} ${c.image_tag ?? ""} ${c.compose_project ?? ""} ${c.compose_service ?? ""} ${c.host} ${c.engine ?? ""}`
+            }
+            searchLabel="Filter containers"
+            toolbar={
+              <>
+                <Select
+                  aria-label="Filter containers by host"
+                  className="w-36"
+                  value={containerHostFilter}
+                  onChange={(e) => setContainerHostFilter(e.target.value)}
+                >
+                  <option value="">All hosts</option>
+                  {containerHosts.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  aria-label="Filter containers by engine"
+                  className="w-36"
+                  value={containerEngineFilter}
+                  onChange={(e) => setContainerEngineFilter(e.target.value)}
+                >
+                  <option value="">All engines</option>
+                  {containerEngines.map((eng) => (
+                    <option key={eng} value={eng}>
+                      {eng}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  aria-label="Filter containers by state"
+                  className="w-36"
+                  value={containerStateFilter}
+                  onChange={(e) => setContainerStateFilter(e.target.value)}
+                >
+                  <option value="">All states</option>
+                  {containerStates.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </Select>
+              </>
+            }
+            empty={
+              <EmptyState title="No containers match">
+                Adjust the search or filter selections.
+              </EmptyState>
+            }
+          />
         )}
       </Panel>
 
@@ -134,7 +457,7 @@ export function DeploymentsTab({ live }: { live: ObsPayload }) {
           </div>
         )}
       </Panel>
-      {isAdmin && <K8sAdmin />}
+      {showAdmin && isAdmin && <K8sAdmin />}
     </div>
   );
 }
@@ -192,33 +515,94 @@ function EngineRow({ e }: { e: ObsEngine }) {
   );
 }
 
-function ContainerRow({ c }: { c: ObsContainer }) {
-  const health = containerHealth(c);
-  const label = c.health ? `${c.state ?? "unknown"} · ${c.health}` : (c.state ?? "unknown");
-  return (
-    <tr className="border-t border-hairline [&>td]:px-4 [&>td]:py-2.5">
-      <td>{c.host}</td>
-      <td className="readout truncate">{c.name}</td>
-      <td>{c.engine ?? "—"}</td>
-      <td className="readout truncate">{dashOr(c.model)}</td>
-      <td className="readout max-w-60 truncate text-caption">
-        {c.image ? `${c.image}${c.image_tag ? `:${c.image_tag}` : ""}` : "—"}
-      </td>
-      <td>
-        <div className="flex flex-wrap items-center gap-1">
-          <StatusBadge health={health} label={label} />
-          {c.oom_killed && <StatusBadge health="down" label="OOM killed" />}
-        </div>
-      </td>
-      <td className="readout text-right">{num(c.restart_count)}</td>
-      <td className="text-caption">
-        {c.compose_project ? `${c.compose_project}/${c.compose_service ?? ""}` : "—"}
-      </td>
-    </tr>
-  );
-}
-
 function ClusterBlock({ c }: { c: ObsCluster }) {
+  const [nsFilter, setNsFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+
+  const namespaces = useMemo(
+    () =>
+      Array.from(
+        new Set(c.workloads.map((w) => w.namespace).filter((x): x is string => Boolean(x))),
+      ).sort(),
+    [c.workloads],
+  );
+  const statuses = useMemo(
+    () => Array.from(new Set(c.workloads.map((w) => w.status))).sort(),
+    [c.workloads],
+  );
+
+  const filteredWorkloads = useMemo(
+    () =>
+      c.workloads.filter((w) => {
+        if (nsFilter && (w.namespace ?? "") !== nsFilter) return false;
+        if (statusFilter && w.status !== statusFilter) return false;
+        return true;
+      }),
+    [c.workloads, nsFilter, statusFilter],
+  );
+
+  const workloadCols: Column<ObsWorkload>[] = [
+    {
+      id: "workload",
+      header: "Workload",
+      sortValue: (w) => w.name,
+      cell: (w) => (
+        <>
+          <p className="readout font-semibold text-ink">{w.name}</p>
+          {w.namespace && <p className="text-caption text-ink-muted">{w.namespace}</p>}
+        </>
+      ),
+    },
+    {
+      id: "status",
+      header: "Status",
+      sortValue: (w) => w.status,
+      cell: (w) => <StatusBadge health={workloadHealth(w.status)} label={healthLabel(w.status)} />,
+    },
+    {
+      id: "ready",
+      header: "Ready / desired",
+      align: "right",
+      sortValue: (w) => w.replicas_ready ?? w.replicas_desired,
+      cell: (w) => (
+        <span className="readout">
+          {num(w.replicas_ready)} / {num(w.replicas_desired)}
+        </span>
+      ),
+    },
+    {
+      id: "restarts",
+      header: "Restarts",
+      align: "right",
+      sortValue: (w) => w.restarts,
+      cell: (w) => <span className="readout">{num(w.restarts)}</span>,
+    },
+    {
+      id: "image",
+      header: "Image",
+      sortValue: (w) => (w.image ? `${w.image}${w.image_tag ? `:${w.image_tag}` : ""}` : null),
+      cell: (w) => (
+        <span className="readout block max-w-52 truncate text-caption">
+          {w.image ? `${w.image}${w.image_tag ? `:${w.image_tag}` : ""}` : "—"}
+        </span>
+      ),
+    },
+    {
+      id: "nodes",
+      header: "Nodes",
+      sortValue: (w) => (w.nodes.length ? w.nodes.join(", ") : null),
+      cell: (w) => <span className="text-caption">{w.nodes.join(", ") || "—"}</span>,
+    },
+    {
+      id: "problems",
+      header: "Problems",
+      sortValue: (w) => ((w.problems ?? []).length ? (w.problems ?? []).join("; ") : null),
+      cell: (w) => (
+        <span className="text-caption text-warn">{(w.problems ?? []).join("; ") || "—"}</span>
+      ),
+    },
+  ];
+
   return (
     <div className="space-y-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -251,55 +635,56 @@ function ClusterBlock({ c }: { c: ObsCluster }) {
       {c.workloads.length === 0 ? (
         <p className="text-caption text-ink-muted">No inference workloads found in this cluster.</p>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[52rem] text-sm">
-            <caption className="sr-only">Workloads in {c.name}</caption>
-            <thead>
-              <tr className="sign text-left text-ink-muted [&>th]:px-3 [&>th]:py-2">
-                <th scope="col">Workload</th>
-                <th scope="col">Status</th>
-                <th scope="col" className="text-right">
-                  Ready / desired
-                </th>
-                <th scope="col" className="text-right">
-                  Restarts
-                </th>
-                <th scope="col">Image</th>
-                <th scope="col">Nodes</th>
-                <th scope="col">Problems</th>
-              </tr>
-            </thead>
-            <tbody>
-              {c.workloads.map((w) => (
-                <WorkloadRow key={`${w.namespace ?? ""}/${w.name}`} w={w} />
-              ))}
-            </tbody>
-          </table>
+        <div className="rounded-control border border-hairline">
+          <DataTable<ObsWorkload>
+            compact
+            pageSize={25}
+            caption={`Workloads in ${c.name}`}
+            rows={filteredWorkloads}
+            columns={workloadCols}
+            rowKey={(w) => `${w.namespace ?? ""}/${w.name}`}
+            searchText={(w) =>
+              `${w.name} ${w.namespace ?? ""} ${w.image ?? ""} ${w.image_tag ?? ""} ${w.nodes.join(" ")} ${(w.problems ?? []).join(" ")}`
+            }
+            searchLabel="Filter workloads"
+            toolbar={
+              <>
+                <Select
+                  aria-label="Filter workloads by namespace"
+                  className="w-40"
+                  value={nsFilter}
+                  onChange={(e) => setNsFilter(e.target.value)}
+                >
+                  <option value="">All namespaces</option>
+                  {namespaces.map((ns) => (
+                    <option key={ns} value={ns}>
+                      {ns}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  aria-label="Filter workloads by status"
+                  className="w-36"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                >
+                  <option value="">All statuses</option>
+                  {statuses.map((st) => (
+                    <option key={st} value={st}>
+                      {healthLabel(st)}
+                    </option>
+                  ))}
+                </Select>
+              </>
+            }
+            empty={
+              <EmptyState title="No workloads match">
+                Adjust the search or filter selections.
+              </EmptyState>
+            }
+          />
         </div>
       )}
     </div>
-  );
-}
-
-function WorkloadRow({ w }: { w: ObsWorkload }) {
-  return (
-    <tr className="border-t border-hairline [&>td]:px-3 [&>td]:py-2">
-      <td>
-        <p className="readout font-semibold text-ink">{w.name}</p>
-        {w.namespace && <p className="text-caption text-ink-muted">{w.namespace}</p>}
-      </td>
-      <td>
-        <StatusBadge health={workloadHealth(w.status)} label={healthLabel(w.status)} />
-      </td>
-      <td className="readout text-right">
-        {num(w.replicas_ready)} / {num(w.replicas_desired)}
-      </td>
-      <td className="readout text-right">{num(w.restarts)}</td>
-      <td className="readout max-w-52 truncate text-caption">
-        {w.image ? `${w.image}${w.image_tag ? `:${w.image_tag}` : ""}` : "—"}
-      </td>
-      <td className="text-caption">{w.nodes.join(", ") || "—"}</td>
-      <td className="text-caption text-warn">{(w.problems ?? []).join("; ") || "—"}</td>
-    </tr>
   );
 }

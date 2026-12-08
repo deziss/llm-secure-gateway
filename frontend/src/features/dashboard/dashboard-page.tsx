@@ -14,7 +14,7 @@ import { useMemo } from "react";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Segmented } from "@/components/ui/segmented";
 import { Skeleton } from "@/components/ui/skeleton";
-import { atLeast, hasCap, useUIContext } from "@/features/session/api";
+import { atLeast, useUIContext } from "@/features/session/api";
 import { cn } from "@/lib/cn";
 import { fmtNumber } from "@/lib/format";
 import {
@@ -58,7 +58,9 @@ const timeFmt = new Intl.DateTimeFormat(undefined, {
 
 function OperationsDashboard() {
   const ctx = useUIContext();
-  const perModel = hasCap(ctx, "observability");
+  // Observability data is fetched for anyone the server itself lets in (manager+); the board then
+  // decides from the data it actually got. The licence cap is never what shows or hides a tab.
+  const canFetchObs = atLeast(ctx, "manager");
   const { range, live } = route.useSearch();
   const navigate = route.useNavigate();
   const set = (patch: Partial<{ range: Range; live: number }>) =>
@@ -66,19 +68,19 @@ function OperationsDashboard() {
 
   const overview = useQuery(overviewQuery(range, live));
   const traffic = useQuery(trafficQuery(range, live));
-  const spend = useQuery(spendQuery);
-  const top = useQuery(topModelsQuery);
-  const metrics = useQuery(systemMetricsQuery);
+  const spend = useQuery(spendQuery(live));
+  const top = useQuery(topModelsQuery(live));
+  const metrics = useQuery(systemMetricsQuery(live));
   const liveFeed = useLiveMetrics();
-  const obs = useQuery({ ...obsLiveQuery, enabled: perModel });
-  const rows = useMemo(
-    () =>
-      perModel
-        ? obs.data && modelRows(obs.data)
-        : overview.data && serverRows(overview.data.backends),
-    [perModel, obs.data, overview.data],
+  const obs = useQuery({ ...obsLiveQuery, enabled: canFetchObs });
+  const modelBoardRows = useMemo(() => (obs.data ? modelRows(obs.data) : undefined), [obs.data]);
+  const backendRows = useMemo(
+    () => (overview.data ? serverRows(overview.data.backends) : undefined),
+    [overview.data],
   );
-  const attention = rows?.filter((r) => r.attention).length ?? 0;
+  const hasModelRows = (modelBoardRows?.length ?? 0) > 0;
+  const attention =
+    (hasModelRows ? modelBoardRows : backendRows)?.filter((r) => r.attention).length ?? 0;
   const serverCount = overview.data?.backends.length ?? 0;
 
   const failing = overview.isError && overview.data;
@@ -91,8 +93,8 @@ function OperationsDashboard() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-ink">Fleet board</h1>
           <p className="mt-1 text-sm text-ink-muted">
-            {rows
-              ? `${perModel ? `${rows.length} models on ` : ""}${serverCount} ${serverCount === 1 ? "server" : "servers"} · ${
+            {hasModelRows || backendRows
+              ? `${hasModelRows ? `${modelBoardRows?.length ?? 0} models on ` : ""}${serverCount} ${serverCount === 1 ? "server" : "servers"} · ${
                   attention
                     ? `${attention} need${attention === 1 ? "s" : ""} attention`
                     : "all clear"
@@ -163,69 +165,72 @@ function OperationsDashboard() {
         liveClients={liveFeed.data?.total_active_ips}
       />
 
-      <FleetBoard
-        rows={rows ?? undefined}
-        perModel={perModel}
-        loading={perModel ? obs.isPending : overview.isPending}
-      />
-
-      <Panel>
-        <PanelHeader
-          icon={<BarChart3 />}
-          title={`Inference telemetry · ${range}`}
-          description="Requests and errors per bucket, with p90 time to first token"
-          actions={
-            <>
-              {t && (
-                <dl className="hidden gap-4 text-caption md:flex">
-                  <div>
-                    <dt className="text-ink-muted">Peak RPS</dt>
-                    <dd className="num font-semibold">{t.peak_rps.toFixed(2)}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-ink-muted">p50 TTFT</dt>
-                    <dd className="num font-semibold">
-                      {t.ttft_p50_ms == null ? "—" : `${Math.round(t.ttft_p50_ms)} ms`}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-ink-muted">Tokens</dt>
-                    <dd className="num font-semibold">{fmtNumber(t.total_tokens)}</dd>
-                  </div>
-                </dl>
-              )}
-              <MoreLink href="/observability">Observability</MoreLink>
-            </>
-          }
-        />
-        <div className="px-3 pb-4">
-          {t ? <TelemetryChart traffic={t} /> : <Skeleton className="mx-2 h-60" />}
-        </div>
-      </Panel>
-
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        <Panel>
-          <PanelHeader
-            icon={<Activity />}
-            title="Live traffic · 15 min"
-            description="Requests per minute"
-            actions={<TransportBadge transport={liveFeed.transport} />}
+      <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-12">
+        <div className="min-w-0 md:col-span-2 xl:col-span-6">
+          <FleetBoard
+            modelRows={modelBoardRows}
+            serverRows={backendRows}
+            loading={canFetchObs && obs.isPending}
+            serverLoading={overview.isPending}
           />
-          <div className="px-3 pb-4">
-            {liveFeed.data ? (
-              <LiveTrafficChart points={liveFeed.data.traffic} />
-            ) : (
-              <Skeleton className="mx-2 h-44" />
+        </div>
+
+        <div className="grid min-w-0 grid-cols-1 gap-4 md:col-span-2 xl:col-span-6">
+          <Panel>
+            <PanelHeader
+              icon={<BarChart3 />}
+              title={`Inference telemetry · ${range}`}
+              description="Requests, errors & p90 TTFT"
+              actions={<MoreLink href="/observe/models">Observe</MoreLink>}
+            />
+            {t && (
+              <dl className="grid grid-cols-3 gap-2 border-b border-hairline px-3 py-2 text-caption">
+                <div className="min-w-0">
+                  <dt className="truncate text-ink-muted">Peak RPS</dt>
+                  <dd className="num font-semibold text-ink">{t.peak_rps.toFixed(2)}</dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="truncate text-ink-muted">p50 TTFT</dt>
+                  <dd className="num font-semibold text-ink">
+                    {t.ttft_p50_ms == null ? "—" : `${Math.round(t.ttft_p50_ms)} ms`}
+                  </dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="truncate text-ink-muted">Tokens</dt>
+                  <dd className="num truncate font-semibold text-ink">
+                    {fmtNumber(t.total_tokens)}
+                  </dd>
+                </div>
+              </dl>
             )}
-          </div>
-        </Panel>
-        <EdgePanel ips={liveFeed.data?.active_ips} />
+            <div className="px-2 pb-3 pt-1">
+              {t ? <TelemetryChart traffic={t} height={175} /> : <Skeleton className="mx-2 h-44" />}
+            </div>
+          </Panel>
+
+          <Panel>
+            <PanelHeader
+              icon={<Activity />}
+              title="Live traffic · 15 min"
+              description="Requests per minute"
+              actions={<TransportBadge transport={liveFeed.transport} />}
+            />
+            <div className="px-2 pb-3 pt-1">
+              {liveFeed.data ? (
+                <LiveTrafficChart points={liveFeed.data.traffic} height={240} />
+              ) : (
+                <Skeleton className="mx-2 h-60" />
+              )}
+            </div>
+          </Panel>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+        <EdgePanel ips={liveFeed.data?.active_ips} />
         <TopModelsPanel models={top.data?.top_models} />
         {/* Without per-model rows the board above already lists servers. */}
-        {perModel ? (
+        {hasModelRows ? (
           <ServerHealthPanel backends={overview.data?.backends} />
         ) : (
           <SecurityPanel security={overview.data?.security} />
@@ -249,7 +254,7 @@ function OperationsDashboard() {
           </div>
         </Panel>
         <div className="min-w-0 space-y-4">
-          {perModel && <SecurityPanel security={overview.data?.security} />}
+          {hasModelRows && <SecurityPanel security={overview.data?.security} />}
           <CachePanel cache={overview.data?.cache} />
         </div>
       </div>

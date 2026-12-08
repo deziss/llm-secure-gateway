@@ -39,7 +39,7 @@ before the `features` blob is read, so a slug containing `owner`, `enterprise`, 
 | `integrations` | export catalog (Phoenix, Langfuse, OTLP, …) | `PUT/DELETE /admin/observability/integrations/{name}`, enable and test | the catalog degrades to the Prometheus card with `"gated": true`; env-configured OTLP keeps working |
 | `registration` | self-service sign-up | `POST /auth/register`, `GET /auth/register` | sign-up page redirects to sign-in; API answers `403` |
 | `invites` | minting / revoking invite codes | `POST /admin/invites`, `DELETE /admin/invites/{code}` | listing invites stays open, writes answer `403` |
-| `projects` | project (owner) create, rename, delete, permission edits | `POST/PATCH/DELETE /admin/projects` (`/admin/owners` alias included), permission routes | existing projects keep working and stay readable; writes answer `403` |
+| `projects` | project (owner) create, rename, delete, permission edits | `POST/PATCH/DELETE /admin/projects` (`/admin/owners` alias included), permission routes | enabled by default, capped at **1 active project** (`max_projects=1`, 402 on second); edit/delete/keys stay open; explicit `features.projects=false` locks writes (`403`) |
 
 A gate that is off answers `403` whose `detail` inlines the capability label, the current plan and
 **Settings > License & Subscription**; write actions surface that text in their failure toast, so
@@ -71,7 +71,7 @@ Per capability, in order:
 1. `enterprise` → on.
 2. The capability is named in the license's `entitlements.features` blob → that boolean.
 3. `pro` → on.
-4. `community` → off.
+4. `community` → off (except `projects`, which defaults to on and is quota-capped at 1 active project).
 
 So an operator provisions any combination per customer from the licensor — `"features":
 {"invites": false, "observability": true}` on a community key works — without a gateway release.
@@ -161,19 +161,19 @@ or upgrade failed — missing credentials and a server rejection are deliberatel
 
 ## Quotas are a separate mechanism
 
-Seat quotas come from `entitlements.limits` and answer `402`, not `403`, so they are a different
+Seat quotas come from `entitlements.limits` (or `features.max_projects`) and answer `402`, not `403`, so they are a different
 answer from a gate: `max_backends` (default 2 on community) when adding a model server, `max_keys`
-(default 5 on community) when minting or rotating a virtual API key. `enterprise` ignores limits;
-`0` means unlimited. So API keys are never *capability*-gated, but on Community the global key
-count is still capped.
+(default 5 on community) when minting or rotating a virtual API key, and `max_projects`
+(default 1 on community; unlimited on pro/enterprise unless capped) when creating a project. `enterprise` ignores limits;
+`0` means unlimited. So API keys and the first Community project are never *capability*-gated, but on Community their counts remain capped.
 
 `GET /admin/license/status` mirrors what enforcement will actually do, so Settings > License can
 never promise more: `effective_limits` resolves each quota to a number or `null` (unlimited),
-using the same 2/5 defaults the `402` checks use when the blob omits a key, and `capabilities`
+using the same `2` / `5` / `1` defaults the `402` checks use when the blob omits a key, and `capabilities`
 plus `capability_labels` report the six gate answers above, which is what the License tab's
 "Active Features" checklist renders.
 
-Self-hosted operators running many local engines on an **unlicensed** box can lift just these two
+Self-hosted operators running many local engines on an **unlicensed** box can lift these
 seat quotas with `LICENCIA_COMMUNITY_UNLIMITED=true` (env, needs a container recreate). The flag
 applies only while no license key is configured — a paid, expired or revoked state (including a
 community *fallback* after a server rejection) stays fully enforced — and it never unlocks gated

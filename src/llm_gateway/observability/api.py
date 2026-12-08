@@ -7,10 +7,12 @@ is proxied through here and the poller snapshot.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import socket
 import statistics
 import time
@@ -20,9 +22,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -127,6 +129,15 @@ def merge_models(replica_rows: list[list[dict]]) -> list[dict]:
                 m[f] += float(r.get(f) or 0.0)
             for f in ("requests_60s", "errors_60s", "waiting", "generating", "inflight_bytes", "total_deltas"):
                 m[f] += int(r.get(f) or 0)
+            # Sparklines: align by position (both are the last 60 seconds, oldest first).
+            # All replicas of a key tick on the same wall-clock second, so per-point sums
+            # stay honest; the longest list seen wins when one replica has just started.
+            trend = r.get("rps_trend")
+            if trend:
+                cur = m.get("rps_trend") or [0] * len(trend)
+                if len(cur) != len(trend):
+                    cur = [0] * len(trend)
+                m["rps_trend"] = [int(a) + int(b) for a, b in zip(cur, trend)]
             m["tokens_estimated"] = m["tokens_estimated"] or bool(r.get("tokens_estimated"))
             if r.get("tok_s_decode") is not None:
                 decode.setdefault(key, []).append(float(r["tok_s_decode"]))
@@ -165,6 +176,7 @@ _GATEWAY_ZERO = {
     "ttft_p50_ms": None, "inflight_bytes": 0,
     "tokens_estimated": False,
     "delta_s_avg": 0.0, "delta_s_live": 0.0, "total_deltas": 0,
+    "rps_trend": None,
 }
 
 
@@ -345,8 +357,24 @@ async def _cluster_view(local_models: list[dict], instance: str) -> tuple[str, l
 
 
 async def build_payload(overrides: dict[str, list[str]]) -> dict:
+    from . import leader
+
     snap = poller.get_snapshot()
-    servers, hosts = snap["servers"], snap["gpu_hosts"]
+    servers, hosts, nodes = snap["servers"], snap["gpu_hosts"], snap.get("nodes", [])
+    if not leader.is_leader():
+        cluster_targets = await poller.read_cluster_targets()
+        if isinstance(cluster_targets, dict):
+            servers = cluster_targets.get("servers") or servers
+            if cluster_targets.get("gpu_hosts"):
+                by_name = {h.get("name"): h for h in cluster_targets["gpu_hosts"]}
+                for h in hosts:
+                    by_name[h.get("name")] = h
+                hosts = list(by_name.values())
+            if cluster_targets.get("nodes"):
+                by_node = {n.get("name"): n for n in cluster_targets["nodes"]}
+                for n in nodes:
+                    by_node[n.get("name")] = n
+                nodes = list(by_node.values())
     instance = _instance()
     local_models = _local_models()
     process = _local_process()
@@ -363,7 +391,7 @@ async def build_payload(overrides: dict[str, list[str]]) -> dict:
         "groups": groups,
         "servers": servers,
         "gpus": hosts,
-        "nodes": snap.get("nodes", []),
+        "nodes": nodes,
         "sinks": _sinks(),
         "deployments": build_deployments(servers, hosts, k8s_mod.get_snapshot()),
     }
@@ -554,13 +582,14 @@ def _downsample_rollups(
 # --------------------------------------------------------------------------- #
 @router.get("/history")
 async def history(
-    timeframe: Literal["1s", "1m", "1h", "6h", "12h", "24h"] = "1s",
+    timeframe: Literal["1s", "1m", "1h", "6h", "12h", "24h", "7d", "30d"] = "1s",
     server: Optional[str] = None,
     model: Optional[str] = None,
     session: AsyncSession = Depends(get_session),
     user=Depends(require_manager),
 ) -> dict:
     from .store import get_live_stats
+    from ..services.telemetry_rollup import query_model_history
 
     now_utc = datetime.now(timezone.utc)
     now_naive = now_utc.replace(tzinfo=None)
@@ -606,6 +635,7 @@ async def history(
                 dummy_series = [
                     {
                         "sec_offset": -i,
+                        "timestamp": (now_naive - timedelta(seconds=i)).isoformat(),
                         "requests": 0,
                         "errors": 0,
                         "tokens": 0,
@@ -665,119 +695,83 @@ async def history(
             "models": models,
         }
 
-    try:
-        await poller.flush_telemetry_rollups(session)
-    except Exception as e:
-        logger.debug("Rollup flush before history query failed: %s", e)
-
-    tf_configs = {
-        "1m": (timedelta(minutes=1), 60),
-        "1h": (timedelta(hours=1), 60),
-        "6h": (timedelta(hours=6), 300),
-        "12h": (timedelta(hours=12), 600),
-        "24h": (timedelta(hours=24), 1200),
-    }
-    duration, bucket_interval_s = tf_configs[timeframe]
-    now_min = now_naive.replace(second=0, microsecond=0)
-    start_time = now_min - duration
-    end_time = now_min + (timedelta(minutes=1) if timeframe == "1m" else timedelta(0))
-    total_seconds = duration.total_seconds()
-
-    stmt = select(ModelTelemetryRollup).where(
-        ModelTelemetryRollup.bucket_time >= start_time,
-        ModelTelemetryRollup.bucket_time <= now_min + timedelta(minutes=1),
-    )
-    if server:
-        stmt = stmt.where(ModelTelemetryRollup.server == server)
-    if model:
-        stmt = stmt.where(ModelTelemetryRollup.model == model)
-    stmt = stmt.order_by(ModelTelemetryRollup.bucket_time.asc())
-
-    rows = (await session.execute(stmt)).scalars().all()
-
-    by_model: dict[tuple[str, str, str], list[ModelTelemetryRollup]] = {}
-    for r in rows:
-        key = (r.server, r.server_type, r.model)
-        by_model.setdefault(key, []).append(r)
-
     snapshot = poller.get_snapshot()
-    server_notes: dict[str, dict] = {}
-    for srv in snapshot.get("servers", []):
-        s_name = srv.get("name")
-        s_type = srv.get("server_type") or srv.get("kind", "unknown")
-        server_notes[s_name] = _notes_with_deploy(srv)
-        for mdl in srv.get("models", []):
-            if (server is None or server == s_name) and (model is None or model == mdl):
-                key = (s_name, s_type, mdl)
-                by_model.setdefault(key, [])
-
-    result_models = []
-    for (s_name, s_type, mdl), m_rows in sorted(by_model.items()):
-        summary, series = _downsample_rollups(
-            m_rows,
-            start_time=start_time,
-            end_time=end_time if end_time > start_time else start_time + timedelta(seconds=bucket_interval_s),
-            bucket_interval_s=bucket_interval_s,
-            total_seconds=total_seconds,
-        )
-        result_models.append({
-            "server": s_name,
-            "server_type": s_type,
-            "model": mdl,
-            "summary": summary,
-            "series": series,
-            "metric_notes": server_notes.get(s_name, {}),
-            **summary,
-        })
-
-    return {
-        "timeframe": timeframe,
-        "start_time": start_time.isoformat() + "Z",
-        "end_time": now_naive.isoformat() + "Z",
-        "bucket_interval_s": bucket_interval_s,
-        "models": result_models,
+    server_notes = {
+        srv.get("name"): _notes_with_deploy(srv)
+        for srv in snapshot.get("servers", [])
+        if srv.get("name")
     }
+    return await query_model_history(
+        session,
+        timeframe=timeframe,
+        server=server,
+        model=model,
+        now=now_naive,
+        configured_servers=snapshot.get("servers", []),
+        server_notes=server_notes,
+    )
+
+
+@router.get("/gpu-history")
+async def gpu_history(
+    timeframe: Literal["1m", "1h", "6h", "12h", "24h", "7d", "30d"] = "1h",
+    host: Optional[str] = None,
+    gpu_index: Optional[int] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict:
+    from ..services.telemetry_rollup import query_gpu_history
+
+    return await query_gpu_history(
+        session,
+        timeframe=timeframe,
+        host=host,
+        gpu_index=gpu_index,
+    )
 
 
 @router.get("/live")
-async def live(session: AsyncSession = Depends(get_session), user=Depends(require_manager)) -> dict:
+async def live(
+    topics: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict:
+    from .live_hub import get_live_hub, parse_topics
+
+    try:
+        active = parse_topics(topics)
+    except ValueError as exc:
+        await session.close()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     overrides = await load_overrides(session)
     await session.close()  # no DB connection held during the Redis read
-    return await build_payload(overrides)
+    return await get_live_hub().get_payload(poller.revision(), overrides, topics=active)
 
 
 @router.get("/stream")
-async def stream(request: Request, session: AsyncSession = Depends(get_session),
-                 user=Depends(require_manager)) -> StreamingResponse:
-    """SSE LivePayload stream. Session closed up front (see routers/admin.py).
+async def stream(
+    request: Request,
+    topics: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> StreamingResponse:
+    """SSE LivePayload stream via shared LiveHub with topic filtering & delta patches."""
+    from .live_hub import get_live_hub, parse_topics
 
-    Push-driven rather than fixed-cadence: a payload goes out as soon as the
-    poller writes fresh data (``poller.revision()`` moves), and at least every
-    3 s so the traffic chart keeps ticking even when nothing was scraped. With
-    the default cadence the dashboard therefore updates within a few hundred ms
-    of a scrape finishing instead of up to a full poll interval later."""
+    try:
+        active = parse_topics(topics)
+    except ValueError as exc:
+        await session.close()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     overrides = await load_overrides(session)
     await session.close()
 
-    async def events():
-        last_rev = -1
-        loop = asyncio.get_running_loop()
-        next_must = loop.time() + 3.0
-        while True:
-            if await request.is_disconnected():
-                break
-            rev = poller.revision()
-            now = loop.time()
-            if rev != last_rev or now >= next_must:
-                current = poller.get_overrides()
-                payload = await build_payload(overrides if current is None else current)
-                yield f"data: {json.dumps(payload, default=str)}\n\n"
-                last_rev = rev
-                next_must = loop.time() + 3.0
-            await asyncio.sleep(0.25)
-
-    return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    hub = get_live_hub()
+    return StreamingResponse(
+        hub.stream_events(request, overrides, topics=active),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/traces")
@@ -850,27 +844,45 @@ def _check_url(v: str) -> str:
     return v
 
 
+HOST_MODES = Literal["pull", "push"]
+
+
+def _check_host_url(v: str, mode: str) -> str:
+    v = (v or "").strip()
+    if mode == "push":
+        if not v or v.startswith("push://"):
+            return v
+    return _check_url(v)
+
+
 class GpuHostIn(BaseModel):
     name: str = Field(pattern=_NAME_PATTERN)
-    url: str
+    url: str = ""
     source: GPU_SOURCES
     enabled: bool = True
+    mode: HOST_MODES = "pull"
 
-    @field_validator("url")
-    @classmethod
-    def _url(cls, v):
-        return _check_url(v)
+    @model_validator(mode="after")
+    def _validate_url_for_mode(self):
+        self.url = _check_host_url(self.url, self.mode)
+        return self
 
 
 class GpuHostUpdate(BaseModel):
     url: Optional[str] = None
     source: Optional[GPU_SOURCES] = None
     enabled: Optional[bool] = None
+    mode: Optional[HOST_MODES] = None
 
     @field_validator("url")
     @classmethod
     def _url(cls, v):
-        return None if v is None else _check_url(v)
+        if v is None:
+            return None
+        v_clean = v.strip()
+        if v_clean == "" or v_clean.startswith("push://"):
+            return v_clean
+        return _check_url(v_clean)
 
 
 def _host_out(h: GpuHost) -> dict:
@@ -879,6 +891,8 @@ def _host_out(h: GpuHost) -> dict:
         "url": h.url,
         "source": h.source,
         "enabled": bool(h.enabled),
+        "mode": getattr(h, "mode", "pull") or "pull",
+        "has_token": bool(getattr(h, "token_hash", None)),
         "created_at": (h.created_at.isoformat() + "Z") if h.created_at else None,
     }
 
@@ -896,7 +910,7 @@ async def create_gpu_host(body: GpuHostIn, session: AsyncSession = Depends(get_s
                           user=Depends(require_admin)) -> dict:
     if await session.get(GpuHost, body.name):
         raise HTTPException(status_code=409, detail="a GPU host with this name already exists")
-    row = GpuHost(name=body.name, url=body.url, source=body.source, enabled=body.enabled)
+    row = GpuHost(name=body.name, url=body.url, source=body.source, enabled=body.enabled, mode=body.mode)
     session.add(row)
     await session.commit()
     poller._backoff.pop(f"gpu:{body.name}", None)
@@ -909,7 +923,13 @@ async def update_gpu_host(name: str, body: GpuHostUpdate, session: AsyncSession 
     row = await session.get(GpuHost, name)
     if row is None:
         raise HTTPException(status_code=404, detail="GPU host not found")
-    for field in ("url", "source", "enabled"):
+    target_mode = body.mode or getattr(row, "mode", "pull") or "pull"
+    if body.url is not None:
+        try:
+            _check_host_url(body.url, target_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    for field in ("url", "source", "enabled", "mode"):
         value = getattr(body, field)
         if value is not None:
             setattr(row, field, value)
@@ -917,6 +937,19 @@ async def update_gpu_host(name: str, body: GpuHostUpdate, session: AsyncSession 
     await session.commit()
     poller._backoff.pop(f"gpu:{name}", None)
     return _host_out(row)
+
+
+@router.post("/gpu-hosts/{name}/token")
+async def rotate_gpu_host_token(name: str, session: AsyncSession = Depends(get_session),
+                                user=Depends(require_admin)) -> dict:
+    row = await session.get(GpuHost, name)
+    if row is None:
+        raise HTTPException(status_code=404, detail="GPU host not found")
+    raw_token = secrets.token_urlsafe(32)
+    row.token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    session.add(row)
+    await session.commit()
+    return {"name": row.name, "token": raw_token, "mode": getattr(row, "mode", "pull") or "pull"}
 
 
 @router.post("/gpu-hosts/{name}/test")
@@ -1002,25 +1035,32 @@ async def set_server_gpu(name: str, body: ServerGpuIn, session: AsyncSession = D
 # --------------------------------------------------------------------------- #
 class NodeHostIn(BaseModel):
     name: str = Field(pattern=_NAME_PATTERN)
-    url: str
+    url: str = ""
     source: NODE_SOURCES
     enabled: bool = True
+    mode: HOST_MODES = "pull"
 
-    @field_validator("url")
-    @classmethod
-    def _url(cls, v):
-        return _check_url(v)
+    @model_validator(mode="after")
+    def _validate_url_for_mode(self):
+        self.url = _check_host_url(self.url, self.mode)
+        return self
 
 
 class NodeHostUpdate(BaseModel):
     url: Optional[str] = None
     source: Optional[NODE_SOURCES] = None
     enabled: Optional[bool] = None
+    mode: Optional[HOST_MODES] = None
 
     @field_validator("url")
     @classmethod
     def _url(cls, v):
-        return None if v is None else _check_url(v)
+        if v is None:
+            return None
+        v_clean = v.strip()
+        if v_clean == "" or v_clean.startswith("push://"):
+            return v_clean
+        return _check_url(v_clean)
 
 
 def _node_out(h: NodeHost) -> dict:
@@ -1029,6 +1069,8 @@ def _node_out(h: NodeHost) -> dict:
         "url": h.url,
         "source": h.source,
         "enabled": bool(h.enabled),
+        "mode": getattr(h, "mode", "pull") or "pull",
+        "has_token": bool(getattr(h, "token_hash", None)),
         "created_at": (h.created_at.isoformat() + "Z") if h.created_at else None,
         "updated_at": (h.updated_at.isoformat() + "Z") if h.updated_at else None,
     }
@@ -1049,7 +1091,7 @@ async def create_node_host(body: NodeHostIn, session: AsyncSession = Depends(get
         raise HTTPException(status_code=409, detail="a node with this name already exists")
     now = _utcnow()
     row = NodeHost(name=body.name, url=body.url, source=body.source, enabled=body.enabled,
-                   created_at=now, updated_at=now)
+                   mode=body.mode, created_at=now, updated_at=now)
     session.add(row)
     await session.commit()
     poller._backoff.pop(f"node:{body.name}", None)
@@ -1062,7 +1104,13 @@ async def update_node_host(name: str, body: NodeHostUpdate, session: AsyncSessio
     row = await session.get(NodeHost, name)
     if row is None:
         raise HTTPException(status_code=404, detail="node not found")
-    for field in ("url", "source", "enabled"):
+    target_mode = body.mode or getattr(row, "mode", "pull") or "pull"
+    if body.url is not None:
+        try:
+            _check_host_url(body.url, target_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    for field in ("url", "source", "enabled", "mode"):
         value = getattr(body, field)
         if value is not None:
             setattr(row, field, value)
@@ -1071,6 +1119,20 @@ async def update_node_host(name: str, body: NodeHostUpdate, session: AsyncSessio
     await session.commit()
     poller._backoff.pop(f"node:{name}", None)
     return _node_out(row)
+
+
+@router.post("/node-hosts/{name}/token")
+async def rotate_node_host_token(name: str, session: AsyncSession = Depends(get_session),
+                                 user=Depends(require_admin)) -> dict:
+    row = await session.get(NodeHost, name)
+    if row is None:
+        raise HTTPException(status_code=404, detail="node not found")
+    raw_token = secrets.token_urlsafe(32)
+    row.token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    row.updated_at = _utcnow()
+    session.add(row)
+    await session.commit()
+    return {"name": row.name, "token": raw_token, "mode": getattr(row, "mode", "pull") or "pull"}
 
 
 @router.post("/node-hosts/{name}/test")

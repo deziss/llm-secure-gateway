@@ -1,11 +1,12 @@
 import { Menu as BaseMenu } from "@base-ui/react/menu";
 import { useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { LogOut, Monitor, Moon, ShieldAlert, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import { setTheme, type ThemeChoice, useTheme } from "@/app/theme";
 import { logout, useUIContext } from "@/features/session/api";
 import { cn } from "@/lib/cn";
+import { BrandIcon } from "./nav";
 
 const THEMES: { value: ThemeChoice; label: string; icon: typeof Sun }[] = [
   { value: "light", label: "Light", icon: Sun },
@@ -83,14 +84,27 @@ export function Topbar({ menuButton }: { menuButton: ReactNode }) {
   return (
     <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-hairline bg-base/90 px-4 backdrop-blur sm:px-6 lg:px-8">
       {menuButton}
+      {/* On mobile the drawer is hidden, so the brand lives in the topbar next to the menu button. */}
+      <Link
+        to="/"
+        className="flex min-w-0 items-center gap-2 font-semibold text-ink lg:hidden"
+        aria-label="LLM Gateway home"
+      >
+        <span className="grid size-7 shrink-0 place-items-center rounded-control bg-accent text-accent-ink">
+          <BrandIcon className="size-4" aria-hidden />
+        </span>
+        <span className="truncate">LLM Gateway</span>
+      </Link>
       <div className="flex-1" />
       {ctx.allow_insecure_http && (
         <span
-          className="hidden items-center gap-1.5 rounded-full bg-warn-soft px-2.5 py-1 text-caption font-medium text-warn sm:inline-flex"
+          className="hidden rounded-control border border-hairline bg-inset p-0.5 sm:inline-flex"
           title="ALLOW_INSECURE_HTTP is on: session cookies travel without the Secure flag."
         >
-          <ShieldAlert className="size-3.5" aria-hidden />
-          Insecure HTTP
+          <span className="inline-flex h-8 items-center gap-1.5 rounded-[calc(var(--radius-control)-2px)] bg-warn-soft px-2.5 text-caption font-medium text-warn">
+            <ShieldAlert className="size-3.5 text-warn" aria-hidden />
+            Insecure HTTP
+          </span>
         </span>
       )}
       <ThemeSwitch />

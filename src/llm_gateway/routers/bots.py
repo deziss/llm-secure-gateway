@@ -47,12 +47,45 @@ def get_base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def _is_admin(user) -> bool:
+    if getattr(user, "is_superuser", False):
+        return True
+    role = getattr(user, "role", None)
+    role_val = role.value if hasattr(role, "value") else str(role or "")
+    return role_val.lower() == "admin"
+
+
+def _build_webhook_url(bot: LLMBot, request: Request, user) -> Optional[str]:
+    """Return the inbound Telegram webhook URL for admins only."""
+    if not _is_admin(user):
+        return None
+    if bot.platform == "telegram" and bot.webhook_secret:
+        return f"{get_base_url(request)}/api/v1/bots/telegram/{bot.id}/webhook/{bot.webhook_secret}"
+    return None
+
+
+def _bot_response(bot: LLMBot, request: Request, user) -> LLMBotResponse:
+    return LLMBotResponse(
+        id=bot.id,
+        name=bot.name,
+        platform=bot.platform,
+        backend_name=bot.backend_name,
+        model_name=bot.model_name,
+        system_prompt=bot.system_prompt,
+        enabled=bot.enabled,
+        history_limit=bot.history_limit,
+        created_at=bot.created_at,
+        webhook_url=_build_webhook_url(bot, request, user),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Admin UI CRUD routes
 # ---------------------------------------------------------------------------
 
 @router.get("/admin/bots", response_model=List[LLMBotResponse])
 async def list_bots(
+    request: Request,
     service: BotService = Depends(get_bot_service),
     session: AsyncSession = Depends(get_session),
     user = Depends(require_manager),
@@ -60,20 +93,7 @@ async def list_bots(
 ) -> list:
     skip, limit = pagination
     bots = await service.list_bots(session, skip=skip, limit=limit)
-    return [
-        LLMBotResponse(
-            id=b.id,
-            name=b.name,
-            platform=b.platform,
-            backend_name=b.backend_name,
-            model_name=b.model_name,
-            system_prompt=b.system_prompt,
-            enabled=b.enabled,
-            history_limit=b.history_limit,
-            created_at=b.created_at,
-        )
-        for b in bots
-    ]
+    return [_bot_response(b, request, user) for b in bots]
 
 
 @router.post("/admin/bots", response_model=LLMBotResponse)
@@ -112,17 +132,7 @@ async def create_bot(
         base_url = get_base_url(request)
         await service.register_telegram_webhook(bot, base_url)
         
-    return LLMBotResponse(
-        id=bot.id,
-        name=bot.name,
-        platform=bot.platform,
-        backend_name=bot.backend_name,
-        model_name=bot.model_name,
-        system_prompt=bot.system_prompt,
-        enabled=bot.enabled,
-        history_limit=bot.history_limit,
-        created_at=bot.created_at,
-    )
+    return _bot_response(bot, request, user)
 
 
 @router.patch("/admin/bots/{bot_id}", response_model=LLMBotResponse)
@@ -160,17 +170,7 @@ async def update_bot(
         elif not bot.enabled and old_enabled:
             await service.unregister_telegram_webhook(bot)
             
-    return LLMBotResponse(
-        id=bot.id,
-        name=bot.name,
-        platform=bot.platform,
-        backend_name=bot.backend_name,
-        model_name=bot.model_name,
-        system_prompt=bot.system_prompt,
-        enabled=bot.enabled,
-        history_limit=bot.history_limit,
-        created_at=bot.created_at,
-    )
+    return _bot_response(bot, request, user)
 
 
 @router.delete("/admin/bots/{bot_id}")

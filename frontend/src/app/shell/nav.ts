@@ -1,10 +1,14 @@
 import {
   Activity,
   ArrowLeftRight,
+  Bell,
   Boxes,
   ChartLine,
   Columns2,
+  Cpu,
+  Database,
   DollarSign,
+  FileBarChart,
   FlaskConical,
   FolderKey,
   History,
@@ -48,6 +52,40 @@ export const NAV: NavGroup[] = [
     ],
   },
   {
+    label: "Observe",
+    items: [
+      {
+        label: "Models",
+        icon: Boxes,
+        to: "/observe/models",
+        minRole: "manager",
+        cap: "observability",
+      },
+      {
+        label: "Infrastructure",
+        icon: Cpu,
+        to: "/observe/infrastructure",
+        minRole: "manager",
+        cap: "observability",
+      },
+      {
+        label: "Traces",
+        icon: Activity,
+        to: "/observe/traces",
+        minRole: "manager",
+        cap: "observability",
+      },
+      { label: "Reports", icon: FileBarChart, to: "/reports", minRole: "manager" },
+      {
+        label: "Alerts",
+        icon: Bell,
+        to: "/observe/alerts",
+        minRole: "admin",
+        cap: "alert_center",
+      },
+    ],
+  },
+  {
     label: "Playgrounds",
     items: [
       { label: "API tester", icon: FlaskConical, to: "/playground" },
@@ -59,13 +97,7 @@ export const NAV: NavGroup[] = [
   {
     label: "System",
     items: [
-      {
-        label: "Observability",
-        icon: Activity,
-        to: "/observability",
-        minRole: "manager",
-        cap: "observability",
-      },
+      { label: "Data sources", icon: Database, to: "/data-sources", minRole: "manager" },
       { label: "Users", icon: Users, to: "/users", minRole: "manager" },
       { label: "Audit history", icon: History, to: "/audit", minRole: "manager" },
       { label: "Settings", icon: Settings, to: "/settings", minRole: "manager" },

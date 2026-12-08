@@ -133,6 +133,23 @@ keys (see *Port Access* in `docs/OBSERVABILITY.md`).
 | `GPU_AGENT_WORKLOAD_LOGS` | `1` attaches a redacted `docker/podman logs --tail 20` excerpt per port (or a kubelet `/var/log/pods` tail for containerd/CRI-O pods on that node). Off by default; log text is untrusted operator data and is sanitized. |
 | `GPU_AGENT_WORKLOAD_CMDLINE` | `1` adds a sanitized, length-capped command line for a port whose owner is a *host* process (the usual answer on Windows). Off by default; argv often carries keys. |
 
+## Push Mode (v2.1.0)
+
+By default the agent serves pull endpoints (`/v1/gpu`, `/metrics`, `/healthz`, `/readyz`).
+Setting both `GPU_AGENT_PUSH_URL` (`--push-url`) and `GPU_AGENT_PUSH_TOKEN` (`--push-token`)
+additionally enables a background push worker that batches samples, gzip-compresses payloads,
+and POSTs them to the gateway ingest endpoint while buffering failed batches in a bounded
+on-disk spool during outages:
+
+| Env / flag | Default | Purpose |
+|---|---|---|
+| `GPU_AGENT_PUSH_URL` / `--push-url` | unset | Gateway ingest URL (e.g. `https://gateway/api/v1/agents/ingest`) |
+| `GPU_AGENT_PUSH_TOKEN` / `--push-token` | unset | Per-host Bearer token verified by gateway ingest |
+| `GPU_AGENT_PUSH_INTERVAL` / `--push-interval` | `5.0` | Seconds between push batches (server `next_interval_s` overrides) |
+| `GPU_AGENT_PUSH_BATCH_MAX` / `--push-batch-max` | `30` | Max samples per POST |
+| `GPU_AGENT_SPOOL_DIR` / `--spool-dir` | system temp dir | Bounded FIFO directory for failed batches |
+| `GPU_AGENT_SPOOL_MAX_BYTES` / `--spool-max-bytes` | `10485760` (10 MB) | Hard size cap for on-disk spool |
+
 Each port row also carries *workload provenance*: what serves the port —
 Docker/Podman container (name, image), Kubernetes pod and namespace (via cgroup
 ids plus the kubelet `/var/log/pods` dirs when mounted), a host process, or a

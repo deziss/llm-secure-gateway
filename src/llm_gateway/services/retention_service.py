@@ -1,18 +1,19 @@
-"""Retention cleanup service (governance).
+"""Retention cleanup service (governance & tiered observability).
 
-Deletes rows older than the configured windows:
+Single owner of database retention across all gateway and observability tables:
 
-* RETENTION_DAYS_AUDIT         -- AuditLog rows (0 = keep forever, the default).
+* RETENTION_DAYS_AUDIT         -- AuditLog rows (0 = keep forever, default 0).
 * RETENTION_DAYS_TRACES        -- AgentRun / AgentStep rows (default 90 days).
-* RETENTION_DAYS_SPEND_METRICS -- SpendRecord / ModelTelemetryRollup rows
-  (0 = keep forever, the default).
+* RETENTION_DAYS_SPEND_METRICS -- SpendRecord rows (0 = keep forever, default 0).
+* OBS_RETENTION_1M_DAYS        -- model_telemetry_rollups (default 7 days).
+* OBS_RETENTION_1H_DAYS        -- model_telemetry_1h, gpu_metrics_1h, node_metrics_1h (default 90 days).
+* OBS_RETENTION_1D_DAYS        -- model_telemetry_1d (default 400 days).
+* OBS_RETENTION_GPU_1M_DAYS    -- gpu_metrics_1m, node_metrics_1m (default 3 days).
+* OBS_RETENTION_INCIDENTS_DAYS -- non-firing alert_incidents (default 90 days).
 
-Deletes happen in batches of 1000 ids at a time (SELECT ids ... LIMIT 1000 ->
-DELETE ... WHERE id IN (...)), which keeps transactions small and works on
-SQLite as well as Postgres (SQLite has no DELETE ... LIMIT).
-
-Config values are read from the config module at call time so tests can
-monkeypatch them. Timestamps in these tables are naive UTC.
+Deletes happen in batches of 5000 ids at a time (SELECT ids ... LIMIT 5000 ->
+DELETE ... WHERE id IN (...)), keeping transactions small and portable across
+SQLite and PostgreSQL.
 """
 from __future__ import annotations
 
@@ -21,15 +22,28 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import config
-from ..models import AgentRun, AgentStep, AuditLog, ModelTelemetryRollup, SpendRecord
+from ..models import (
+    AgentRun,
+    AgentStep,
+    AlertIncident,
+    AuditLog,
+    GpuMetrics1h,
+    GpuMetrics1m,
+    ModelTelemetry1d,
+    ModelTelemetry1h,
+    ModelTelemetryRollup,
+    NodeMetrics1h,
+    NodeMetrics1m,
+    SpendRecord,
+)
 
 logger = logging.getLogger(__name__)
 
-BATCH_SIZE = 1000
+BATCH_SIZE = 5000
 
 
 def _utcnow_naive() -> datetime:
@@ -44,46 +58,109 @@ def _days(name: str) -> int:
         return 0
 
 
+def validate_retention_ordering() -> None:
+    """Ensure 1m/1h/1d retention windows exceed rollup build lags.
+
+    1h rollups aggregate closed hours (up to 1h lag, require >= 1 day of 1m).
+    1d rollups aggregate closed days (up to 1d lag, require >= 2 days of 1h).
+    """
+    d_1m = _days("OBS_RETENTION_1M_DAYS")
+    d_1h = _days("OBS_RETENTION_1H_DAYS")
+    d_1d = _days("OBS_RETENTION_1D_DAYS")
+    if d_1m < 1:
+        raise ValueError(
+            f"OBS_RETENTION_1M_DAYS={d_1m} must be >= 1 so 1h rollups can build before 1m rows are pruned"
+        )
+    if d_1h < 2:
+        raise ValueError(
+            f"OBS_RETENTION_1H_DAYS={d_1h} must be >= 2 so 1d rollups can build before 1h rows are pruned"
+        )
+    if d_1d > 0 and d_1d < d_1h:
+        raise ValueError(
+            f"OBS_RETENTION_1D_DAYS={d_1d} must be >= OBS_RETENTION_1H_DAYS={d_1h}"
+        )
+
+
 async def _delete_older_than(
     session: AsyncSession,
     model: Any,
     ts_col: Any,
     cutoff: datetime,
     batch_size: int = BATCH_SIZE,
+    extra_where: Any = None,
 ) -> int:
     """Delete rows with ts_col < cutoff in id batches. Returns rows deleted."""
     pk = list(model.__table__.primary_key.columns)[0]
     deleted = 0
     while True:
-        result = await session.execute(select(pk).where(ts_col < cutoff).limit(batch_size))
+        stmt = select(pk).where(ts_col < cutoff)
+        if extra_where is not None:
+            stmt = stmt.where(extra_where)
+        result = await session.execute(stmt.limit(batch_size))
         ids = [row[0] for row in result.all()]
         if not ids:
             break
-        result = await session.execute(delete(model).where(pk.in_(ids)))
-        deleted += int(result.rowcount or 0)
+        del_result = await session.execute(delete(model).where(pk.in_(ids)))
+        deleted += int(del_result.rowcount or 0)
         await session.commit()
         if len(ids) < batch_size:
             break
     return deleted
 
 
-def _table_targets() -> list[tuple[str, Any, Any, int]]:
-    """(name, model, timestamp column, retention days) for configured tables.
+def _table_targets() -> list[tuple[str, Any, Any, int, Any]]:
+    """(name, model, timestamp column, retention days, extra_where) for configured tables."""
+    targets: list[tuple[str, Any, Any, int, Any]] = []
 
-    Tables whose window is 0 (keep forever) are omitted."""
-    targets: list[tuple[str, Any, Any, int]] = []
     audit_days = _days("RETENTION_DAYS_AUDIT")
     if audit_days > 0:
-        targets.append(("audit_log", AuditLog, AuditLog.timestamp, audit_days))
+        targets.append(("audit_log", AuditLog, AuditLog.timestamp, audit_days, None))
+
     trace_days = _days("RETENTION_DAYS_TRACES")
     if trace_days > 0:
-        targets.append(("agent_run", AgentRun, AgentRun.last_ts, trace_days))
-        targets.append(("agent_step", AgentStep, AgentStep.ts, trace_days))
+        targets.append(("agent_run", AgentRun, AgentRun.last_ts, trace_days, None))
+        targets.append(("agent_step", AgentStep, AgentStep.ts, trace_days, None))
+
     spend_days = _days("RETENTION_DAYS_SPEND_METRICS")
     if spend_days > 0:
-        targets.append(("spend_record", SpendRecord, SpendRecord.created_at, spend_days))
+        targets.append(("spend_record", SpendRecord, SpendRecord.created_at, spend_days, None))
+
+    obs_1m_days = _days("OBS_RETENTION_1M_DAYS")
+    if obs_1m_days > 0:
         targets.append(("model_telemetry_rollup", ModelTelemetryRollup,
-                        ModelTelemetryRollup.bucket_time, spend_days))
+                        ModelTelemetryRollup.bucket_time, obs_1m_days, None))
+
+    obs_1h_days = _days("OBS_RETENTION_1H_DAYS")
+    if obs_1h_days > 0:
+        targets.append(("model_telemetry_1h", ModelTelemetry1h,
+                        ModelTelemetry1h.bucket_time, obs_1h_days, None))
+        targets.append(("gpu_metrics_1h", GpuMetrics1h,
+                        GpuMetrics1h.bucket_time, obs_1h_days, None))
+        targets.append(("node_metrics_1h", NodeMetrics1h,
+                        NodeMetrics1h.bucket_time, obs_1h_days, None))
+
+    obs_1d_days = _days("OBS_RETENTION_1D_DAYS")
+    if obs_1d_days > 0:
+        targets.append(("model_telemetry_1d", ModelTelemetry1d,
+                        ModelTelemetry1d.bucket_time, obs_1d_days, None))
+
+    gpu_1m_days = _days("OBS_RETENTION_GPU_1M_DAYS")
+    if gpu_1m_days > 0:
+        targets.append(("gpu_metrics_1m", GpuMetrics1m,
+                        GpuMetrics1m.bucket_time, gpu_1m_days, None))
+        targets.append(("node_metrics_1m", NodeMetrics1m,
+                        NodeMetrics1m.bucket_time, gpu_1m_days, None))
+
+    inc_days = _days("OBS_RETENTION_INCIDENTS_DAYS")
+    if inc_days > 0:
+        targets.append((
+            "alert_incidents",
+            AlertIncident,
+            func.coalesce(AlertIncident.resolved_at, AlertIncident.started_at),
+            inc_days,
+            AlertIncident.state != "firing",
+        ))
+
     return targets
 
 
@@ -92,13 +169,7 @@ async def run_retention_cleanup(
     *,
     session: Optional[AsyncSession] = None,
 ) -> dict[str, int]:
-    """Delete rows older than the configured retention windows.
-
-    Pass ``session`` to run inside an existing session (tests, the admin
-    endpoint), or ``session_factory`` (e.g. ``get_session_context``) to open a
-    short-lived session per run. Returns a mapping of table name -> rows
-    deleted, and emits a ``retention_cleanup`` audit event with the counts.
-    """
+    """Delete rows older than the configured retention windows."""
     now = _utcnow_naive()
     counts: dict[str, int] = {}
     try:
@@ -119,11 +190,17 @@ async def run_retention_cleanup(
 
 async def _cleanup_with_session(session: AsyncSession, now: datetime) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for name, model, ts_col, days in _table_targets():
+    for name, model, ts_col, days, extra_where in _table_targets():
         cutoff = now - timedelta(days=days)
         try:
-            counts[name] = await _delete_older_than(session, model, ts_col, cutoff)
+            counts[name] = await _delete_older_than(
+                session, model, ts_col, cutoff, extra_where=extra_where
+            )
         except Exception:  # one bad table shouldn't stop the others
+            try:
+                await session.rollback()
+            except Exception:
+                pass
             logger.exception("retention: cleanup failed for %s", name)
             counts[name] = 0
     return counts
@@ -151,10 +228,21 @@ def _emit_audit(counts: dict[str, int]) -> None:
 
 async def retention_loop() -> None:
     """Periodic retention cleanup task (started from the app lifespan)."""
+    validate_retention_ordering()
     interval = max(3600, int(getattr(config, "RETENTION_INTERVAL_SECONDS", 21600)))
-    logger.info("retention loop started (interval=%ss, audit=%sd, traces=%sd, spend=%sd)",
-                interval, _days("RETENTION_DAYS_AUDIT"), _days("RETENTION_DAYS_TRACES"),
-                _days("RETENTION_DAYS_SPEND_METRICS"))
+    logger.info(
+        "retention loop started (interval=%ss, audit=%sd, traces=%sd, spend=%sd, "
+        "obs_1m=%sd, obs_1h=%sd, obs_1d=%sd, gpu_1m=%sd, incidents=%sd)",
+        interval,
+        _days("RETENTION_DAYS_AUDIT"),
+        _days("RETENTION_DAYS_TRACES"),
+        _days("RETENTION_DAYS_SPEND_METRICS"),
+        _days("OBS_RETENTION_1M_DAYS"),
+        _days("OBS_RETENTION_1H_DAYS"),
+        _days("OBS_RETENTION_1D_DAYS"),
+        _days("OBS_RETENTION_GPU_1M_DAYS"),
+        _days("OBS_RETENTION_INCIDENTS_DAYS"),
+    )
     while True:
         try:
             await run_retention_cleanup()

@@ -5,16 +5,22 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg?logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/tests-1209%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-1411%20passing-brightgreen.svg)](tests/)
 [![CI](https://github.com/deziss/llm-secure-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/deziss/llm-secure-gateway/actions/workflows/ci.yml)
 [![Docker Publish](https://github.com/deziss/llm-secure-gateway/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/deziss/llm-secure-gateway/actions/workflows/docker-publish.yml)
 
 <p align="center">
-  <img src="assets/dashboard.png" alt="The LLM Secure Gateway operations dashboard in dark mode: KPI cards for requests, error rate, p90 latency, spend, connected clients, model servers and active models; 24-hour inference telemetry; live traffic; 14-day spend trajectory; top models; edge connectivity with client IPs and agent user-agents" width="720" />
+  <img src="assets/dashboard.png" alt="The LLM Secure Gateway operations dashboard in dark mode: KPI cards, the Models-by-status fleet board with Models/Servers tabs, 24-hour inference telemetry, live traffic, spend trajectory and GPU utilisation" width="720" />
   &nbsp;
-  <img src="assets/dashboard-mobile.png" alt="The same operations dashboard on a phone: KPI cards stacked over the live traffic and spend charts" width="190" />
+  <img src="assets/dashboard-mobile.png" alt="The same operations dashboard on a phone with the brand header: KPI cards stacked over the fleet board and charts" width="190" />
   <br />
-  <em>The operations dashboard on desktop and on a phone, dark theme. Each card refreshes on its own cadence (Live Traffic every second, spend daily). Screenshots use demo data.</em>
+  <em>The operations dashboard on desktop and on a phone, dark theme. Every panel refreshes at least every 10 seconds by default (1 s on the live views). Screenshots use demo data.</em>
+</p>
+
+<p align="center">
+  <img src="assets/reports.png" alt="The Reports page: range picker (1 h, 24 h, 7 d, 30 d, Custom), memory unit switch, LLM narrator selector, traffic/GPU/host tabs and a Download PDF button" width="720" />
+  <br />
+  <em>Observe › Reports — server, model, GPU and memory report with a custom date/time range; the PDF is narrated by one of your own gateway models (tables-only fallback).</em>
 </p>
 
 **LLM Secure Gateway** is an enterprise-grade, multi-tenant AI reverse proxy and governance layer for local and cloud Large Language Models. It provides virtualized API key management, granular role-based access control (RBAC), intelligent cross-provider failover, PII sanitization, and full-stack observability with OpenTelemetry and Arize Phoenix.
@@ -84,7 +90,7 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 - **Per-Backend Circuit Breaking**: Automatically trips unhealthy backend endpoints after consecutive transport failures.
 
 ### 🧪 Built-in Playgrounds & Operations Dashboard
-- **Operations Dashboard**: dark/light admin portal with KPI cards (requests, error rate, p90 latency, spend, connected clients, model servers, active models), 24-hour inference telemetry, the Phoenix-red live traffic curve, 14-day spend trajectory, top models, budget and key-expiry alerts, response-cache savings, security events, and backend health. Every card refreshes on its own cadence with a per-card minimum (Live Traffic streams over SSE every second; the 14-day spend chart refreshes daily and long-range data is cached server-side).
+- **Operations Dashboard**: dark/light admin portal with KPI cards (requests, error rate, p90 latency, spend, connected clients, model servers, active models), 24-hour inference telemetry, the Phoenix-red live traffic curve, 14-day spend trajectory, top models, budget and key-expiry alerts, response-cache savings, security events, and backend health. Every card refreshes on its own cadence with a per-card minimum (Live Traffic streams over SSE every second; the 14-day spend chart refreshes daily and long-range data is cached server-side). A **Refresh** selector sets the page cadence (`Off / 10s / 30s / 1m / 5m / 15m`, default 10 s), and the fleet panel switches between "Models by status" and "Servers by status" in place.
 - **Edge Connectivity**: real requester identity behind proxies — left-most `X-Forwarded-For` hop with a "forwarded via" trail, client tool detected from the User-Agent (`openai-python`, `curl`, `langchain`, `ollama`, `vscode/cursor`…), request counts, and the models each IP called.
 - **API Tester**: Request history with one-click re-run, a timing bar (time to first byte and first token, tokens, tokens/s), Body / Headers / Stream tabs that surface the gateway's `X-Cache` and budget headers, and copy-as-code for cURL, Python (`openai` SDK) and JavaScript.
 - **Chat & Model Arena**: Markdown rendering with copy buttons, a live "thinking" panel that collapses when the answer starts, and per-message and per-conversation token and context usage.
@@ -93,6 +99,8 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 
 ### 📊 Full-Stack Observability & Governance
 - **Historical Telemetry Aggregation Engine**: Multi-scale timeseries querying across 1s (Live), 1m, 1h, 6h, 12h, and 24h horizons with dynamic bucket downsampling, model deep-dive modal (Traffic, Latency TTFT/ITL, Token Throughput, Memory & KV Cache), and at-least-once PostgreSQL rollup persistence — a failed DB flush retries on the next tick instead of losing the minute.
+- **Per-second live mode (v2.1.0)**: `history?timeframe=1s` serves 60 rolling one-second buckets straight from the in-memory live stats (no database read), and **Observe › Models** plus the model drill-down expose it as a `1s` range that redraws every second.
+- **Operational Reports (v2.1.0)**: **Observe › Reports** (`/reports`, managers) builds a server / model / GPU / node report for `1h`, `24h`, `7d`, `30d` or any custom date-and-time range, with a MiB / GB / GiB memory toggle. The PDF download is written by the gateway itself and optionally narrated by a model you pick from the configured generators — if that model is down or late, the PDF still ships, tables only. See [docs/API_REFERENCE.md § Reports](docs/API_REFERENCE.md#reports-v210).
 - **Deployment Tracking (Ray Serve, Docker, Kubernetes)**: Ray Serve application/deployment health and per-deployment rates; inference containers found by the GPU agent in Docker; read-only tracking of models on Kubernetes (KServe, KubeRay RayService, NIM, LeaderWorkerSet, plain engine pods) with replicas, restarts, OOM kills and engine metrics through the pod proxy — all on one Deployments tab with alerts. See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md#inference-engines-docker-and-kubernetes-deployments).
 - **Engine-Aware Efficiency Tracking**: prefix-cache hit ratio and speculative-decoding acceptance scraped from each vLLM/vLLM-production-stack engine's own counters (live and historical), cross-checked against what the engine was *launched* with via the GPU agent's `deploy_flags` — so "no counters" distinguishes disabled-at-launch from version skew. Works across vLLM, Ollama, llama.cpp and Ray-served engines with per-engine attribution.
 - **Arize Phoenix Multi-Tenant Project Isolation**: OpenInference-compliant distributed tracing with decoupled root spans (`gateway-{tenant}-{provider}`) for both OpenAI and native Anthropic `/v1/messages`.
@@ -359,6 +367,7 @@ warning is expected and only goes away with HTTPS.
 The gateway measures each model's traffic (RPS, queue, tok/s, time to first token), the model servers and GPUs behind it, and its own process health. The numbers show on the **Observability** page in the admin UI (admins and managers), at `/metrics` for Prometheus, and over OTLP to the tool you choose.
 
 - Admin page: `/admin/observability`. Tabs for Models, Groups, GPUs, Gateway, Live Traces, Integrations, Alert Center, Agent Intelligence and Port Access.
+- Reports: **Observe › Reports** (`/reports`, managers) turns the same stored rollups into a server / model / GPU / node report for a preset or custom range and downloads it as a PDF, optionally narrated by one of the gateway's own models. See **[docs/API_REFERENCE.md § Reports](docs/API_REFERENCE.md#reports-v210)**.
 - Prometheus: `GET /metrics` on the gateway port, with an optional bearer token (`OBS_METRICS_TOKEN`).
 - GPU metrics: a small GPU agent per host (`--pid=host`, GPU device access), or an existing DCGM or nvidia_gpu_exporter.
 - Port Access: the same GPU agent watches model-serving ports and reports who connects to them; the gateway attributes each hit to a key/owner/model or flags it as bypassing the gateway. See **[docs/OBSERVABILITY.md § Port Access](docs/OBSERVABILITY.md#port-access-v100)**.

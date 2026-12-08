@@ -53,6 +53,52 @@ def check_key_quota(current_count: int, state: Optional[LicenseState] = None) ->
             detail=f"API key limit reached ({max_keys} on {client_state.tier.value} tier). Please upgrade your Licencia plan for additional keys.",
         )
 
+def resolve_max_projects(state: LicenseState) -> Optional[int]:
+    """Resolve effective max_projects limit (None = unlimited).
+
+    Resolution: Enterprise -> None; Pro -> unlimited (None) unless explicitly capped;
+    Community -> 1 unless overridden by ``features.max_projects`` or ``limits.max_projects``.
+    0 or negative means unlimited.
+    """
+    if state.tier == LicenseTier.ENTERPRISE:
+        return None
+    features = state.features if isinstance(state.features, dict) else {}
+    limits = state.limits if isinstance(state.limits, dict) else {}
+    raw_feat = features.get("max_projects")
+    if raw_feat is not None and not isinstance(raw_feat, bool):
+        try:
+            v = int(raw_feat)
+            return v if v > 0 else None
+        except (TypeError, ValueError):
+            pass
+    if "max_projects" in limits:
+        raw_lim = limits["max_projects"]
+        if raw_lim is not None and not isinstance(raw_lim, bool):
+            try:
+                v = int(raw_lim)
+                return v if v > 0 else None
+            except (TypeError, ValueError):
+                return None
+    if state.tier == LicenseTier.PRO:
+        return None
+    return 1
+
+
+def check_project_quota(current_count: int, state: Optional[LicenseState] = None) -> None:
+    """Enforce max_projects quota based on active Licencia tier (1 on Community by default)."""
+    if state is None and _community_quota_unlimited():
+        return
+    client_state = state or get_licencia_client().state
+    max_projects = resolve_max_projects(client_state)
+    if max_projects is not None and current_count >= max_projects:
+        raise HTTPException(
+            status_code=402,
+            detail=(
+                f"Project limit reached ({max_projects} on {client_state.tier.value} tier). "
+                "Upgrade from Settings › License."
+            ),
+        )
+
 def require_feature(feature_name: str, state: Optional[LicenseState] = None) -> None:
     """Enforce feature entitlement based on active Licencia tier."""
     client_state = state or get_licencia_client().state

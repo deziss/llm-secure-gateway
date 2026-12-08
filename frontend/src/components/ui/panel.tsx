@@ -20,7 +20,7 @@ export function PanelHeader({
   return (
     <header className="flex items-start justify-between gap-4 border-b border-hairline px-4 py-3">
       <div className="min-w-0">
-        <h2 className="flex items-center gap-2 text-base font-semibold text-ink [&_svg]:size-4 [&_svg]:text-accent-fg">
+        <h2 className="flex items-center gap-2 text-[1rem] leading-6 font-semibold text-ink [&_svg]:size-4 [&_svg]:text-accent-fg">
           {icon}
           {title}
         </h2>

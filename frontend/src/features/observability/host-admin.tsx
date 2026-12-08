@@ -1,20 +1,22 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pencil, Plus, Trash2, Zap } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { KeyRound, Pencil, PlugZap, Plus, Trash2 } from "lucide-react";
+import { type FormEvent, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
+import { CopyButton } from "@/components/ui/copy-button";
 import { type Column, DataTable } from "@/components/ui/data-table";
 import { Dialog } from "@/components/ui/dialog";
 import { Checkbox, Field, Select, Switch, Textarea } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { EmptyState } from "@/components/ui/page";
+import { Badge, EmptyState } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import { StatusBadge } from "@/components/ui/status";
 import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
 import { gpuHostsQuery, k8sClustersQuery, nodeHostsQuery, obsLiveQuery } from "./api";
-import type { GpuHostRow, K8sCluster, NodeHostRow, ProbeResult } from "./types";
+import type { GpuHostRow, HostTokenResponse, K8sCluster, NodeHostRow, ProbeResult } from "./types";
 
 const NAME = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -31,12 +33,87 @@ const invalidateLive = (qc: ReturnType<typeof useQueryClient>) =>
 
 // ---------------------------------------------------------------- GPU hosts ---
 
-export function GpuHostAdmin({ serverNames }: { serverNames: string[] }) {
+interface RevealedToken {
+  kind: "gpu" | "node";
+  hostName: string;
+  token: string;
+  pushUrl: string;
+}
+
+function TokenRevealDialog({
+  revealed,
+  onClose,
+}: {
+  revealed: RevealedToken | null;
+  onClose: () => void;
+}) {
+  const snippet = revealed
+    ? `GPU_AGENT_PUSH_URL=${revealed.pushUrl}\nGPU_AGENT_PUSH_TOKEN=${revealed.token}`
+    : "";
+
+  return (
+    <Dialog
+      open={revealed !== null}
+      onOpenChange={(o) => !o && onClose()}
+      title={revealed ? `Push token · ${revealed.hostName}` : "Push token"}
+      description="Copy this token now. For security it is shown once."
+      size="md"
+      footer={
+        <Button variant="primary" onClick={onClose}>
+          Done
+        </Button>
+      }
+    >
+      {revealed && (
+        <div className="grid gap-4">
+          <div className="space-y-1.5">
+            <p className="sign text-ink-muted">Agent push token</p>
+            <div className="flex items-center gap-2 rounded-control border border-hairline bg-inset p-3">
+              <code className="readout min-w-0 flex-1 break-all text-sm text-ink">
+                {revealed.token}
+              </code>
+              <CopyButton value={revealed.token} label="Copy token" />
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="sign text-ink-muted">Agent environment snippet</p>
+              <CopyButton value={snippet} label="Copy env" />
+            </div>
+            <pre className="readout overflow-x-auto rounded-control border border-hairline bg-inset p-3 text-caption text-ink">
+              {snippet}
+            </pre>
+          </div>
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+export function GpuHostAdmin({
+  serverNames,
+  readOnly = false,
+}: {
+  serverNames: string[];
+  readOnly?: boolean;
+}) {
   const q = useQueryClient();
   const confirm = useConfirm();
   const hosts = useGpuHosts();
   const [editing, setEditing] = useState<GpuHostRow | "new" | null>(null);
   const [linking, setLinking] = useState(false);
+  const [revealed, setRevealed] = useState<RevealedToken | null>(null);
+  const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled">("all");
+  const [modeFilter, setModeFilter] = useState<"all" | "pull" | "push">("all");
+  const filtered = useMemo(
+    () =>
+      hosts.data?.filter(
+        (h) =>
+          (stateFilter === "all" || (stateFilter === "enabled" ? h.enabled : !h.enabled)) &&
+          (modeFilter === "all" || (h.mode ?? "pull") === modeFilter),
+      ),
+    [hosts.data, stateFilter, modeFilter],
+  );
   const del = useApiMutation(
     (name: string) =>
       api(`/admin/observability/gpu-hosts/${encodeURIComponent(name)}`, { method: "DELETE" }),
@@ -55,6 +132,25 @@ export function GpuHostAdmin({ serverNames }: { serverNames: string[] }) {
       onSuccess: (r) => reportProbe(r),
     },
   );
+  const genToken = useApiMutation(
+    (name: string) =>
+      api<HostTokenResponse>(`/admin/observability/gpu-hosts/${encodeURIComponent(name)}/token`, {
+        method: "POST",
+      }),
+    {
+      onSuccess: (res, name) => {
+        const origin = typeof window !== "undefined" ? window.location.origin : "";
+        setRevealed({
+          kind: "gpu",
+          hostName: name,
+          token: res.token,
+          pushUrl:
+            res.push_url ??
+            `${origin}/admin/observability/gpu-hosts/${encodeURIComponent(name)}/push`,
+        });
+      },
+    },
+  );
   const cols: Column<GpuHostRow>[] = [
     {
       id: "name",
@@ -62,9 +158,12 @@ export function GpuHostAdmin({ serverNames }: { serverNames: string[] }) {
       sortValue: (h) => h.name,
       cell: (h) => (
         <>
-          <p className="readout font-semibold text-ink">{h.name}</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <p className="readout font-semibold text-ink">{h.name}</p>
+            <Badge>{h.mode === "push" ? "push" : "pull"}</Badge>
+          </div>
           <p className="truncate text-caption text-ink-muted">
-            {h.source} · {h.url}
+            {h.source} · {h.url || (h.mode === "push" ? "push agent" : "—")}
           </p>
         </>
       ),
@@ -72,6 +171,7 @@ export function GpuHostAdmin({ serverNames }: { serverNames: string[] }) {
     {
       id: "state",
       header: "State",
+      sortValue: (h) => (h.enabled ? 1 : 0),
       cell: (h) => (
         <StatusBadge
           health={h.enabled ? "ok" : "idle"}
@@ -79,50 +179,55 @@ export function GpuHostAdmin({ serverNames }: { serverNames: string[] }) {
         />
       ),
     },
-    {
-      id: "actions",
-      header: <span className="sr-only">Actions</span>,
-      align: "right",
-      cell: (h) => (
-        <div className="flex justify-end gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Test ${h.name}`}
-            loading={test.isPending && test.variables === h.name}
-            onClick={() => test.mutate(h.name)}
-          >
-            <Zap className="size-4" aria-hidden />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Edit ${h.name}`}
-            onClick={() => setEditing(h)}
-          >
-            <Pencil className="size-4" aria-hidden />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Delete ${h.name}`}
-            onClick={async () => {
-              if (
-                await confirm({
-                  title: `Remove ${h.name}?`,
-                  body: "The host stops reporting GPUs. Linked model servers keep their settings.",
-                  confirmLabel: "Remove",
-                  danger: true,
-                })
-              )
-                del.mutate(h.name);
-            }}
-          >
-            <Trash2 className="size-4" aria-hidden />
-          </Button>
-        </div>
-      ),
-    },
+    ...(readOnly
+      ? []
+      : [
+          {
+            id: "actions",
+            header: <span className="sr-only">Actions</span>,
+            align: "right" as const,
+            cell: (h: GpuHostRow) => (
+              <RowActions
+                actions={[
+                  {
+                    icon: PlugZap,
+                    label: `Test ${h.name}`,
+                    loading: test.isPending && test.variables === h.name,
+                    onClick: () => test.mutate(h.name),
+                  },
+                  {
+                    icon: KeyRound,
+                    label: `Generate token for ${h.name}`,
+                    tone: "accent",
+                    loading: genToken.isPending && genToken.variables === h.name,
+                    onClick: () => genToken.mutate(h.name),
+                  },
+                  {
+                    icon: Pencil,
+                    label: `Edit ${h.name}`,
+                    onClick: () => setEditing(h),
+                  },
+                  {
+                    icon: Trash2,
+                    label: `Delete ${h.name}`,
+                    tone: "danger",
+                    onClick: async () => {
+                      if (
+                        await confirm({
+                          title: `Remove ${h.name}?`,
+                          body: "The host stops reporting GPUs. Linked model servers keep their settings.",
+                          confirmLabel: "Remove",
+                          danger: true,
+                        })
+                      )
+                        del.mutate(h.name);
+                    },
+                  },
+                ]}
+              />
+            ),
+          },
+        ]),
   ];
   return (
     <Panel>
@@ -130,27 +235,55 @@ export function GpuHostAdmin({ serverNames }: { serverNames: string[] }) {
         title="GPU hosts"
         description="Machines that report GPU utilisation, memory and processes."
         actions={
-          <>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => setLinking(true)}
-              disabled={!serverNames.length || !hosts.data?.length}
-            >
-              Link a model server
-            </Button>
-            <Button size="sm" onClick={() => setEditing("new")}>
-              <Plus className="size-4" aria-hidden /> Add host
-            </Button>
-          </>
+          !readOnly && (
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setLinking(true)}
+                disabled={!serverNames.length || !hosts.data?.length}
+              >
+                Link a model server
+              </Button>
+              <Button size="sm" onClick={() => setEditing("new")}>
+                <Plus className="size-4" aria-hidden /> Add host
+              </Button>
+            </>
+          )
         }
       />
       <DataTable<GpuHostRow>
         caption="GPU hosts"
-        rows={hosts.data}
+        rows={filtered}
         columns={cols}
         rowKey={(h) => h.name}
         loading={hosts.isLoading}
+        searchText={(h) => `${h.name} ${h.source} ${h.url} ${h.mode ?? "pull"}`}
+        searchLabel="Filter GPU hosts"
+        toolbar={
+          <>
+            <Select
+              aria-label="Filter GPU hosts by mode"
+              className="w-32"
+              value={modeFilter}
+              onChange={(e) => setModeFilter(e.target.value as typeof modeFilter)}
+            >
+              <option value="all">All modes</option>
+              <option value="pull">Pull</option>
+              <option value="push">Push</option>
+            </Select>
+            <Select
+              aria-label="Filter GPU hosts by state"
+              className="w-36"
+              value={stateFilter}
+              onChange={(e) => setStateFilter(e.target.value as typeof stateFilter)}
+            >
+              <option value="all">All states</option>
+              <option value="enabled">Enabled</option>
+              <option value="disabled">Disabled</option>
+            </Select>
+          </>
+        }
         empty={
           <EmptyState title="No GPU hosts yet">
             Add a host, then start its agent on the GPU machine.
@@ -170,6 +303,7 @@ export function GpuHostAdmin({ serverNames }: { serverNames: string[] }) {
           onClose={() => setLinking(false)}
         />
       )}
+      <TokenRevealDialog revealed={revealed} onClose={() => setRevealed(null)} />
     </Panel>
   );
 }
@@ -180,22 +314,26 @@ function useGpuHosts() {
 
 function GpuHostDialog({ target, onClose }: { target?: GpuHostRow; onClose: () => void }) {
   const [name, setName] = useState(target?.name ?? "");
+  const [mode, setMode] = useState<"pull" | "push">(target?.mode ?? "pull");
   const [url, setUrl] = useState(target?.url ?? "");
   const [source, setSource] = useState<GpuHostRow["source"]>(target?.source ?? "agent");
   const [enabled, setEnabled] = useState(target?.enabled ?? true);
   const [nameErr, setNameErr] = useState<string>();
   const [urlErr, setUrlErr] = useState<string>();
   const save = useApiMutation(
-    () =>
-      target
+    () => {
+      const trimmedUrl = url.trim();
+      const body = { url: trimmedUrl, source, mode, enabled };
+      return target
         ? api(`/admin/observability/gpu-hosts/${encodeURIComponent(target.name)}`, {
             method: "PUT",
-            body: { url, source, enabled },
+            body,
           })
         : api("/admin/observability/gpu-hosts", {
             method: "POST",
-            body: { name, url, source, enabled },
-          }),
+            body: { name, ...body },
+          });
+    },
     {
       success: target ? "GPU host saved" : "GPU host added",
       invalidate: [gpuHostsQuery.queryKey],
@@ -205,7 +343,11 @@ function GpuHostDialog({ target, onClose }: { target?: GpuHostRow; onClose: () =
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const nameBad = !target && !NAME.test(name);
-    const urlBad = !/^https?:\/\//.test(url);
+    const trimmedUrl = url.trim();
+    const urlBad =
+      mode === "pull"
+        ? !/^https?:\/\//.test(trimmedUrl)
+        : trimmedUrl !== "" && !/^https?:\/\//.test(trimmedUrl);
     setNameErr(nameBad ? "Use 1 to 64 letters, digits, dots, dashes or underscores." : undefined);
     setUrlErr(urlBad ? "The URL must start with http:// or https://." : undefined);
     if (nameBad || urlBad) return;
@@ -224,6 +366,18 @@ function GpuHostDialog({ target, onClose }: { target?: GpuHostRow; onClose: () =
             {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
           </Field>
         )}
+        <Field label="Collection mode">
+          {(p) => (
+            <Select
+              {...p}
+              value={mode}
+              onChange={(e) => setMode(e.target.value as "pull" | "push")}
+            >
+              <option value="pull">Pull (gateway scrapes host)</option>
+              <option value="push">Push (agent pushes to gateway)</option>
+            </Select>
+          )}
+        </Field>
         <Field label="Source">
           {(p) => (
             <Select {...p} value={source} onChange={(e) => setSource(e.target.value)}>
@@ -234,13 +388,21 @@ function GpuHostDialog({ target, onClose }: { target?: GpuHostRow; onClose: () =
             </Select>
           )}
         </Field>
-        <Field label="URL" hint="Where the gateway reaches the agent or exporter." error={urlErr}>
+        <Field
+          label="URL"
+          hint={
+            mode === "push"
+              ? "Optional in push mode; the agent pushes directly to the gateway."
+              : "Where the gateway reaches the agent or exporter."
+          }
+          error={urlErr}
+        >
           {(p) => (
             <Input
               {...p}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              placeholder="http://gpu-1:9400"
+              placeholder={mode === "push" ? "Optional" : "http://gpu-1:9400"}
             />
           )}
         </Field>
@@ -357,11 +519,23 @@ function LinkServerDialog({
 
 // --------------------------------------------------------------- Node hosts ---
 
-export function NodeHostAdmin() {
+export function NodeHostAdmin({ readOnly = false }: { readOnly?: boolean }) {
   const q = useQueryClient();
   const confirm = useConfirm();
   const nodes = useQuery(nodeHostsQuery);
   const [editing, setEditing] = useState<NodeHostRow | "new" | null>(null);
+  const [revealed, setRevealed] = useState<RevealedToken | null>(null);
+  const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled">("all");
+  const [modeFilter, setModeFilter] = useState<"all" | "pull" | "push">("all");
+  const filtered = useMemo(
+    () =>
+      nodes.data?.filter(
+        (n) =>
+          (stateFilter === "all" || (stateFilter === "enabled" ? n.enabled : !n.enabled)) &&
+          (modeFilter === "all" || (n.mode ?? "pull") === modeFilter),
+      ),
+    [nodes.data, stateFilter, modeFilter],
+  );
   const del = useApiMutation(
     (name: string) =>
       api(`/admin/observability/node-hosts/${encodeURIComponent(name)}`, { method: "DELETE" }),
@@ -380,6 +554,25 @@ export function NodeHostAdmin() {
       onSuccess: (r) => reportProbe(r),
     },
   );
+  const genToken = useApiMutation(
+    (name: string) =>
+      api<HostTokenResponse>(`/admin/observability/node-hosts/${encodeURIComponent(name)}/token`, {
+        method: "POST",
+      }),
+    {
+      onSuccess: (res, name) => {
+        const origin = typeof window !== "undefined" ? window.location.origin : "";
+        setRevealed({
+          kind: "node",
+          hostName: name,
+          token: res.token,
+          pushUrl:
+            res.push_url ??
+            `${origin}/admin/observability/node-hosts/${encodeURIComponent(name)}/push`,
+        });
+      },
+    },
+  );
   const cols: Column<NodeHostRow>[] = [
     {
       id: "name",
@@ -387,9 +580,12 @@ export function NodeHostAdmin() {
       sortValue: (n) => n.name,
       cell: (n) => (
         <>
-          <p className="readout font-semibold text-ink">{n.name}</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <p className="readout font-semibold text-ink">{n.name}</p>
+            <Badge>{n.mode === "push" ? "push" : "pull"}</Badge>
+          </div>
           <p className="truncate text-caption text-ink-muted">
-            {n.source} · {n.url}
+            {n.source} · {n.url || (n.mode === "push" ? "push agent" : "—")}
           </p>
         </>
       ),
@@ -397,6 +593,7 @@ export function NodeHostAdmin() {
     {
       id: "state",
       header: "State",
+      sortValue: (n) => (n.enabled ? 1 : 0),
       cell: (n) => (
         <StatusBadge
           health={n.enabled ? "ok" : "idle"}
@@ -404,50 +601,55 @@ export function NodeHostAdmin() {
         />
       ),
     },
-    {
-      id: "actions",
-      header: <span className="sr-only">Actions</span>,
-      align: "right",
-      cell: (n) => (
-        <div className="flex justify-end gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Test ${n.name}`}
-            loading={test.isPending && test.variables === n.name}
-            onClick={() => test.mutate(n.name)}
-          >
-            <Zap className="size-4" aria-hidden />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Edit ${n.name}`}
-            onClick={() => setEditing(n)}
-          >
-            <Pencil className="size-4" aria-hidden />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Delete ${n.name}`}
-            onClick={async () => {
-              if (
-                await confirm({
-                  title: `Remove ${n.name}?`,
-                  body: "The node stops reporting CPU, memory and containers.",
-                  confirmLabel: "Remove",
-                  danger: true,
-                })
-              )
-                del.mutate(n.name);
-            }}
-          >
-            <Trash2 className="size-4" aria-hidden />
-          </Button>
-        </div>
-      ),
-    },
+    ...(readOnly
+      ? []
+      : [
+          {
+            id: "actions",
+            header: <span className="sr-only">Actions</span>,
+            align: "right" as const,
+            cell: (n: NodeHostRow) => (
+              <RowActions
+                actions={[
+                  {
+                    icon: PlugZap,
+                    label: `Test ${n.name}`,
+                    loading: test.isPending && test.variables === n.name,
+                    onClick: () => test.mutate(n.name),
+                  },
+                  {
+                    icon: KeyRound,
+                    label: `Generate token for ${n.name}`,
+                    tone: "accent",
+                    loading: genToken.isPending && genToken.variables === n.name,
+                    onClick: () => genToken.mutate(n.name),
+                  },
+                  {
+                    icon: Pencil,
+                    label: `Edit ${n.name}`,
+                    onClick: () => setEditing(n),
+                  },
+                  {
+                    icon: Trash2,
+                    label: `Delete ${n.name}`,
+                    tone: "danger",
+                    onClick: async () => {
+                      if (
+                        await confirm({
+                          title: `Remove ${n.name}?`,
+                          body: "The node stops reporting CPU, memory and containers.",
+                          confirmLabel: "Remove",
+                          danger: true,
+                        })
+                      )
+                        del.mutate(n.name);
+                    },
+                  },
+                ]}
+              />
+            ),
+          },
+        ]),
   ];
   return (
     <Panel>
@@ -455,17 +657,45 @@ export function NodeHostAdmin() {
         title="Node hosts"
         description="Machines reporting CPU, memory, disk and containers."
         actions={
-          <Button size="sm" onClick={() => setEditing("new")}>
-            <Plus className="size-4" aria-hidden /> Add node
-          </Button>
+          !readOnly && (
+            <Button size="sm" onClick={() => setEditing("new")}>
+              <Plus className="size-4" aria-hidden /> Add node
+            </Button>
+          )
         }
       />
       <DataTable<NodeHostRow>
         caption="Node hosts"
-        rows={nodes.data}
+        rows={filtered}
         columns={cols}
         rowKey={(n) => n.name}
         loading={nodes.isLoading}
+        searchText={(n) => `${n.name} ${n.source} ${n.url} ${n.mode ?? "pull"}`}
+        searchLabel="Filter node hosts"
+        toolbar={
+          <>
+            <Select
+              aria-label="Filter node hosts by mode"
+              className="w-32"
+              value={modeFilter}
+              onChange={(e) => setModeFilter(e.target.value as typeof modeFilter)}
+            >
+              <option value="all">All modes</option>
+              <option value="pull">Pull</option>
+              <option value="push">Push</option>
+            </Select>
+            <Select
+              aria-label="Filter node hosts by state"
+              className="w-36"
+              value={stateFilter}
+              onChange={(e) => setStateFilter(e.target.value as typeof stateFilter)}
+            >
+              <option value="all">All states</option>
+              <option value="enabled">Enabled</option>
+              <option value="disabled">Disabled</option>
+            </Select>
+          </>
+        }
         empty={
           <EmptyState title="No nodes yet">Add a node_exporter or cAdvisor endpoint.</EmptyState>
         }
@@ -476,26 +706,30 @@ export function NodeHostAdmin() {
           onClose={() => setEditing(null)}
         />
       )}
+      <TokenRevealDialog revealed={revealed} onClose={() => setRevealed(null)} />
     </Panel>
   );
 }
 
 function NodeHostDialog({ target, onClose }: { target?: NodeHostRow; onClose: () => void }) {
   const [name, setName] = useState(target?.name ?? "");
+  const [mode, setMode] = useState<"pull" | "push">(target?.mode ?? "pull");
   const [url, setUrl] = useState(target?.url ?? "");
-  const [source, setSource] = useState(target?.source ?? "node_exporter");
+  const [source, setSource] = useState<NodeHostRow["source"]>(target?.source ?? "node_exporter");
   const [enabled, setEnabled] = useState(target?.enabled ?? true);
   const save = useApiMutation(
-    () =>
-      target
+    () => {
+      const body = { url: url.trim(), source, mode, enabled };
+      return target
         ? api(`/admin/observability/node-hosts/${encodeURIComponent(target.name)}`, {
             method: "PUT",
-            body: { url, source, enabled },
+            body,
           })
         : api("/admin/observability/node-hosts", {
             method: "POST",
-            body: { name, url, source, enabled },
-          }),
+            body: { name, ...body },
+          });
+    },
     {
       success: target ? "Node saved" : "Node added",
       invalidate: [nodeHostsQuery.queryKey],
@@ -513,6 +747,7 @@ function NodeHostDialog({ target, onClose }: { target?: NodeHostRow; onClose: ()
         onSubmit={(e) => {
           e.preventDefault();
           if (!target && !NAME.test(name)) return;
+          if (mode === "pull" && !/^https?:\/\//.test(url.trim())) return;
           save.mutate(undefined);
         }}
         className="grid gap-4"
@@ -522,24 +757,41 @@ function NodeHostDialog({ target, onClose }: { target?: NodeHostRow; onClose: ()
             {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
           </Field>
         )}
+        <Field label="Collection mode">
+          {(p) => (
+            <Select
+              {...p}
+              value={mode}
+              onChange={(e) => setMode(e.target.value as "pull" | "push")}
+            >
+              <option value="pull">Pull (gateway scrapes host)</option>
+              <option value="push">Push (agent pushes to gateway)</option>
+            </Select>
+          )}
+        </Field>
         <Field label="Source">
           {(p) => (
             <Select {...p} value={source} onChange={(e) => setSource(e.target.value)}>
               <option value="node_exporter">node_exporter</option>
               <option value="cadvisor">cAdvisor</option>
-              <option value="linux_agent" disabled>
-                Linux agent (not available yet)
-              </option>
+              <option value="linux_agent">Linux agent</option>
             </Select>
           )}
         </Field>
-        <Field label="URL">
+        <Field
+          label="URL"
+          hint={
+            mode === "push"
+              ? "Optional in push mode; the agent pushes directly to the gateway."
+              : undefined
+          }
+        >
           {(p) => (
             <Input
               {...p}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              placeholder="http://node-1:9100/metrics"
+              placeholder={mode === "push" ? "Optional" : "http://node-1:9100/metrics"}
             />
           )}
         </Field>
@@ -559,11 +811,19 @@ function NodeHostDialog({ target, onClose }: { target?: NodeHostRow; onClose: ()
 
 // -------------------------------------------------------------- Kubernetes ---
 
-export function K8sAdmin() {
+export function K8sAdmin({ readOnly = false }: { readOnly?: boolean }) {
   const q = useQueryClient();
   const confirm = useConfirm();
   const clusters = useQuery(k8sClustersQuery);
   const [editing, setEditing] = useState<K8sCluster | "new" | null>(null);
+  const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled">("all");
+  const filtered = useMemo(
+    () =>
+      clusters.data?.filter(
+        (c) => stateFilter === "all" || (stateFilter === "enabled" ? c.enabled : !c.enabled),
+      ),
+    [clusters.data, stateFilter],
+  );
   const del = useApiMutation(
     (name: string) =>
       api(`/admin/observability/k8s-clusters/${encodeURIComponent(name)}`, { method: "DELETE" }),
@@ -598,11 +858,13 @@ export function K8sAdmin() {
       id: "ns",
       header: "Namespaces",
       className: "hidden md:table-cell",
+      sortValue: (c) => c.namespaces.join(", "),
       cell: (c) => c.namespaces.join(", ") || "All",
     },
     {
       id: "state",
       header: "State",
+      sortValue: (c) => (c.enabled ? 1 : 0),
       cell: (c) => (
         <StatusBadge
           health={c.enabled ? "ok" : "idle"}
@@ -610,50 +872,48 @@ export function K8sAdmin() {
         />
       ),
     },
-    {
-      id: "actions",
-      header: <span className="sr-only">Actions</span>,
-      align: "right",
-      cell: (c) => (
-        <div className="flex justify-end gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Test ${c.name}`}
-            loading={test.isPending && test.variables === c.name}
-            onClick={() => test.mutate(c.name)}
-          >
-            <Zap className="size-4" aria-hidden />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Edit ${c.name}`}
-            onClick={() => setEditing(c)}
-          >
-            <Pencil className="size-4" aria-hidden />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={`Delete ${c.name}`}
-            onClick={async () => {
-              if (
-                await confirm({
-                  title: `Remove ${c.name}?`,
-                  body: "Workloads from this cluster leave the deployments view. The cluster itself is not changed.",
-                  confirmLabel: "Remove",
-                  danger: true,
-                })
-              )
-                del.mutate(c.name);
-            }}
-          >
-            <Trash2 className="size-4" aria-hidden />
-          </Button>
-        </div>
-      ),
-    },
+    ...(readOnly
+      ? []
+      : [
+          {
+            id: "actions",
+            header: <span className="sr-only">Actions</span>,
+            align: "right" as const,
+            cell: (c: K8sCluster) => (
+              <RowActions
+                actions={[
+                  {
+                    icon: PlugZap,
+                    label: `Test ${c.name}`,
+                    loading: test.isPending && test.variables === c.name,
+                    onClick: () => test.mutate(c.name),
+                  },
+                  {
+                    icon: Pencil,
+                    label: `Edit ${c.name}`,
+                    onClick: () => setEditing(c),
+                  },
+                  {
+                    icon: Trash2,
+                    label: `Delete ${c.name}`,
+                    tone: "danger",
+                    onClick: async () => {
+                      if (
+                        await confirm({
+                          title: `Remove ${c.name}?`,
+                          body: "Workloads from this cluster leave the deployments view. The cluster itself is not changed.",
+                          confirmLabel: "Remove",
+                          danger: true,
+                        })
+                      )
+                        del.mutate(c.name);
+                    },
+                  },
+                ]}
+              />
+            ),
+          },
+        ]),
   ];
   return (
     <Panel>
@@ -661,17 +921,33 @@ export function K8sAdmin() {
         title="Kubernetes clusters"
         description="Clusters whose inference workloads are listed above."
         actions={
-          <Button size="sm" onClick={() => setEditing("new")}>
-            <Plus className="size-4" aria-hidden /> Add cluster
-          </Button>
+          !readOnly && (
+            <Button size="sm" onClick={() => setEditing("new")}>
+              <Plus className="size-4" aria-hidden /> Add cluster
+            </Button>
+          )
         }
       />
       <DataTable<K8sCluster>
         caption="Kubernetes clusters"
-        rows={clusters.data}
+        rows={filtered}
         columns={cols}
         rowKey={(c) => c.name}
         loading={clusters.isLoading}
+        searchText={(c) => `${c.name} ${c.api_url} ${c.namespaces.join(" ")}`}
+        searchLabel="Filter clusters"
+        toolbar={
+          <Select
+            aria-label="Filter clusters by state"
+            className="w-36"
+            value={stateFilter}
+            onChange={(e) => setStateFilter(e.target.value as typeof stateFilter)}
+          >
+            <option value="all">All states</option>
+            <option value="enabled">Enabled</option>
+            <option value="disabled">Disabled</option>
+          </Select>
+        }
         empty={
           <EmptyState title="No clusters registered">
             Add a cluster with an API URL and a read-only service-account token.

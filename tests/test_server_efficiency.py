@@ -235,3 +235,17 @@ def test_deploy_flags_from_agent_sharpen_the_efficiency_notes():
     assert idle["eff_prefix_hit_pct"] == NOTE_PREFIX_IDLE
     assert idle["eff_spec_accept_pct"] == NOTE_SPEC_NO_TRAFFIC
     assert metric_notes("vllm") == metric_notes("vllm", None, None)
+
+
+def test_router_kv_cache_when_exposed():
+    body = """vllm:healthy_pods_total{server="http://qwen.internal:8000"} 1
+vllm:num_requests_running{server="http://qwen.internal:8000"} 2
+vllm:num_requests_waiting{server="http://qwen.internal:8000"} 1
+vllm:kv_cache_usage_perc{server="http://qwen.internal:8000"} 0.375
+"""
+    stat = _scrape(body, {"name": "r3", "base_url": "http://r:8000",
+                          "server_type": "vllm", "models": ["qwen-2.5"]}, 100.0)
+    assert stat["kv_cache_pct"] == 37.5
+    assert stat["waiting"] == 1
+    assert stat["engines"][0]["kv_cache_pct"] == 37.5
+    assert stat["model_stats"]["qwen-2.5"]["kv_cache_pct"] == 37.5

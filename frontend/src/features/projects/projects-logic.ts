@@ -18,6 +18,7 @@ export interface ProjectFormValues {
   type: OwnerType;
   description: string;
   maxKeys: string;
+  monthlyBudget: string;
   blockEndpoints: boolean;
   isActive: boolean;
 }
@@ -31,6 +32,7 @@ export const EMPTY_PROJECT: ProjectFormValues = {
   type: "project",
   description: "",
   maxKeys: "5",
+  monthlyBudget: "",
   blockEndpoints: true,
   isActive: true,
 };
@@ -43,6 +45,7 @@ export function projectToForm(o: Owner): ProjectFormValues {
     type: o.type,
     description: o.description ?? "",
     maxKeys: String(o.max_keys),
+    monthlyBudget: o.monthly_budget_usd == null ? "" : String(o.monthly_budget_usd),
     blockEndpoints: o.block_endpoints,
     isActive: o.is_active,
   };
@@ -58,10 +61,16 @@ export function validateProject(v: ProjectFormValues, create: boolean): ProjectF
   const max = Number(v.maxKeys);
   if (!Number.isInteger(max) || max < KEY_MAX_MIN || max > KEY_MAX_MAX)
     errors.maxKeys = `Enter a whole number from ${KEY_MAX_MIN} to ${KEY_MAX_MAX}.`;
+  if (v.monthlyBudget.trim() !== "") {
+    const budget = Number(v.monthlyBudget);
+    if (!Number.isFinite(budget) || budget < 0)
+      errors.monthlyBudget = "Enter a number of 0 or more, or leave blank.";
+  }
   return errors;
 }
 
 export function projectBody(v: ProjectFormValues, create: boolean) {
+  const budgetText = v.monthlyBudget.trim();
   return {
     ...(create ? { id: v.id.trim() } : {}),
     name: v.name.trim(),
@@ -69,6 +78,7 @@ export function projectBody(v: ProjectFormValues, create: boolean) {
     type: v.type,
     description: v.description.trim() || null,
     max_keys: Number(v.maxKeys),
+    monthly_budget_usd: budgetText === "" ? null : Number(budgetText),
     block_endpoints: v.blockEndpoints,
     ...(create ? {} : { is_active: v.isActive }),
   };

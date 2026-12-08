@@ -5,7 +5,7 @@ import { routeTree } from "./routeTree.gen";
 
 export const router = createRouter({
   routeTree,
-  basepath: "/app",
+  basepath: "/",
   context: { queryClient },
   defaultPreload: "intent",
   defaultPreloadStaleTime: 0,

@@ -1,5 +1,5 @@
-import { Plus, X } from "lucide-react";
-import { useState } from "react";
+import { Plus, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
@@ -8,6 +8,7 @@ import { Field, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Badge, EmptyState } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { RowActions } from "@/components/ui/row-actions";
 import type { UIContext } from "@/features/session/api";
 import { type SettingValues, useSaveSetting } from "./controls";
 import {
@@ -26,6 +27,7 @@ export function ScopeTab({ ctx, values }: { ctx: UIContext; values: SettingValue
   const save = useSaveSetting();
   const [prefix, setPrefix] = useState("");
   const [scope, setScope] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
   const [errors, setErrors] = useState<{ prefix?: string; scope?: string }>({});
 
   const writeRules = (rules: ScopeRule[], message: string) =>
@@ -59,10 +61,18 @@ export function ScopeTab({ ctx, values }: { ctx: UIContext; values: SettingValue
       );
   };
 
-  const rows: Row[] = [
-    ...custom.map((r, i) => ({ prefix: r[0], scope: r[1], source: "Custom" as const, index: i })),
-    ...BUILTIN_RULES.map((r) => ({ prefix: r[0], scope: r[1], source: "Built-in" as const })),
-  ];
+  const rows: Row[] = useMemo(
+    () => [
+      ...custom.map((r, i) => ({ prefix: r[0], scope: r[1], source: "Custom" as const, index: i })),
+      ...BUILTIN_RULES.map((r) => ({ prefix: r[0], scope: r[1], source: "Built-in" as const })),
+    ],
+    [custom],
+  );
+
+  const filteredRows = useMemo(
+    () => (sourceFilter ? rows.filter((r) => r.source === sourceFilter) : rows),
+    [rows, sourceFilter],
+  );
 
   const columns: Column<Row>[] = [
     {
@@ -100,14 +110,16 @@ export function ScopeTab({ ctx, values }: { ctx: UIContext; values: SettingValue
         r.index === undefined ? (
           <span className="text-micro text-ink-faint">read-only</span>
         ) : (
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label={`Remove rule ${r.prefix}`}
-            onClick={() => remove(r.index as number)}
-          >
-            <X aria-hidden />
-          </Button>
+          <RowActions
+            actions={[
+              {
+                icon: Trash2,
+                label: `Remove rule ${r.prefix}`,
+                tone: "danger",
+                onClick: () => void remove(r.index as number),
+              },
+            ]}
+          />
         ),
     },
   ];
@@ -162,11 +174,31 @@ export function ScopeTab({ ctx, values }: { ctx: UIContext; values: SettingValue
         </form>
         <DataTable
           caption="Scope policy rules"
-          rows={rows}
+          rows={filteredRows}
           columns={columns}
           rowKey={(r) => `${r.source}-${r.prefix}`}
+          searchText={(r) => `${r.prefix} ${r.scope}`}
+          searchLabel="Filter rules"
+          toolbar={
+            <Select
+              aria-label="Filter rules by source"
+              className="h-8 w-auto text-xs"
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+            >
+              <option value="">All sources</option>
+              <option value="Custom">Custom</option>
+              <option value="Built-in">Built-in</option>
+            </Select>
+          }
           initialSort={{ id: "prefix" }}
-          empty={<EmptyState title="No rules">Add a prefix and the scope it needs.</EmptyState>}
+          empty={
+            sourceFilter ? (
+              "No rules match the selected source."
+            ) : (
+              <EmptyState title="No rules">Add a prefix and the scope it needs.</EmptyState>
+            )
+          }
         />
       </Panel>
     </div>

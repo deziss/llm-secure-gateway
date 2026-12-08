@@ -105,6 +105,46 @@ async def list_api_keys(
     result = await session.execute(query.offset(skip).limit(limit))
     return result.scalars().all()
 
+class APIKeyUpdate(BaseModel):
+    monthly_budget_usd: Optional[float] = None
+    rate_limit_rpm: Optional[int] = None
+    rate_limit_tpm: Optional[int] = None
+    max_concurrency: Optional[int] = None
+
+
+@router.patch("/keys/{prefix}", response_model=APIKey)
+async def update_api_key(
+    prefix: str,
+    update: APIKeyUpdate,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_writer),
+) -> APIKey:
+    from sqlalchemy import select
+    from ..models import _utcnow
+    from ..services.auth_service import _key_cache
+
+    res = await session.execute(select(APIKey).where(APIKey.prefix == prefix))
+    key = res.scalars().first()
+    if not key:
+        raise HTTPException(status_code=404, detail="Key not found")
+    if not is_admin_or_manager(user):
+        res_owner = await session.execute(select(Owner).where(Owner.id == key.owner_id))
+        owner_obj = res_owner.scalars().first()
+        if not owner_obj or owner_obj.user_id != str(user.id):
+            raise HTTPException(status_code=403, detail="Not authorized")
+
+    updates = update.model_dump(exclude_unset=True)
+    for field in ("monthly_budget_usd", "rate_limit_rpm", "rate_limit_tpm", "max_concurrency"):
+        if field in updates:
+            setattr(key, field, updates[field])
+    key.updated_at = _utcnow()
+    session.add(key)
+    await session.commit()
+    await session.refresh(key)
+    _key_cache.invalidate(key.key_hash)
+    return key
+
+
 @router.delete("/keys/{prefix}")
 async def revoke_api_key(
     prefix: str,
@@ -221,6 +261,7 @@ class OwnerUpdate(BaseModel):
     block_endpoints: Optional[bool] = None
     description: Optional[str] = None
     max_keys: Optional[int] = None
+    monthly_budget_usd: Optional[float] = None
 
 @router.post("/owners", response_model=Owner, dependencies=_projects_gate)
 async def create_owner(
@@ -229,6 +270,14 @@ async def create_owner(
     session: AsyncSession = Depends(get_session),
     user = Depends(require_writer)
 ) -> Owner:
+    from sqlalchemy import func, select as sa_select
+    from ..licensing.entitlements import check_project_quota
+
+    active_count_res = await session.execute(
+        sa_select(func.count()).select_from(Owner).where(Owner.is_active == True)
+    )
+    check_project_quota(active_count_res.scalar() or 0)
+
     try:
         new_owner = await service.create_owner(
             session, 
@@ -240,7 +289,8 @@ async def create_owner(
             description=owner.description,
             max_keys=owner.max_keys,
             is_active=owner.is_active,
-            block_endpoints=owner.block_endpoints
+            block_endpoints=owner.block_endpoints,
+            monthly_budget_usd=owner.monthly_budget_usd,
         )
         await session.commit()
         await session.refresh(new_owner)
@@ -254,6 +304,9 @@ async def create_owner(
         except Exception as e:
             logger.warning("Failed to send owner alert: %s", e)
         return new_owner
+    except HTTPException:
+        await session.rollback()
+        raise
     except ValueError as e:
         await session.rollback()
         raise HTTPException(status_code=400, detail=str(e))
@@ -276,7 +329,7 @@ async def update_owner(
         owner_obj = res.scalars().first()
         if not owner_obj or owner_obj.user_id != str(user.id):
             raise HTTPException(status_code=403, detail="Not authorized")
-    updates = update.dict(exclude_unset=True)
+    updates = update.model_dump(exclude_unset=True)
     owner = await service.update_owner(session, owner_id, updates)
     if not owner:
         raise HTTPException(status_code=404, detail="Owner not found")
