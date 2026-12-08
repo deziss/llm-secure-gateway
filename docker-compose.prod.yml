@@ -253,14 +253,27 @@ services:
     restart: unless-stopped
     # Required so the agent can read the process list of GPU workloads (cmdline, parent pids).
     pid: host
+    # Host networking: the agent probes inference engines on 127.0.0.1 and reads the host's
+    # listen ports, so it must share the host network namespace. Docker forbids `ports:` with
+    # host networking (removed); the agent serves on the host's GPU_AGENT_PORT directly.
+    # The gateway reaches it at http://<gpu-host-ip>:9835, or from the gateway container at
+    # http://host.docker.internal:9835 (the gateway service maps host-gateway).
+    network_mode: host
+    # Optional, read-only Docker container discovery (GPU_AGENT_DOCKER=auto|on|off, default auto).
+    # Opt-in: uncomment the mount to let the agent read the Docker Engine API. SECURITY: the
+    # Docker socket is root-equivalent on this host and the :ro suffix does not restrict the
+    # API. Only mount it if you accept that.
+    # volumes:
+    #   - /var/run/docker.sock:/var/run/docker.sock:ro
+    # The agent runs as a non-root user: also add the host's docker group id
+    # (getent group docker | cut -d: -f3), or the socket read fails with PermissionError.
+    # group_add: ["${DOCKER_GID:-999}"]
     environment:
       # Interpolation must not fail when the gpu profile is off (e.g. CI runs
       # `compose config` without a token); the agent itself refuses to start
       # when GPU_AGENT_TOKEN is empty.
       GPU_AGENT_TOKEN: ${GPU_AGENT_TOKEN:-}
       GPU_AGENT_PORT: "9835"
-    ports:
-      - "9835:9835"
     # NVIDIA: expose all GPUs through the nvidia container runtime.
     # For AMD (ROCm), replace the deploy block with device mounts — see agent/docker-compose.yml.
     deploy:

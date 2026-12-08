@@ -23,6 +23,9 @@ METRIC_REGISTRY: dict[str, tuple[str, str, str]] = {
     "server_avg_latency_ms": ("server", "ms", "Average TTFT observed through the gateway"),
     "gateway_tps_drop":     ("gateway", "%", "Gateway throughput drop vs 15-min baseline"),
     "gateway_error_rate":   ("gateway", "%", "Overall gateway error rate"),
+    "deployment_unhealthy": ("deployment", "bool", "Model deployment unhealthy (k8s workload, Ray Serve deployment, Docker container)"),
+    "deployment_restarts":  ("deployment", "restarts", "Container restarts since the previous check (k8s pods, Docker)"),
+    "deployment_oom":       ("deployment", "bool", "Model container OOMKilled (k8s pods, Docker)"),
 }
 
 COMPARATORS = (">=", "<=", "drop_pct")
@@ -82,6 +85,14 @@ def default_rules() -> list[AlertRule]:
           "critical", 120, "gpu", True, ["webhook"]),
         R("gpu_ecc_dbe_error", "GPU double-bit ECC error", "gpu_ecc_dbe", ">=", 1, 60,
           "critical", 3600, "gpu", True, ["webhook"]),
+        R("deployment_unhealthy", "Model deployment unhealthy", "deployment_unhealthy", ">=", 0.5, 120,
+          "critical", 600, "deployment", True, ["webhook"],
+          description="A k8s inference workload, Ray Serve deployment or Docker model container has "
+                      "been down/degraded for 2 minutes."),
+        R("deployment_restart_loop", "Model deployment restarting", "deployment_restarts", ">=", 1, 0,
+          "warning", 900, "deployment", True, ["webhook"]),
+        R("deployment_oom", "Model container OOMKilled", "deployment_oom", ">=", 1, 0,
+          "critical", 1800, "deployment", True, ["webhook"]),
     ]
 
 

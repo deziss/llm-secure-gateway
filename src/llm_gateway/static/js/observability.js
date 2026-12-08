@@ -38,6 +38,8 @@
     gpuHosts: [],
     nodesLoaded: false,
     nodeHosts: [],
+    k8sLoaded: false,
+    k8sClusters: [],
     overridesLoaded: false,
     tracemallocOn: null,
     view: "cards", // Groups tab: "cards" | "list"
@@ -374,6 +376,7 @@
     if (state.tab === "groups" && p) renderGroups(p);
     if (state.tab === "gpus" && p) renderGpus(p);
     if (state.tab === "infra" && p) renderNodes(p);
+    if (state.tab === "deployments" && p) renderDeployments(p);
     if (state.tab === "gateway" && p) renderGateway(p);
     if (state.tab === "integrations" && p) renderSinks(p);
     if (state.tab === "alerts") refreshAlertCenter();
@@ -393,6 +396,7 @@
     });
     if (name === "gpus" && IS_ADMIN && !state.hostsLoaded) loadGpuHosts();
     if (name === "infra" && IS_ADMIN && !state.nodesLoaded) loadNodeHosts();
+    if (name === "deployments" && IS_ADMIN && !state.k8sLoaded) loadK8sClusters();
     if (name === "gateway" && IS_ADMIN && !state.overridesLoaded) loadOverrides();
     if (name === "traces") {
       loadTraces();
@@ -1742,6 +1746,269 @@
     }
   }
 
+  // ── Deployments tab (engines, Ray Serve, Docker, Kubernetes) ─────────
+  const ENGINE_LABELS = {
+    vllm: "vLLM", "vllm-router": "vLLM router", llamacpp: "llama.cpp", ollama: "Ollama",
+    "ray-serve": "Ray Serve", sglang: "SGLang", tgi: "TGI", triton: "Triton", trtllm: "TensorRT-LLM",
+    lmdeploy: "LMDeploy", nim: "NVIDIA NIM", kserve: "KServe", xinference: "Xinference",
+    localai: "LocalAI", ray: "Ray", custom: "OpenAI-compatible", "openai-compatible": "OpenAI-compatible",
+  };
+  const engineLabel = (k) => (k ? (ENGINE_LABELS[k] || k) : DASH);
+  const HEALTH_TONE = {
+    ok: "ok", healthy: "ok", running: "ok", RUNNING: "ok", HEALTHY: "ok", "scaled-to-zero": "muted",
+    degraded: "warn", UPDATING: "warn", UPSCALING: "warn", DOWNSCALING: "warn", DEPLOYING: "warn",
+    restarting: "warn", unsupported: "muted", disabled: "muted", backoff: "warn",
+    down: "down", unreachable: "down", UNHEALTHY: "down", DEPLOY_FAILED: "down", exited: "down", dead: "down",
+  };
+  const toneOf = (s) => HEALTH_TONE[s] || "muted";
+
+  function rayAppRows(apps, colspan) {
+    const rows = [];
+    for (const app of apps || []) {
+      const deps = (app.deployments || []).map((d) => {
+        const bits = [d.name, " "];
+        const parts = [];
+        if (isNum(d.replicas_healthy)) parts.push(`${d.replicas_healthy}${isNum(d.replicas_target) ? "/" + d.replicas_target : ""} replicas`);
+        if (isNum(d.ongoing) || isNum(d.queued)) parts.push(`${fmtInt(d.ongoing)} ongoing · ${fmtInt(d.queued)} queued`);
+        if (isNum(d.rps)) parts.push(`${fmt(d.rps, 2)} req/s`);
+        if (isNum(d.error_rps) && d.error_rps > 0) parts.push(`${fmt(d.error_rps, 2)} err/s`);
+        if (isNum(d.latency_ms)) parts.push(`${fmtMs(d.latency_ms)} avg`);
+        const line = el("li", { cls: "flex flex-wrap items-center gap-2" }, [
+          el("span", { cls: "font-mono text-xs", text: bits[0] }),
+          badge(d.status || "unknown", toneOf(d.status)),
+          el("span", { cls: "text-caption text-ink-muted", text: parts.join(" · ") }),
+        ]);
+        if (d.message) line.title = d.message;
+        return line;
+      });
+      const head = el("div", { cls: "flex flex-wrap items-center gap-2" }, [
+        el("span", { cls: "text-caption text-ink-muted", text: "Serve app" }),
+        el("span", { cls: "font-medium", text: app.name }),
+        badge(app.status || "unknown", toneOf(app.status)),
+      ]);
+      if (app.message) head.title = app.message;
+      const cell = el("td", { cls: "px-3 pb-2 pl-8", attrs: { colspan: String(colspan) } }, [
+        head, el("ul", { cls: "mt-1 space-y-1" }, deps),
+      ]);
+      rows.push(el("tr", { cls: "bg-surface-inset/40" }, [cell]));
+    }
+    return rows;
+  }
+
+  function renderDeployments(p) {
+    const d = (p && p.deployments) || { engines: [], containers: [], clusters: [], docker_errors: [] };
+    // Summary chips
+    const wl = (d.clusters || []).flatMap((c) => c.workloads || []);
+    const bad = wl.filter((w) => w.status === "down" || w.status === "degraded").length;
+    const badCt = (d.containers || []).filter((c) => c.health === "unhealthy" || c.state === "restarting" || c.oom_killed).length;
+    const badServe = (d.engines || []).flatMap((e) => (e.ray_apps || []).flatMap((a) => a.deployments || []))
+      .filter((x) => x.status === "UNHEALTHY" || x.status === "DEPLOY_FAILED").length;
+    $("obsDeploySummary").replaceChildren(
+      badge(`${(d.engines || []).length} model servers`, "muted"),
+      badge(`${(d.containers || []).length} Docker containers`, badCt ? "warn" : "muted"),
+      badge(`${wl.length} k8s workloads`, bad ? "warn" : "muted"),
+      badge(bad + badCt + badServe ? `${bad + badCt + badServe} unhealthy` : "all healthy", bad + badCt + badServe ? "down" : "ok"),
+    );
+
+    // Engines
+    const eRows = [];
+    for (const e of d.engines || []) {
+      const st = badge(e.status || "unknown", toneOf(e.status));
+      const stCell = el("td", { cls: "px-3 py-2" }, [st]);
+      const errs = [e.error, e.ray_metrics_error && "metrics: " + e.ray_metrics_error, e.ray_dashboard_error && "dashboard: " + e.ray_dashboard_error].filter(Boolean);
+      if (errs.length) stCell.title = errs.join("\n");
+      const k8s = e.k8s ? `${e.k8s.cluster}/${e.k8s.namespace}/${e.k8s.name} (${e.k8s.status})` : DASH;
+      eRows.push(el("tr", null, [
+        tdTitle(e.server, "font-medium"),
+        td(engineLabel(e.kind || e.server_type)),
+        stCell,
+        td(isNum(e.running) || isNum(e.waiting) ? `${fmtInt(e.running)} / ${fmtInt(e.waiting)}` : DASH, "tabular-nums"),
+        td(fmtPct(e.kv_cache_pct, 0), "tabular-nums"),
+        td(fmt(e.gen_tok_s, 1), "tabular-nums"),
+        tdTitle(k8s, "text-caption"),
+      ]));
+      eRows.push(...rayAppRows(e.ray_apps, 7));
+    }
+    replaceRows($("obsEnginesBody"), eRows.length ? eRows : [emptyRow(7, "No model servers configured.")]);
+
+    // Docker
+    const dErr = $("obsDockerErrors");
+    const errs = (d.docker_errors || []).map((x) => `${x.host}: ${x.error}`);
+    dErr.textContent = errs.length ? "Docker discovery: " + errs.join(" · ") : "";
+    dErr.classList.toggle("hidden", !errs.length);
+    const cRows = (d.containers || []).map((c) => {
+      const state = c.health ? `${c.state} · ${c.health}` : c.state;
+      const stCell = el("td", { cls: "px-3 py-2" }, [badge(state || "unknown", toneOf(c.health === "unhealthy" ? "UNHEALTHY" : c.state))]);
+      if (c.oom_killed) stCell.appendChild(badge("OOMKilled", "down"));
+      if (isNum(c.exit_code) && c.exit_code !== 0 && c.state !== "running") stCell.title = "exit code " + c.exit_code;
+      const gpus = c.gpus ? (c.gpus.all ? "all" : (c.gpus.device_ids && c.gpus.device_ids.length ? c.gpus.device_ids.join(",") : (c.gpus.count ?? c.gpus.nvidia_visible_devices ?? "yes"))) : DASH;
+      return el("tr", null, [
+        tdTitle(c.host), tdTitle(c.name, "font-mono text-xs"), td(engineLabel(c.engine)),
+        tdTitle(c.model, "font-mono text-xs"),
+        tdTitle((c.image || "") + (c.image_tag ? ":" + c.image_tag : ""), "text-caption max-w-60 truncate"),
+        stCell, td(fmtInt(c.restart_count), "tabular-nums"), td(String(gpus)),
+        tdTitle(c.compose_project ? `${c.compose_project}/${c.compose_service || ""}` : DASH, "text-caption"),
+      ]);
+    });
+    replaceRows($("obsContainersBody"), cRows.length ? cRows : [emptyRow(9, "No Docker inference containers reported (enable Docker discovery on the GPU agent).")]);
+
+    // Kubernetes clusters + workloads
+    $("obsK8sClusters").replaceChildren(...(d.clusters || []).map((c) => {
+      const b = badge(`${c.name}: ${c.status}${c.stale_since ? " (stale)" : ""}`, toneOf(c.status));
+      const tip = [c.error, ...(c.warnings || []), c.crds && c.crds.length ? "CRDs: " + c.crds.join(", ") : ""].filter(Boolean);
+      if (tip.length) b.title = tip.join("\n");
+      return b;
+    }));
+    const kRows = [];
+    for (const c of d.clusters || []) {
+      for (const w of c.workloads || []) {
+        const m = w.metrics || {};
+        const stCell = el("td", { cls: "px-3 py-2" }, [badge(w.status, toneOf(w.status))]);
+        const tip = [...(w.problems || []), w.status_message, w.metrics_error && "metrics: " + w.metrics_error].filter(Boolean);
+        if (tip.length) stCell.title = tip.join("\n");
+        const restarts = `${fmtInt(w.restarts)}${w.restarts_delta ? " (+" + w.restarts_delta + ")" : ""}`;
+        kRows.push(el("tr", null, [
+          tdTitle(`${c.name} / ${w.namespace}`, "text-caption"),
+          tdTitle(`${w.kind}/${w.name}`, "font-mono text-xs"),
+          tdTitle(`${engineLabel(w.engine)}${w.model ? " · " + w.model : ""}`, "text-caption"),
+          td(`${fmtInt(w.replicas_ready)} / ${w.replicas_desired ?? DASH}`, "tabular-nums"),
+          td(restarts, "tabular-nums" + (w.restarts_delta ? " text-warn" : "")),
+          td(fmtInt(w.gpus_requested), "tabular-nums"),
+          stCell,
+          td(isNum(m.running) || isNum(m.waiting) ? `${fmtInt(m.running)} / ${fmtInt(m.waiting)}` : DASH, "tabular-nums"),
+          td(isNum(m.gen_tok_s) || isNum(m.kv_cache_pct) ? `${fmt(m.gen_tok_s, 1)} · ${fmtPct(m.kv_cache_pct, 0)}` : DASH, "tabular-nums"),
+        ]));
+        kRows.push(...rayAppRows(w.ray_apps, 9));
+      }
+    }
+    replaceRows($("obsK8sBody"), kRows.length ? kRows : [emptyRow(9, (d.clusters || []).length ? "No inference workloads found." : "No Kubernetes clusters registered.")]);
+  }
+
+  async function loadK8sClusters() {
+    try {
+      const res = await fetch("/admin/observability/k8s-clusters", { credentials: "include", cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      state.k8sClusters = await res.json();
+      state.k8sLoaded = true;
+      renderK8sList();
+    } catch (e) {
+      showToast("Kubernetes", "Could not load clusters", "error");
+    }
+  }
+
+  function renderK8sList() {
+    const list = $("obsK8sList");
+    if (!list) return;
+    const btnCls = "min-h-touch min-w-touch md:min-h-0 md:min-w-0 p-2 rounded-lg border border-hairline bg-surface-inset text-ink hover:bg-hairline transition-all";
+    const items = (state.k8sClusters || []).map((c) => {
+      const label = el("div", { cls: "min-w-0 flex-1" }, [
+        el("p", { cls: "font-medium text-ink break-all", text: c.name }),
+        el("p", { cls: "text-caption text-ink-muted break-all",
+          text: `${c.api_url}${c.namespaces && c.namespaces.length ? " · ns: " + c.namespaces.join(", ") : " · all namespaces"}${c.enabled ? "" : " · disabled"}${c.verify_tls ? "" : " · TLS not verified"}` }),
+      ]);
+      const icon = (name) => el("i", { cls: "w-4 h-4", attrs: { "data-lucide": name, "aria-hidden": "true" } });
+      const actions = el("div", { cls: "flex shrink-0 gap-2" }, [
+        el("button", { cls: btnCls, attrs: { type: "button", title: "Test connection", "aria-label": "Test cluster " + c.name }, data: { action: "k8s-test", name: c.name } }, [icon("plug-zap")]),
+        el("button", { cls: btnCls, attrs: { type: "button", title: "Edit cluster", "aria-label": "Edit cluster " + c.name }, data: { action: "k8s-edit", name: c.name } }, [icon("edit-3")]),
+        el("button", { cls: "min-h-touch min-w-touch md:min-h-0 md:min-w-0 p-2 rounded-lg border border-down/25 bg-down/10 text-down hover:bg-accent-2 hover:text-accent-2-ink transition-all", attrs: { type: "button", title: "Delete cluster", "aria-label": "Delete cluster " + c.name }, data: { action: "k8s-delete", name: c.name } }, [icon("trash-2")]),
+      ]);
+      return el("li", { cls: "flex items-start gap-3 py-2" }, [label, actions]);
+    });
+    if (!items.length) items.push(el("li", { cls: "py-2 text-ink-muted", text: "No clusters yet." }));
+    list.replaceChildren(...items);
+    if (window.lucide && typeof window.lucide.createIcons === "function") window.lucide.createIcons();
+  }
+
+  function k8sFormReset() {
+    const f = $("obsK8sForm");
+    if (!f) return;
+    f.reset();
+    f.elements.original_name.value = "";
+    f.elements.name.disabled = false;
+  }
+
+  function k8sFormFill(name) {
+    const c = (state.k8sClusters || []).find((x) => x.name === name);
+    const f = $("obsK8sForm");
+    if (!c || !f) return;
+    f.elements.original_name.value = c.name;
+    f.elements.name.value = c.name;
+    f.elements.name.disabled = true;
+    f.elements.api_url.value = c.api_url;
+    f.elements.token.value = "";
+    f.elements.ca_cert.value = "";
+    f.elements.ca_cert.placeholder = c.has_ca_cert ? "stored — paste to replace" : "-----BEGIN CERTIFICATE-----";
+    f.elements.namespaces.value = (c.namespaces || []).join(", ");
+    f.elements.verify_tls.checked = !!c.verify_tls;
+    f.elements.scrape_metrics.checked = !!c.scrape_metrics;
+    f.elements.enabled.checked = !!c.enabled;
+    f.elements.api_url.focus();
+  }
+
+  async function onK8sSubmit(e) {
+    e.preventDefault();
+    const f = e.currentTarget;
+    const original = f.elements.original_name.value;
+    const body = {
+      api_url: f.elements.api_url.value.trim(),
+      namespaces: f.elements.namespaces.value.split(",").map((s) => s.trim()).filter(Boolean),
+      verify_tls: f.elements.verify_tls.checked,
+      scrape_metrics: f.elements.scrape_metrics.checked,
+      enabled: f.elements.enabled.checked,
+    };
+    const token = f.elements.token.value.trim();
+    if (token) body.token = token;
+    const ca = f.elements.ca_cert.value.trim();
+    if (ca) body.ca_cert = ca;
+    if (!original) body.name = f.elements.name.value.trim();
+    const url = original ? "/admin/observability/k8s-clusters/" + encodeURIComponent(original) : "/admin/observability/k8s-clusters";
+    try {
+      const res = await fetchWithCsrf(url, {
+        method: original ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(window.formatErrorMessage ? window.formatErrorMessage(err, "Save failed") : "Save failed");
+      }
+      showToast("Kubernetes", "Saved");
+      k8sFormReset();
+      await loadK8sClusters();
+    } catch (err) {
+      showToast("Kubernetes", String(err.message || err), "error");
+    }
+  }
+
+  async function testK8sCluster(name) {
+    try {
+      const res = await fetchWithCsrf("/admin/observability/k8s-clusters/" + encodeURIComponent(name) + "/test", { method: "POST" });
+      const out = await res.json().catch(() => ({}));
+      if (out.ok) {
+        showToast("Kubernetes", out.message || "Connected");
+        pollOnce();
+      } else {
+        showToast("Kubernetes", `${name}: ${out.error || "HTTP " + res.status}`, "error");
+      }
+    } catch (err) {
+      showToast("Kubernetes", String(err.message || err), "error");
+    }
+  }
+
+  async function deleteK8sCluster(name) {
+    const ok = await showConfirm("Delete cluster", `Stop tracking Kubernetes cluster '${name}'? Nothing in the cluster is changed.`);
+    if (!ok) return;
+    try {
+      const res = await fetchWithCsrf("/admin/observability/k8s-clusters/" + encodeURIComponent(name), { method: "DELETE" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      showToast("Kubernetes", "Deleted");
+      await loadK8sClusters();
+      pollOnce();
+    } catch (err) {
+      showToast("Kubernetes", String(err.message || err), "error");
+    }
+  }
+
   // ── Gateway tab ─────────────────────────────────────────────────────
   function renderGateway(p) {
     const pr = p.process || {};
@@ -2415,6 +2682,10 @@
       case "link-modal-close": closeLinkModal(); break;
       case "host-delete": deleteHost(btn.dataset.name); break;
       case "node-reset": nodeFormReset(); break;
+      case "k8s-reset": k8sFormReset(); break;
+      case "k8s-edit": k8sFormFill(btn.dataset.name); break;
+      case "k8s-test": testK8sCluster(btn.dataset.name); break;
+      case "k8s-delete": deleteK8sCluster(btn.dataset.name); break;
       case "node-edit": nodeFormFill(btn.dataset.name); break;
       case "node-delete": deleteNodeHost(btn.dataset.name); break;
       default: break;
@@ -2435,6 +2706,8 @@
   if (hostForm) hostForm.addEventListener("submit", onHostSubmit);
   const nodeForm = $("obsNodeForm");
   if (nodeForm) nodeForm.addEventListener("submit", onNodeSubmit);
+  const k8sForm = $("obsK8sForm");
+  if (k8sForm) k8sForm.addEventListener("submit", onK8sSubmit);
   const linkForm = $("obsLinkForm");
   if (linkForm) linkForm.addEventListener("submit", onLinkSubmit);
   const alertRuleForm = $("obsAlertRuleForm");

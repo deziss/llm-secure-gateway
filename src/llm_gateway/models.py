@@ -48,10 +48,29 @@ class EncryptedString(TypeDecorator):
         return value
 
 
+_BACKEND_TYPE_ALIASES = {
+    "rayserve": "ray-serve", "ray": "ray-serve", "rayservellm": "ray-serve",
+    "textgenerationinference": "tgi", "huggingfacetgi": "tgi",
+    "tritonserver": "triton", "tensorrt": "triton", "tensorrtllm": "triton", "trtllm": "triton",
+    "trtllmserve": "triton", "nvidianim": "nim", "xorbits": "xinference",
+}
+
+
 class BackendType(str, Enum):
     OLLAMA = "ollama"
     VLLM = "vllm"
     LLAMACPP = "llamacpp"
+    # Self-hosted inference engines beyond the original three. All speak the OpenAI
+    # API for routing; they differ in how the observability poller reads their metrics.
+    RAY_SERVE = "ray-serve"
+    SGLANG = "sglang"
+    TGI = "tgi"
+    TRITON = "triton"          # NVIDIA Triton / TensorRT-LLM (trtllm-serve)
+    LMDEPLOY = "lmdeploy"
+    NIM = "nim"
+    XINFERENCE = "xinference"
+    LOCALAI = "localai"
+    KSERVE = "kserve"
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
     GOOGLE = "google"
@@ -64,6 +83,9 @@ class BackendType(str, Enum):
             val_clean = value.lower().replace(".", "").replace("_", "").replace("-", "")
             if val_clean in ("llamacpp", "llama"):
                 return cls.LLAMACPP
+            alias = _BACKEND_TYPE_ALIASES.get(val_clean)
+            if alias:
+                return cls(alias)
         return super()._missing_(value)
 
 class ModelServer(SQLModel, table=True):
@@ -100,6 +122,8 @@ class ModelServer(SQLModel, table=True):
     weight: int = Field(default=100, description="Load balancing weight (higher = more traffic)")
     gpu_host: Optional[str] = Field(default=None, description="Name of the gpu_host row whose GPUs back this server (null = none)")
     gpu_indices: Optional[List[int]] = Field(default=None, sa_column=Column(JSON), description="Pinned GPU indices on gpu_host (null = attribute automatically)")
+    metrics_url: Optional[str] = Field(default=None, description="Prometheus endpoint when it is not <server root>/metrics (Ray metrics export port, Triton :8002)")
+    dashboard_url: Optional[str] = Field(default=None, description="Ray dashboard URL, read for Serve application/deployment status")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
 
@@ -483,6 +507,29 @@ class AlertIncident(SQLModel, table=True):
     detail: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False, server_default="{}"))
     notified_count: int = Field(default=0)
     last_notified_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+
+
+class K8sCluster(SQLModel, table=True):
+    """A Kubernetes cluster whose inference workloads the gateway watches (read-only).
+
+    ``api_url`` is the API server (https://host:6443) or the literal ``in-cluster`` to use the
+    pod's mounted service account. The gateway never creates or changes anything in the cluster.
+    """
+    __tablename__ = "k8s_cluster"
+
+    name: str = Field(primary_key=True, index=True, max_length=64, description="Unique cluster name")
+    api_url: str = Field(max_length=255, description="API server URL, or 'in-cluster'")
+    token: Optional[str] = Field(default=None, sa_column=Column(EncryptedString(), nullable=True),
+                                 description="Bearer token of a read-only service account (encrypted at rest)")
+    ca_cert: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True),
+                                   description="PEM CA bundle for the API server")
+    verify_tls: bool = Field(default=True)
+    namespaces: List[str] = Field(default_factory=list, sa_column=Column(JSON),
+                                  description="Namespaces to watch (empty = every namespace RBAC allows)")
+    scrape_metrics: bool = Field(default=True, description="Read engine /metrics through the API-server pod proxy")
+    enabled: bool = Field(default=True)
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+    updated_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
 
 
 class NodeHost(SQLModel, table=True):

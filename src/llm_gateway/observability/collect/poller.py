@@ -135,6 +135,8 @@ async def _read_config() -> tuple[list[dict], list[dict], dict[str, list[str]], 
                 "models": list(s.models or []),
                 "gpu_host": s.gpu_host,
                 "gpu_indices": list(s.gpu_indices) if s.gpu_indices is not None else None,
+                "metrics_url": getattr(s, "metrics_url", None),
+                "dashboard_url": getattr(s, "dashboard_url", None),
             }
             for s in servers
         ]
@@ -188,7 +190,9 @@ async def _fetch_host(client: httpx.AsyncClient, host: dict, token: str | None) 
         return {"status": "ok", "error": None, "gpus": gpus,
                 "engines": payload.get("engines") or [],
                 "engines_error": payload.get("engines_error"),
-                "port_access": payload.get("port_access")}
+                "port_access": payload.get("port_access"),
+                # Docker-deployed inference containers (agent 1.2+, opt-in on the agent).
+                "containers": payload.get("containers")}
     if src in gpu_mod.PARSERS:
         try:
             r = await client.get(_metrics_url(host["url"]))
@@ -245,6 +249,8 @@ def _carry(base: dict, prev: dict, status: str, error: str | None, kind: str) ->
             out["engines_error"] = prev.get("engines_error")
         if prev.get("port_access"):
             out["port_access"] = prev["port_access"]
+        if prev.get("containers"):
+            out["containers"] = prev["containers"]
     elif kind == "node":
         if prev:
             out = {**prev, **out}

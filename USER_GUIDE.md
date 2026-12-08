@@ -50,7 +50,10 @@ The gateway relies on three core entities to secure and route traffic: **Backend
 
 ### Backends
 
-A Backend is an upstream LLM provider (e.g., a local Ollama instance, vLLM, llama.cpp server, or an external provider like OpenAI/Anthropic).
+A Backend (model server) is an upstream LLM provider (e.g., a local Ollama instance, vLLM, llama.cpp, Ray Serve, SGLang, TGI, Triton / TensorRT-LLM, LMDeploy, NVIDIA NIM, KServe, Xinference, LocalAI, or an external provider like OpenAI/Anthropic).
+
+- Pick the engine as the **server type**: it decides where the observability poller reads metrics. For Ray Serve set **Metrics URL** (Ray metrics export port) and/or **Ray dashboard URL** under *Engine metrics*. See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md#inference-engines-docker-and-kubernetes-deployments).
+- Models deployed on Kubernetes or in Docker are tracked on **Observability → Deployments**.
 
 - You must create a backend to tell the gateway where to route traffic.
 - Backends define **allowed endpoints** (whitelist) and supported **models**.

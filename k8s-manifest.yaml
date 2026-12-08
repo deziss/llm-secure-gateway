@@ -39,7 +39,7 @@ spec:
         # Pin a release: `latest` makes rollouts non-reproducible and rollbacks
         # impossible. Tag with `kubectl set image deployment/llm-gateway
         # gateway=ghcr.io/deziss/llm-secure-gateway:<version>`.
-        image: ghcr.io/deziss/llm-secure-gateway:1.1.0
+        image: ghcr.io/deziss/llm-secure-gateway:1.2.0
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 8000

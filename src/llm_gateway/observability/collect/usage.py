@@ -19,7 +19,7 @@ from typing import Any, Optional
 _TRUTHY = {"1", "true", "yes", "on", "enabled"}
 
 #: Backends whose OpenAI-compatible streams omit usage unless asked.
-_FORCE_USAGE_TYPES = {"vllm", "llamacpp"}
+_FORCE_USAGE_TYPES = {"vllm", "llamacpp", "sglang", "ray-serve", "lmdeploy"}
 
 
 @dataclass

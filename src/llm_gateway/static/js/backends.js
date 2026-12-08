@@ -121,7 +121,12 @@ $(document).ready(function () {
       models: [],
       allowed_endpoints: ["*"],
       normalize_thinking: !!this.querySelector('input[name="normalize_thinking"]')?.checked,
+      translation_mode: rawData.translation_mode || "none",
     };
+    const metricsUrl = (rawData.metrics_url || "").trim();
+    if (metricsUrl) payload.metrics_url = metricsUrl;
+    const dashboardUrl = (rawData.dashboard_url || "").trim();
+    if (dashboardUrl) payload.dashboard_url = dashboardUrl;
 
     const apiKey = (rawData.api_key || "").trim();
     if (apiKey) {
@@ -182,6 +187,9 @@ $(document).ready(function () {
       base_url: baseUrl,
       translation_mode: data.translation_mode || "none",
       normalize_thinking: !!this.querySelector('input[name="normalize_thinking"]')?.checked,
+      // Empty clears the override (server falls back to <server>/metrics).
+      metrics_url: (data.metrics_url || "").trim() || null,
+      dashboard_url: (data.dashboard_url || "").trim() || null,
     };
 
     const apiKey = (data.api_key || "").trim();
@@ -271,6 +279,13 @@ function openEditModal(name) {
 
   const normEl = document.getElementById("editNormalizeThinking");
   if (normEl) normEl.checked = !!data.normalize_thinking;
+
+  const metricsEl = document.getElementById("editMetricsUrl");
+  if (metricsEl) metricsEl.value = data.metrics_url || "";
+  const dashEl = document.getElementById("editDashboardUrl");
+  if (dashEl) dashEl.value = data.dashboard_url || "";
+  const engineBox = document.getElementById("editEngineMetrics");
+  if (engineBox) engineBox.open = !!(data.metrics_url || data.dashboard_url);
 
   const modal = document.getElementById("editModal");
   if (modal) {

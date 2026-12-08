@@ -395,3 +395,81 @@ def test_discover_reports_deploy_flags_for_vllm_only():
     ollama, _ = discovery({10: (["ollama", "serve", "--enable-prefix-caching"], 1, [11434])},
                           bodies={OLLAMA_URL + "/api/tags": TAGS_BODY}).discover()
     assert ollama[0]["kind"] == "ollama" and ollama[0]["deploy_flags"] is None
+
+
+# ----------------------------------------------------- new engines (lmdeploy, xinference, ...) ----
+@pytest.mark.parametrize("argv,expected", [
+    (["lmdeploy", "serve", "api_server", "/models/qwen"], (None, "lmdeploy")),
+    (["python", "-m", "lmdeploy.serve.openai.api_server", "x"], (None, "lmdeploy")),
+    (["/usr/bin/lmdeploy", "serve", "api_server", "m"], (None, "lmdeploy")),
+    (["xinference-local", "-H", "0.0.0.0"], (None, "xinference")),
+    (["xinference-supervisor", "-p", "9997"], (None, "xinference")),
+    (["xinference-worker", "-e", "http://x"], (None, "xinference")),
+    (["local-ai", "run", "--models-path", "/models"], (None, "localai")),
+    (["/usr/bin/localai", "--address", ":8080"], (None, "localai")),
+    (["/opt/tritonserver/bin/tritonserver", "--model-repository=/models"], (None, "triton")),
+    (["trtllm-serve", "x"], (None, "trtllm")),  # TRTLLM keeps its own rule, not triton's
+    # Ray Serve: runtime ray, kind ray (the existing RAY behaviour), no new kind
+    (["serve", "run", "app:graph"], ("ray", "ray")),
+    (["serve", "deploy", "config.yaml"], ("ray", "ray")),
+    (["ray::ServeController"], ("ray", "ray")),
+    (["ray::ProxyActor"], ("ray", "ray")),
+    (["ray::HTTPProxyActor"], ("ray", "ray")),
+    (["ray::ServeReplica:app:VLLMDeployment"], ("ray", "vllm")),
+    # a bare "serve" argument is not a Ray Serve command line
+    (["myapp", "serve", "--port", "8080"], (None, None)),
+])
+def test_new_engine_rules_and_ray_serve_names(argv, expected):
+    assert classify_proc(argv) == expected
+
+
+def test_kinds_and_metrics_paths_cover_the_new_engines():
+    for kind in (engines.LMDEPLOY, engines.XINFERENCE, engines.LOCALAI, engines.TRITON):
+        assert kind in engines.KINDS
+        assert engines._METRICS_PATH[kind] == "/metrics"
+
+
+def test_port_table_fixes_lmdeploy_and_sglang_defaults():
+    assert engines._PORT_KINDS[23333] == engines.LMDEPLOY  # lmdeploy api_server, not sglang
+    assert engines._PORT_KINDS[30000] == engines.SGLANG    # sglang's documented default
+    assert engines._PORT_KINDS[9997] == engines.XINFERENCE
+    assert engines._PORT_KINDS[8002] == engines.TRITON     # triton metrics
+
+
+def test_bare_triton_metrics_listener_never_becomes_an_engine():
+    """8002 is a metrics port, not an API: with no tritonserver process and no model list it stays hidden."""
+    found, _ = discovery({60: (["sleep", "100"], 1, [8002])}).discover()
+    assert found == []
+
+
+def test_lmdeploy_serve_is_lmdeploy_and_reports_its_api_models():
+    """`lmdeploy serve api_server` carries the bare token api_server, which vLLM also claims;
+    the LMDeploy rule must win and the models come from its /v1/models."""
+    url = "http://127.0.0.1:23333"
+    d = discovery({70: (["lmdeploy", "serve", "api_server", "/models/qwen"], 1, [23333])},
+                  bodies={url + "/v1/models": OPENAI_BODY})
+    found, _ = d.discover()
+    assert found[0]["kind"] == "lmdeploy" and found[0]["name"] == "lmdeploy-23333"
+    assert found[0]["models"] == ["qwen3-30b-fp8", "alias-one"] and found[0]["model_source"] == "api"
+
+
+def test_xinference_port_is_probed_as_openai_compatible_models():
+    """A bare listener on 9997 is only an engine when it names its models (require_api)."""
+    url = "http://127.0.0.1:9997"
+    found, _ = discovery({}, bodies={url + "/v1/models": OPENAI_BODY}).discover()
+    assert [e["kind"] for e in found] == [engines.XINFERENCE] and found[0]["model_source"] == "api"
+    silent, _ = discovery({}).discover()
+    assert silent == []
+
+
+def test_ray_serve_proxy_models_come_from_the_serve_v1_models_endpoint():
+    """Ray Serve actors are attributed to the models their proxy advertises on /v1/models."""
+    d = discovery({50: (["serve", "run", "app:graph"], 1, [8000]),
+                   51: (["ray::ServeController"], 50, []),
+                   52: (["ray::ProxyActor"], 50, [])},
+                  bodies={"http://127.0.0.1:8000/v1/models": OPENAI_BODY})
+    found, _ = d.discover()
+    assert len(found) == 1
+    assert found[0]["kind"] == "ray" and found[0]["runtime"] == "ray"
+    assert found[0]["pids"] == [50, 51, 52]
+    assert found[0]["models"] == ["qwen3-30b-fp8", "alias-one"] and found[0]["model_source"] == "api"

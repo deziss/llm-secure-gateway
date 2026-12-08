@@ -21,6 +21,30 @@ def openai_models_url(base_url: str) -> str:
     base = base_url.rstrip("/")
     return f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
 
+# Types whose model list is the OpenAI ``GET /v1/models`` shape.
+OPENAI_MODEL_LIST_TYPES = frozenset({
+    BackendType.VLLM, BackendType.OPENAI, BackendType.GROQ, BackendType.CUSTOM,
+    BackendType.RAY_SERVE, BackendType.SGLANG, BackendType.TGI, BackendType.TRITON,
+    BackendType.LMDEPLOY, BackendType.NIM, BackendType.XINFERENCE, BackendType.LOCALAI,
+    BackendType.KSERVE,
+})
+
+
+async def _triton_repository_models(client: httpx.AsyncClient, base_url: str, headers: dict) -> List[str]:
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    try:
+        response = await client.post(f"{base}/v2/repository/index", headers=headers,
+                                      json={"ready": True}, timeout=10.0)
+        response.raise_for_status()
+        rows = response.json()
+        return [r["name"] for r in rows if isinstance(r, dict) and r.get("name")]
+    except Exception as e:
+        logger.error(f"Failed to fetch models from Triton backend at {base_url}: {e}")
+        return []
+
+
 async def fetch_models_from_backend(client: httpx.AsyncClient, base_url: str, backend_type: BackendType, api_key: Optional[str] = None) -> List[str]:
     """Fetch the list of available models from a specific backend."""
     headers = {}
@@ -39,7 +63,7 @@ async def fetch_models_from_backend(client: httpx.AsyncClient, base_url: str, ba
             logger.error(f"Failed to fetch models from Ollama backend at {base_url}: {e}")
             return []
             
-    elif backend_type in [BackendType.VLLM, BackendType.OPENAI, BackendType.GROQ, BackendType.CUSTOM]:
+    elif backend_type in OPENAI_MODEL_LIST_TYPES:
         url = openai_models_url(base_url)
         try:
             response = await client.get(url, headers=headers, timeout=10.0)
@@ -47,6 +71,10 @@ async def fetch_models_from_backend(client: httpx.AsyncClient, base_url: str, ba
             data = response.json()
             return [model["id"] for model in data.get("data", [])]
         except Exception as e:
+            if backend_type == BackendType.TRITON:
+                # Triton's native server has no /v1/models (only its OpenAI frontend does);
+                # its model repository index lists what is loaded.
+                return await _triton_repository_models(client, base_url, headers)
             logger.error(f"Failed to fetch models from standard backend at {base_url}: {e}")
             return []
 

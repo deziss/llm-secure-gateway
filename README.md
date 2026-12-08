@@ -19,7 +19,7 @@
 
 **LLM Secure Gateway** is an enterprise-grade, multi-tenant AI reverse proxy and governance layer for local and cloud Large Language Models. It provides virtualized API key management, granular role-based access control (RBAC), intelligent cross-provider failover, PII sanitization, and full-stack observability with OpenTelemetry and Arize Phoenix.
 
-Supports **Ollama**, **vLLM**, **llama.cpp**, **OpenAI**, **Anthropic Claude**, **Google Gemini**, **Groq**, and custom OpenAI-compatible backends.
+Supports **Ollama**, **vLLM**, **llama.cpp**, **Ray Serve**, **SGLang**, **TGI**, **Triton / TensorRT-LLM**, **LMDeploy**, **NVIDIA NIM**, **KServe**, **Xinference**, **LocalAI**, **OpenAI**, **Anthropic Claude**, **Google Gemini**, **Groq**, and custom OpenAI-compatible backends — each self-hosted engine with its own metrics scraper.
 
 ---
 
@@ -93,6 +93,7 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 
 ### 📊 Full-Stack Observability & Governance
 - **Historical Telemetry Aggregation Engine**: Multi-scale timeseries querying across 1s (Live), 1m, 1h, 6h, 12h, and 24h horizons with dynamic bucket downsampling, model deep-dive modal (Traffic, Latency TTFT/ITL, Token Throughput, Memory & KV Cache), and at-least-once PostgreSQL rollup persistence — a failed DB flush retries on the next tick instead of losing the minute.
+- **Deployment Tracking (Ray Serve, Docker, Kubernetes)**: Ray Serve application/deployment health and per-deployment rates; inference containers found by the GPU agent in Docker; read-only tracking of models on Kubernetes (KServe, KubeRay RayService, NIM, LeaderWorkerSet, plain engine pods) with replicas, restarts, OOM kills and engine metrics through the pod proxy — all on one Deployments tab with alerts. See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md#inference-engines-docker-and-kubernetes-deployments).
 - **Engine-Aware Efficiency Tracking**: prefix-cache hit ratio and speculative-decoding acceptance scraped from each vLLM/vLLM-production-stack engine's own counters (live and historical), cross-checked against what the engine was *launched* with via the GPU agent's `deploy_flags` — so "no counters" distinguishes disabled-at-launch from version skew. Works across vLLM, Ollama, llama.cpp and Ray-served engines with per-engine attribution.
 - **Arize Phoenix Multi-Tenant Project Isolation**: OpenInference-compliant distributed tracing with decoupled root spans (`gateway-{tenant}-{provider}`) for both OpenAI and native Anthropic `/v1/messages`.
 - **Prometheus & Metrics**: Native `/metrics` endpoint tracking request latency, token throughput, cache hits, error rates, and active connections.

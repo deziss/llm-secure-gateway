@@ -32,6 +32,8 @@
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">GPUs</button>
     <button type="button" role="tab" id="tab-infra" aria-controls="panel-infra" aria-selected="false" data-action="tab" data-tab="infra"
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Infrastructure</button>
+    <button type="button" role="tab" id="tab-deployments" aria-controls="panel-deployments" aria-selected="false" data-action="tab" data-tab="deployments"
+            class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Deployments</button>
     <button type="button" role="tab" id="tab-gateway" aria-controls="panel-gateway" aria-selected="false" data-action="tab" data-tab="gateway"
             class="min-h-9 px-4 py-2 text-sm font-medium text-ink-muted">Gateway</button>
     <button type="button" role="tab" id="tab-traces" aria-controls="panel-traces" aria-selected="false" data-action="tab" data-tab="traces"
@@ -231,6 +233,71 @@
         <div class="md:col-span-2 flex gap-2">
           <button type="submit" class="min-h-9 rounded-control bg-accent px-4 py-2 font-medium text-accent-ink">Save node</button>
           <button type="button" data-action="node-reset" class="min-h-9 rounded-control border border-hairline px-4 py-2 font-medium text-ink">Clear</button>
+        </div>
+      </form>
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- ── Deployments (engines, Ray Serve, Docker, Kubernetes) ─────────── -->
+  <section id="panel-deployments" role="tabpanel" aria-labelledby="tab-deployments" data-panel="deployments" class="hidden space-y-6">
+    <div id="obsDeploySummary" class="flex flex-wrap gap-2" aria-live="polite"></div>
+
+    <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest p-4 space-y-3">
+      <h2 class="text-sm font-bold text-ink">Inference engines</h2>
+      <p class="text-caption text-ink-muted">Model servers by detected engine. Ray Serve rows list each application and deployment.</p>
+      <div class="overflow-x-auto"><table class="w-full text-sm"><thead class="text-caption text-ink-muted"><tr><th scope="col" class="px-3 py-2 text-left font-medium">Server</th><th scope="col" class="px-3 py-2 text-left font-medium">Engine</th><th scope="col" class="px-3 py-2 text-left font-medium">Status</th><th scope="col" class="px-3 py-2 text-left font-medium">Running / waiting</th><th scope="col" class="px-3 py-2 text-left font-medium">KV cache</th><th scope="col" class="px-3 py-2 text-left font-medium">Gen tok/s</th><th scope="col" class="px-3 py-2 text-left font-medium">Kubernetes</th></tr></thead><tbody id="obsEnginesBody" class="divide-y divide-hairline text-ink"></tbody></table></div>
+    </div>
+
+    <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest p-4 space-y-3">
+      <h2 class="text-sm font-bold text-ink">Docker containers</h2>
+      <p class="text-caption text-ink-muted">Inference containers found by GPU agents with Docker discovery on (<code>GPU_AGENT_DOCKER</code> and a read-only socket mount).</p>
+      <p id="obsDockerErrors" class="text-caption text-warn hidden"></p>
+      <div class="overflow-x-auto"><table class="w-full text-sm"><thead class="text-caption text-ink-muted"><tr><th scope="col" class="px-3 py-2 text-left font-medium">Host</th><th scope="col" class="px-3 py-2 text-left font-medium">Container</th><th scope="col" class="px-3 py-2 text-left font-medium">Engine</th><th scope="col" class="px-3 py-2 text-left font-medium">Model</th><th scope="col" class="px-3 py-2 text-left font-medium">Image</th><th scope="col" class="px-3 py-2 text-left font-medium">State</th><th scope="col" class="px-3 py-2 text-left font-medium">Restarts</th><th scope="col" class="px-3 py-2 text-left font-medium">GPUs</th><th scope="col" class="px-3 py-2 text-left font-medium">Compose</th></tr></thead><tbody id="obsContainersBody" class="divide-y divide-hairline text-ink"></tbody></table></div>
+    </div>
+
+    <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest p-4 space-y-3">
+      <h2 class="text-sm font-bold text-ink">Kubernetes</h2>
+      <p class="text-caption text-ink-muted">Inference workloads on registered clusters (read-only): KServe, KubeRay RayService, NIM, LeaderWorkerSet and plain engine pods. Engine metrics are read through the API-server pod proxy.</p>
+      <div id="obsK8sClusters" class="flex flex-wrap gap-2"></div>
+      <div class="overflow-x-auto"><table class="w-full text-sm"><thead class="text-caption text-ink-muted"><tr><th scope="col" class="px-3 py-2 text-left font-medium">Cluster / namespace</th><th scope="col" class="px-3 py-2 text-left font-medium">Workload</th><th scope="col" class="px-3 py-2 text-left font-medium">Engine · model</th><th scope="col" class="px-3 py-2 text-left font-medium">Replicas</th><th scope="col" class="px-3 py-2 text-left font-medium">Restarts</th><th scope="col" class="px-3 py-2 text-left font-medium">GPUs</th><th scope="col" class="px-3 py-2 text-left font-medium">Status</th><th scope="col" class="px-3 py-2 text-left font-medium">Running / waiting</th><th scope="col" class="px-3 py-2 text-left font-medium">Tok/s · KV</th></tr></thead><tbody id="obsK8sBody" class="divide-y divide-hairline text-ink"></tbody></table></div>
+    </div>
+
+    {% if is_admin %}
+    <div class="rounded-panel border border-hairline bg-surface-raised shadow-rest p-4 space-y-4">
+      <h2 class="text-sm font-bold text-ink">Kubernetes clusters</h2>
+      <p class="text-caption text-ink-muted">Token of a read-only service account (get/list pods, services, deployments, statefulsets and the inference CRDs; <code>get pods/proxy</code> for engine metrics). See docs/OBSERVABILITY.md for the RBAC manifest. Use <code>in-cluster</code> as the API URL when the gateway itself runs in the cluster.</p>
+      <ul id="obsK8sList" class="divide-y divide-hairline text-sm"></ul>
+      <form id="obsK8sForm" class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm" autocomplete="off">
+        <input type="hidden" name="original_name" value="" />
+        <label class="block">
+          <span class="block text-caption font-medium text-ink-muted mb-1">Name</span>
+          <input type="text" name="name" required maxlength="64" pattern="[A-Za-z0-9._-]{1,64}" class="w-full rounded-control border border-hairline bg-surface-inset px-3 py-2 text-ink" />
+        </label>
+        <label class="block">
+          <span class="block text-caption font-medium text-ink-muted mb-1">API server URL</span>
+          <input type="text" name="api_url" required maxlength="255" placeholder="https://k8s.example:6443 or in-cluster" class="w-full rounded-control border border-hairline bg-surface-inset px-3 py-2 text-ink" />
+        </label>
+        <label class="block md:col-span-2">
+          <span class="block text-caption font-medium text-ink-muted mb-1">Bearer token</span>
+          <input type="password" name="token" autocomplete="new-password" placeholder="leave blank to keep the stored token" class="w-full rounded-control border border-hairline bg-surface-inset px-3 py-2 text-ink" />
+        </label>
+        <label class="block md:col-span-2">
+          <span class="block text-caption font-medium text-ink-muted mb-1">CA certificate (PEM, optional)</span>
+          <textarea name="ca_cert" rows="3" placeholder="-----BEGIN CERTIFICATE-----" class="w-full rounded-control border border-hairline bg-surface-inset px-3 py-2 font-mono text-xs text-ink"></textarea>
+        </label>
+        <label class="block md:col-span-2">
+          <span class="block text-caption font-medium text-ink-muted mb-1">Namespaces (comma-separated; empty = all the token may read)</span>
+          <input type="text" name="namespaces" placeholder="inference, kserve-models" class="w-full rounded-control border border-hairline bg-surface-inset px-3 py-2 text-ink" />
+        </label>
+        <div class="flex flex-wrap items-center gap-4 md:col-span-2 text-ink-muted">
+          <label class="flex items-center gap-2"><input type="checkbox" name="verify_tls" checked class="h-4 w-4" /><span>Verify TLS</span></label>
+          <label class="flex items-center gap-2"><input type="checkbox" name="scrape_metrics" checked class="h-4 w-4" /><span>Read engine metrics (pods/proxy)</span></label>
+          <label class="flex items-center gap-2"><input type="checkbox" name="enabled" checked class="h-4 w-4" /><span>Enabled</span></label>
+        </div>
+        <div class="md:col-span-2 flex gap-2">
+          <button type="submit" class="min-h-9 rounded-control bg-accent px-4 py-2 font-medium text-accent-ink">Save cluster</button>
+          <button type="button" data-action="k8s-reset" class="min-h-9 rounded-control border border-hairline px-4 py-2 font-medium text-ink">Clear</button>
         </div>
       </form>
     </div>

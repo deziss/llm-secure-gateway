@@ -29,10 +29,11 @@ from sqlmodel import select
 
 from ..database import get_session
 from ..licensing.gate import capability, require_gate
-from ..models import GpuHost, ModelServer, ModelTelemetryRollup, NodeHost, SystemSetting, _utcnow
+from ..models import GpuHost, K8sCluster, ModelServer, ModelTelemetryRollup, NodeHost, SystemSetting, _utcnow
 from ..routers.admin import require_admin, require_manager
 from ..services.config_service import _backends_cache, _settings_cache
 from .collect import gpu as gpu_mod
+from .collect import k8s as k8s_mod
 from .collect import poller
 from .collect import servers as servers_mod
 from .collect.groups import OVERRIDES_KEY, group_key, load_overrides, validate_overrides
@@ -364,6 +365,52 @@ async def build_payload(overrides: dict[str, list[str]]) -> dict:
         "gpus": hosts,
         "nodes": snap.get("nodes", []),
         "sinks": _sinks(),
+        "deployments": build_deployments(servers, hosts, k8s_mod.get_snapshot()),
+    }
+
+
+def _public_cluster(c: dict) -> dict:
+    """Cluster refresh result without anything credential-shaped."""
+    return {k: v for k, v in c.items() if k not in ("token", "ca_cert")}
+
+
+def build_deployments(servers: list[dict], hosts: list[dict], clusters: list[dict]) -> dict:
+    """Where models are deployed and whether those deployments are healthy.
+
+    Three sources: model servers scraped directly (engine kind, Ray Serve apps), inference
+    containers the GPU agents found in Docker, and workloads on registered Kubernetes clusters.
+    """
+    links = k8s_mod.link_servers(servers, clusters)
+    engines = []
+    for s in servers:
+        engines.append({
+            "server": s.get("name"),
+            "server_type": s.get("server_type"),
+            "kind": s.get("kind"),
+            "status": s.get("status"),
+            "error": s.get("error"),
+            "running": s.get("running"),
+            "waiting": s.get("waiting"),
+            "kv_cache_pct": s.get("kv_cache_pct"),
+            "gen_tok_s": s.get("gen_tok_s"),
+            "ray_apps": s.get("ray_apps"),
+            "ray_dashboard_error": s.get("ray_dashboard_error"),
+            "ray_metrics_error": s.get("ray_metrics_error"),
+            "k8s": links.get(s.get("name") or ""),
+            "fetched_at": s.get("fetched_at"),
+        })
+    containers = []
+    for h in hosts:
+        block = h.get("containers") or {}
+        for c in (block.get("items") or []) if isinstance(block, dict) else []:
+            containers.append({**c, "host": h.get("name")})
+    docker_errors = [{"host": h.get("name"), "error": (h.get("containers") or {}).get("error")}
+                     for h in hosts if isinstance(h.get("containers"), dict) and (h.get("containers") or {}).get("error")]
+    return {
+        "engines": engines,
+        "containers": containers,
+        "docker_errors": docker_errors,
+        "clusters": [_public_cluster(c) for c in clusters],
     }
 
 
@@ -1062,6 +1109,157 @@ async def delete_node_host(name: str, session: AsyncSession = Depends(get_sessio
     await session.commit()
     poller._nodes.pop(name, None)
     poller._backoff.pop(f"node:{name}", None)
+    return {"deleted": name}
+
+
+# --------------------------------------------------------------------------- #
+# Kubernetes clusters (read-only tracking of models deployed there)
+# --------------------------------------------------------------------------- #
+def _check_api_url(v: str) -> str:
+    v = (v or "").strip().rstrip("/")
+    if v == k8s_mod.IN_CLUSTER:
+        return v
+    return _check_url(v)
+
+
+class K8sClusterIn(BaseModel):
+    name: str = Field(pattern=_NAME_PATTERN)
+    api_url: str
+    token: Optional[str] = None
+    ca_cert: Optional[str] = None
+    verify_tls: bool = True
+    namespaces: List[str] = Field(default_factory=list, max_length=k8s_mod.MAX_NAMESPACES)
+    scrape_metrics: bool = True
+    enabled: bool = True
+
+    @field_validator("api_url")
+    @classmethod
+    def _url(cls, v):
+        return _check_api_url(v)
+
+    @field_validator("namespaces")
+    @classmethod
+    def _ns(cls, v):
+        out = [n.strip() for n in v or [] if n and n.strip()]
+        for n in out:
+            if not re.fullmatch(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", n):
+                raise ValueError(f"invalid namespace name: {n!r}")
+        return out
+
+
+class K8sClusterUpdate(BaseModel):
+    api_url: Optional[str] = None
+    token: Optional[str] = None          # empty string clears; masked value / omitted keeps
+    ca_cert: Optional[str] = None
+    verify_tls: Optional[bool] = None
+    namespaces: Optional[List[str]] = None
+    scrape_metrics: Optional[bool] = None
+    enabled: Optional[bool] = None
+
+    @field_validator("api_url")
+    @classmethod
+    def _url(cls, v):
+        return None if v is None else _check_api_url(v)
+
+    @field_validator("namespaces")
+    @classmethod
+    def _ns(cls, v):
+        return None if v is None else K8sClusterIn._ns(v)
+
+
+def _cluster_out(row: K8sCluster) -> dict:
+    from ..services.secret_crypto import mask_secret
+
+    return {
+        "name": row.name,
+        "api_url": row.api_url,
+        "token": mask_secret(row.token) if row.token else None,
+        "has_ca_cert": bool(row.ca_cert),
+        "verify_tls": bool(row.verify_tls),
+        "namespaces": list(row.namespaces or []),
+        "scrape_metrics": bool(row.scrape_metrics),
+        "enabled": bool(row.enabled),
+        "created_at": (row.created_at.isoformat() + "Z") if row.created_at else None,
+        "updated_at": (row.updated_at.isoformat() + "Z") if row.updated_at else None,
+    }
+
+
+@router.get("/k8s-clusters")
+async def list_k8s_clusters(session: AsyncSession = Depends(get_session), user=Depends(require_manager)) -> list:
+    rows = (await session.execute(select(K8sCluster).order_by(K8sCluster.name))).scalars().all()
+    return [_cluster_out(r) for r in rows]
+
+
+@router.post("/k8s-clusters", status_code=201)
+async def create_k8s_cluster(body: K8sClusterIn, session: AsyncSession = Depends(get_session),
+                             user=Depends(require_admin)) -> dict:
+    if await session.get(K8sCluster, body.name):
+        raise HTTPException(status_code=409, detail="a cluster with this name already exists")
+    now = _utcnow()
+    row = K8sCluster(name=body.name, api_url=body.api_url, token=(body.token or "").strip() or None,
+                     ca_cert=(body.ca_cert or "").strip() or None, verify_tls=body.verify_tls,
+                     namespaces=body.namespaces, scrape_metrics=body.scrape_metrics,
+                     enabled=body.enabled, created_at=now, updated_at=now)
+    session.add(row)
+    await session.commit()
+    return _cluster_out(row)
+
+
+@router.put("/k8s-clusters/{name}")
+async def update_k8s_cluster(name: str, body: K8sClusterUpdate, session: AsyncSession = Depends(get_session),
+                             user=Depends(require_admin)) -> dict:
+    from ..services.secret_crypto import is_masked
+
+    row = await session.get(K8sCluster, name)
+    if row is None:
+        raise HTTPException(status_code=404, detail="cluster not found")
+    updates = body.model_dump(exclude_unset=True)
+    if "token" in updates:
+        tok = (updates.pop("token") or "").strip()
+        if not is_masked(tok):
+            row.token = tok or None
+    if "ca_cert" in updates:
+        row.ca_cert = (updates.pop("ca_cert") or "").strip() or None
+    for field, value in updates.items():
+        if value is not None:
+            setattr(row, field, value)
+    row.updated_at = _utcnow()
+    session.add(row)
+    await session.commit()
+    return _cluster_out(row)
+
+
+@router.post("/k8s-clusters/{name}/test")
+async def test_k8s_cluster(name: str, session: AsyncSession = Depends(get_session),
+                           user=Depends(require_admin)) -> dict:
+    row = await session.get(K8sCluster, name)
+    if row is None:
+        raise HTTPException(status_code=404, detail="cluster not found")
+    cluster = k8s_mod.cluster_dict(row)
+    await session.close()  # no pooled connection held across cluster I/O
+    t0 = time.monotonic()
+    result = await k8s_mod.fetch_cluster({**cluster, "enabled": True}, deadline_s=20.0)
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+    if result.get("status") == "ok":
+        if cluster["enabled"]:
+            k8s_mod._clusters[name] = result
+        wl = result.get("workloads") or []
+        return {"ok": True, "status": "ok", "latency_ms": elapsed_ms, "warnings": result.get("warnings"),
+                "message": f"Connected to {name}: {len(wl)} inference workloads"
+                           f"{' · CRDs: ' + ', '.join(result['crds']) if result.get('crds') else ''} ({elapsed_ms}ms)"}
+    return {"ok": False, "status": result.get("status"), "error": result.get("error") or "cluster probe failed",
+            "warnings": result.get("warnings"), "latency_ms": elapsed_ms}
+
+
+@router.delete("/k8s-clusters/{name}")
+async def delete_k8s_cluster(name: str, session: AsyncSession = Depends(get_session),
+                             user=Depends(require_admin)) -> dict:
+    row = await session.get(K8sCluster, name)
+    if row is None:
+        raise HTTPException(status_code=404, detail="cluster not found")
+    await session.delete(row)
+    await session.commit()
+    k8s_mod.forget(name)
     return {"deleted": name}
 
 

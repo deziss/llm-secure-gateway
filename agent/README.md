@@ -35,6 +35,12 @@ cd agent
 GPU_AGENT_TOKEN=... docker compose up -d --build
 ```
 
+The compose service runs with `network_mode: host`, so it has no `ports:` mapping and listens on
+the host's `GPU_AGENT_PORT` (9835) directly. Engine probes are loopback-only (`127.0.0.1`) and
+read the host's listen ports, which only works in the host network namespace. From the gateway
+container, reach the agent at `http://host.docker.internal:9835` (the gateway services map
+`host-gateway`) or at the host's LAN address.
+
 Bare metal:
 
 ```bash
@@ -62,6 +68,52 @@ curl -X POST https://gateway/admin/observability/gpu-hosts \
 Then bind a model server to the host: `PUT /admin/observability/servers/{name}/gpu` with
 `{"gpu_host": "gpu-a", "gpu_indices": null}`. `gpu_indices` pins specific GPUs. When it is
 null, the gateway attributes GPUs from the processes it sees.
+
+## Engines and containers
+
+Engine discovery classifies processes by command line and reads each server's own model list
+(`/v1/models`, or `/api/tags` for Ollama). Recognised kinds: `vllm`, `sglang`, `tgi`, `trtllm`,
+`lmdeploy`, `xinference`, `localai`, `triton`, `ollama`, `llamacpp`, `ray` (see below),
+`openai-compatible` (a known OpenAI-style port that answers with a model list). Well-known
+listener ports (for example 23333 for LMDeploy, 30000 for SGLang, 9997 for Xinference) are probed
+only when they answer with a model list. A bare Triton metrics listener on 8002 never becomes an
+engine on its own.
+
+**Ray and Ray Serve.** Ray processes keep `runtime: "ray"`. A Serve deployment (`serve run`,
+`serve deploy`, `ray::ServeController`, `ray::ProxyActor`) is reported with the same `ray` kind.
+Its models come from `GET /v1/models` on the Serve proxy port, so a Serve app that exposes no
+OpenAI-style model list reports no models. Triton model names are not read yet.
+
+**Docker-deployed models (opt-in).** `GPU_AGENT_DOCKER=auto|on|off` (default `auto`) enables a
+read-only query of the Docker Engine API over the socket (`/var/run/docker.sock`, or
+`DOCKER_HOST=unix://...`; TCP only for a loopback address). Only `GET` requests are sent. The
+agent lists containers, inspects at most 64 inference containers per refresh, and caches the
+result (about 20 s). `auto` stays silent when no socket exists. `on` reports `socket_absent`.
+The snapshot's `containers` block carries one record per container:
+`id` (12 chars), `name`, `engine`, `image`, `image_tag`, `model`, `state`, `health`,
+`restart_count`, `oom_killed`, `exit_code`, `started_at`, `ports`, `gpus`, `compose_project`,
+`compose_service`, and `host_pid`. Environment values are never copied out. Only `MODEL_ID` (for
+the model name) and `NVIDIA_VISIBLE_DEVICES` (for `gpus`) are read. Command lines are used for
+classification and the model name only.
+
+To enable it, mount the socket in `docker-compose.yml`. The mount is commented out by default:
+
+```yaml
+volumes:
+  - /var/run/docker.sock:/var/run/docker.sock:ro
+```
+
+**Security:** the Docker socket is root-equivalent on the host. The `:ro` flag does not restrict
+the Docker API, so anyone who can reach this agent's container can take over the host through
+that socket. The agent only issues GETs, but the mount itself grants full control. Mount it only
+on hosts where you accept that.
+
+The image runs as uid 10001. The socket is normally `root:docker` with mode 0660, so the container
+needs the host's docker group (`group_add: ["<docker gid>"]`) to connect. Without it the
+`containers` block reports `PermissionError`.
+
+Each GPU process in `gpus[].processes[]` carries `container`, which is `{"id", "name"}` when the
+process or one of its ancestors is a container's init process, and `null` otherwise.
 
 ## Port Access — who hits the model port
 

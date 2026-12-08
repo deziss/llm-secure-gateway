@@ -90,6 +90,13 @@ async def lifespan(app: FastAPI):
         poll_task = asyncio.create_task(poller_loop())
     except ImportError as exc:
         logging.getLogger(__name__).warning("observability poller unavailable: %s", exc)
+    # Kubernetes clusters registered for read-only inference-workload tracking.
+    k8s_task = None
+    try:
+        from .observability.collect.k8s import k8s_loop
+        k8s_task = asyncio.create_task(k8s_loop())
+    except ImportError as exc:
+        logging.getLogger(__name__).warning("k8s workload watcher unavailable: %s", exc)
     # Integrations configured in the admin UI: apply at startup, then follow changes.
     integ_task = None
     try:
@@ -135,7 +142,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         fed_task.cancel()
-        for t in (poll_task, integ_task, ret_task, rot_task, pv_task):
+        for t in (poll_task, k8s_task, integ_task, ret_task, rot_task, pv_task):
             if t is not None:
                 t.cancel()
         # Persist the last in-memory telemetry minutes before the process dies,

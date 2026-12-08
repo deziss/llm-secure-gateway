@@ -27,10 +27,11 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .collect import MIB, AmdCollector, NvidiaCollector
+from . import containers
 from . import portwatch
 from . import workload
 from .engines import VLLM, Discovery, budget_from_env, interval_from_env
-from .procs import Memo, enrich, model_hints, process_identity
+from .procs import Memo, ancestor_pids, enrich, model_hints, process_identity
 
 logger = logging.getLogger("llm_gpu_agent")
 TOKEN_ENV = "GPU_AGENT_TOKEN"
@@ -107,7 +108,8 @@ def attach_workload(port_access: Optional[dict],
 def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector], host: str,
                  lookup=None, proc_root: str = "/proc", engines=None,
                  port_watcher: Optional[portwatch.PortWatcher] = None,
-                 workload_resolver: Optional[workload.WorkloadResolver] = None) -> dict:
+                 workload_resolver: Optional[workload.WorkloadResolver] = None,
+                 docker=None) -> dict:
     """One snapshot. `engines` may be None (disabled), a Discovery, or a list of engine dicts.
 
     Engine discovery is disabled when `engines` is None so that a caller (or a test) asking for
@@ -117,6 +119,7 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
     `port_watcher` samples direct-access hits on model-serving ports. When it is None the
     `port_access` key is omitted entirely (same rule: no unrequested work, no empty noise).
     `workload_resolver`, when given, annotates each watched port with its container/pod/host.
+    `docker` is a containers.DockerDiscovery (or None: the block is reported as disabled).
     """
     gpus: list[dict] = []
     for c in (nvidia, amd):
@@ -130,6 +133,8 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
     if port_access is not None and workload_resolver is not None:
         attach_workload(port_access, resolver=workload_resolver)
     by_pid = _engine_fields(engine_list)
+    containers_block = _containers_snapshot(docker)
+    container_index = containers.host_pid_index(containers_block["items"])
     cache: dict[int, dict] = {}
     for g in gpus:
         procs = []
@@ -147,6 +152,8 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
                 # additive: which engine owns this pid, and every model its argv advertises
                 "engine": by_pid.get(pid),
                 "model_hints": model_hints(_argv_for(pid, lookup, proc_root)),
+                # additive: the Docker container whose init is this pid or an ancestor, if any
+                "container": _container_of(pid, container_index, lookup),
             })
         g["processes"] = procs
     doc = {
@@ -156,10 +163,40 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
         "engines": engine_list,
         "engines_error": engines_error,
         "gpus": gpus,
+        "containers": containers_block,
     }
     if port_access is not None:
         doc["port_access"] = port_access
     return doc
+
+
+def _empty_containers() -> dict:
+    """The `containers` block when discovery is off or has not run: enabled false, no items."""
+    return {"enabled": False, "error": None, "items": []}
+
+
+def _containers_snapshot(docker) -> dict:
+    """The `containers` block from a DockerDiscovery; never raises."""
+    if docker is None:
+        return _empty_containers()
+    try:
+        block = docker.snapshot()
+        return {"enabled": bool(block.get("enabled")), "error": block.get("error"),
+                "items": list(block.get("items") or [])}
+    except Exception as exc:  # a broken container source must not cost us the GPU data
+        logger.warning("container snapshot failed", exc_info=True)
+        return {"enabled": False, "error": type(exc).__name__, "items": []}
+
+
+def _container_of(pid: int, index: dict, lookup) -> Optional[dict]:
+    """{"id", "name"} of the container owning pid (directly or by ancestry), else None."""
+    if not index:
+        return None
+    for ancestor in ancestor_pids(pid, lookup, max_depth=containers.ANCESTOR_DEPTH):
+        hit = index.get(ancestor)
+        if hit:
+            return dict(hit)
+    return None
 
 
 def _empty_port_access() -> dict:
@@ -281,6 +318,7 @@ class AgentState:
         self._lock = threading.Lock()
         self._doc: dict = {"host": host, "agent_version": __version__, "generated_at": None,
                            "engines": [], "engines_error": None, "gpus": [],
+                           "containers": _empty_containers(),
                            "port_access": _empty_port_access()}
         self._last_sample: Optional[float] = None
 
@@ -428,6 +466,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.warning("no GPU backend found; serving an empty GPU list")
 
     engines = Discovery(interval=interval_from_env(), budget_ms=budget_from_env())
+    docker = containers.DockerDiscovery()  # GPU_AGENT_DOCKER=auto|on|off, read-only, opt-in by socket
     # The watcher is opt-in but engine ports are already known, so an empty --watch-ports still
     # watches every detected model port. It samples on the poll path, never on a request path.
     watcher = None
@@ -443,11 +482,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     resolver = workload.get_resolver() if watcher is not None else None
     poller = _Poller(state,
                      lambda: collect_once(nvidia, amd, args.host_label, engines=engines,
-                                          port_watcher=watcher, workload_resolver=resolver),
+                                          port_watcher=watcher, workload_resolver=resolver,
+                                          docker=docker),
                      args.interval)
     poller.state.set(poller.collect())
     poller.start()
     engines.start()  # keeps the engines cache warm off the poll path too
+    docker.start()
 
     srv = make_server(args.host, args.port, state)
     logger.info("llm-gpu-agent %s on %s:%d (host=%s)", __version__, args.host, args.port, args.host_label)
@@ -458,6 +499,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         poller.stop()
         engines.stop()
+        docker.stop()
         srv.server_close()
         if nvidia is not None:
             nvidia.close()

@@ -1,3 +1,45 @@
+## [1.2.0] - 2026-12-08
+
+Release Notes: Ray Serve and every popular inference engine monitored, plus models tracked on Docker and Kubernetes.
+
+### ✨ Added: Ray Serve and every popular inference engine monitored
+
+- **New model-server types** with their own metrics scrapers: Ray Serve / Ray Serve LLM, SGLang,
+  Hugging Face TGI, NVIDIA Triton and TensorRT-LLM, LMDeploy, plus NVIDIA NIM, KServe, Xinference,
+  LocalAI and "Other OpenAI-compatible", which auto-detect the engine behind them from its metric
+  names. Previously only vLLM, llama.cpp and Ollama were monitored; anything else showed
+  `unsupported`.
+- **Ray Serve tracking**: per application and deployment status, healthy/target replicas, ongoing and
+  queued requests, request/error rate and latency from Ray's metrics export (one URL per node) and
+  the Ray dashboard; Ray Serve LLM's embedded vLLM metrics feed the Models tab.
+- Model servers gain optional **Metrics URL** and **Ray dashboard URL** (migration
+  `021_server_metrics_url`).
+### ☸️ Added: models deployed on Kubernetes and Docker tracked
+
+- **Kubernetes**: register clusters (read-only token or `in-cluster`, migration `022_k8s_cluster`).
+  The gateway discovers KServe InferenceServices, KubeRay RayServices, NIMServices,
+  LeaderWorkerSets and engine pods, tracks replicas, restarts, OOM kills, CrashLoopBackOff,
+  unschedulable pods and GPU requests, and reads engine metrics through the API-server pod proxy.
+- **Docker**: the GPU agent (1.2.0) optionally lists inference containers through a read-only
+  Docker socket: engine, model, image, state/health, restarts, OOM, GPUs, compose labels; GPU
+  processes are attributed to their container. Container environments are never read.
+### 📊 Added: Deployments tab, gauges and alerts
+
+- New **Deployments** tab, `llm_k8s_*` / `llm_docker_*` / `llm_ray_serve_*` gauges, and three default
+  alert rules (deployment unhealthy, restarting, OOMKilled).
+- Agent: LMDeploy, Xinference, LocalAI and Triton process detection; Ray Serve controller/proxy
+  recognised.
+
+### 🩹 Fixed: agent engine discovery in Docker, model auto-discovery, server edits
+
+- Port 23333 was mapped to SGLang in agent engine discovery; it is LMDeploy's default (SGLang uses
+  30000).
+- The GPU agent's compose services ran on the bridge network, so its loopback engine probes never
+  reached the host's engines. They now use `network_mode: host`.
+- Auto-discovery of models when a server is registered always failed silently (wrong call
+  signature); models now populate on create.
+- Editing a model server dropped its translation mode and "normalize thinking" settings.
+
 ## [1.1.0] - 2026-12-09
 
 Release Notes: Hardening release — spend authority stops budgets being raced past, a real guardrail bypass on `/direct/*` is closed, Windows Server/11 is a first-class deploy target, disconnect-cancellation is proven end to end, and every published image carries SLSA provenance plus an SBOM.

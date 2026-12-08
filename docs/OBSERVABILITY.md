@@ -336,6 +336,146 @@ When the exporter has no per-process data, the GPUs tab shows
 - To attribute a whole GPU to one server, pin it on the GPUs tab (`gpu_attribution: pinned`). That
   works with any source and needs no agent.
 
+## Inference engines, Docker and Kubernetes deployments
+
+The **Deployments** tab on the observability page shows where every model is deployed and whether
+that deployment is healthy, from three sources: model servers the gateway scrapes directly, inference
+containers that GPU agents find in Docker, and workloads on registered Kubernetes clusters.
+
+### Supported engines
+
+Pick the engine as the model server's **Server type**. All of them are routed as OpenAI-compatible
+servers; the type decides where the poller reads metrics. `custom` (Other OpenAI-compatible), `nim`,
+`kserve`, `xinference` and `localai` detect the engine from the metric names they find, so a NIM
+that wraps vLLM shows vLLM's full metric set.
+
+| Engine | Server type | Metrics source | Turn metrics on |
+|---|---|---|---|
+| vLLM / production-stack router | `vllm` | `<server>/metrics` (`vllm:*`) | on by default |
+| Ray Serve, Ray Serve LLM | `ray-serve` | **Metrics URL** = Ray metrics export port (`ray_serve_*`, `ray_vllm_*`); **Ray dashboard URL** for app/deployment status | `ray start --metrics-export-port=8080` (KubeRay sets a metrics port on every node); Serve LLM engine metrics on by default since Ray 2.51 (`log_engine_metrics`) |
+| SGLang | `sglang` | `/metrics` (`sglang:*`) | `--enable-metrics` |
+| Hugging Face TGI | `tgi` | `/metrics` (`tgi_*`) | on by default |
+| NVIDIA Triton (+ TensorRT-LLM backend) | `triton` | `:8002/metrics` (`nv_inference_*`, `nv_trt_llm_*`) | on by default; set Metrics URL if remapped |
+| TensorRT-LLM `trtllm-serve` | `triton` | `/prometheus/metrics` (`trtllm_*`) | see TensorRT-LLM docs |
+| LMDeploy | `lmdeploy` | `/metrics` (`lmdeploy:*`) | `--enable-metrics` |
+| llama.cpp | `llamacpp` | `/metrics` or `/slots` | `--metrics` |
+| Ollama | `ollama` | `/api/ps` | always |
+| NVIDIA NIM, KServe, Xinference, LocalAI, other | `nim`, `kserve`, `xinference`, `localai`, `custom` | `/metrics`, auto-detected | engine-specific |
+
+Ray Serve notes:
+
+- Ray exports metrics **per node**. Put one URL per node in Metrics URL, comma-separated
+  (`http://head:8080, http://worker-1:8080`), or point it at a Prometheus federation endpoint.
+- The dashboard URL (`http://head:8265`) adds authoritative status, replica states and failure
+  messages from `GET /api/serve/applications/`. Either URL alone is enough to monitor; both is best.
+- Each application and deployment appears under its server on the Deployments tab with status,
+  healthy/target replicas, ongoing and queued requests, request and error rates, and mean latency.
+  With Ray Serve LLM the Models tab also gets per-model KV cache, token rates and prefix-cache ratio.
+
+Metric names drift between engine releases, so every lookup accepts the documented alternatives. A
+blank cell carries a tooltip explaining what the engine does not publish.
+
+### Docker-deployed models
+
+The GPU agent can list inference containers through the Docker Engine API (read-only). It is
+opt-in: mount the socket read-only into the agent container and leave `GPU_AGENT_DOCKER=auto`:
+
+```yaml
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    group_add: ["<gid of the docker group on the host>"]
+```
+
+> **Security:** the Docker socket is root-equivalent on the host even when mounted read-only. Only
+> enable this on hosts where the agent is trusted. The agent never copies container environment
+> variables (they hold HF tokens and API keys); the model name comes from the command line.
+
+Each container reports engine, model, image and tag, state and health, restart count, OOM kill, exit
+code, published ports, GPU devices and its compose project/service. GPU processes inside a container
+are attributed to it.
+
+The agent compose services use `network_mode: host`: the agent probes engines on `127.0.0.1`, which
+inside a bridge network is the agent's own loopback, so engine discovery found nothing. Register the
+host on the GPUs tab as `http://<gpu-host>:9835` (or `http://host.docker.internal:9835` when the
+gateway runs in Docker on the same machine).
+
+### Kubernetes-deployed models
+
+The gateway does not run on, or deploy to, these clusters. Register a cluster on the Deployments tab
+(admin) with a read-only service-account token; the gateway lists inference workloads every
+`OBS_K8S_POLL_INTERVAL` seconds (default 30):
+
+- **Custom resources** when installed: KServe `InferenceService`, KubeRay `RayService` (Serve
+  application/deployment status from its status), NVIDIA `NIMService`, `LeaderWorkerSet`.
+- **Plain pods** whose image or command line names an engine (vLLM, SGLang, TGI, Triton, TensorRT-LLM,
+  LMDeploy, Ollama, NIM, llama.cpp, Xinference, LocalAI, Ray), grouped by Deployment / StatefulSet.
+- Per workload: desired vs ready replicas, restarts and restarts since the last check, last
+  termination reason (`OOMKilled`), waiting reason (`CrashLoopBackOff`, `ImagePullBackOff`),
+  unschedulable pods (e.g. insufficient `nvidia.com/gpu`), GPUs requested, nodes, CR readiness.
+- **Engine metrics** from every ready pod through the API-server proxy
+  (`/api/v1/namespaces/<ns>/pods/<pod>:<port>/proxy/metrics`), parsed like a directly configured
+  server and summed per workload. Untick "Read engine metrics" to skip this.
+- A model server whose URL host is a workload's Service DNS name (or KServe URL) shows that
+  workload's health next to it.
+
+Use `in-cluster` as the API URL when the gateway itself runs inside the cluster (it then uses the
+pod's mounted service account).
+
+Read-only RBAC for the token:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: llm-gateway-observer, namespace: kube-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: llm-gateway-observer}
+rules:
+  - apiGroups: [""]
+    resources: [pods, services]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/proxy]      # engine /metrics; drop to disable metrics reads
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list]
+  - apiGroups: [serving.kserve.io]
+    resources: [inferenceservices]
+    verbs: [get, list]
+  - apiGroups: [ray.io]
+    resources: [rayservices, rayclusters]
+    verbs: [get, list]
+  - apiGroups: [apps.nvidia.com]
+    resources: [nimservices]
+    verbs: [get, list]
+  - apiGroups: [leaderworkerset.x-k8s.io]
+    resources: [leaderworkersets]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: llm-gateway-observer}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: llm-gateway-observer}
+subjects: [{kind: ServiceAccount, name: llm-gateway-observer, namespace: kube-system}]
+```
+
+```bash
+kubectl apply -f observer-rbac.yaml
+kubectl -n kube-system create token llm-gateway-observer --duration=8760h   # paste into the UI
+```
+
+Scope it with a namespaced `Role`/`RoleBinding` per namespace instead, and list those namespaces on
+the cluster, if cluster-wide read is too broad. Missing permissions show as warnings on the cluster
+badge rather than failing the refresh.
+
+### Alerts
+
+Three default rules (Alerts tab, editable): **Model deployment unhealthy** (k8s workload down or
+degraded, Ray Serve deployment `UNHEALTHY`/`DEPLOY_FAILED`, Docker container restarting, unhealthy or
+exited non-zero, for 2 minutes), **Model deployment restarting**, and **Model container OOMKilled**.
+
 ## Port Access (v1.0.0)
 
 A model-serving port is a plain HTTP endpoint on the network: anyone who can open
@@ -418,6 +558,23 @@ The OpenTelemetry resource attribute `service.instance.id` becomes the Prometheu
 | `llm_server_kv_cache_usage_ratio` | gauge | `server` | KV cache fill, 0 to 1 |
 | `llm_server_generation_tokens_per_second` | gauge | `server` | Server-reported decode speed |
 | `llm_server_up` | gauge | `server` | 1 when the last poll succeeded |
+| `llm_server_engine_info` | gauge | `server`, `server_type`, `engine` | Detected engine (join helper, always 1) |
+| `llm_ray_serve_deployment_healthy` | gauge | `server` or `cluster`/`namespace`/`workload`, `application`, `deployment`, `status` | 1 when HEALTHY/RUNNING |
+
+### Deployments (`llm_k8s_*`, `llm_docker_*`)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `llm_k8s_cluster_up` | gauge | `cluster` | 1 when the last cluster read succeeded |
+| `llm_k8s_workload_replicas` | gauge | `cluster`, `namespace`, `kind`, `workload`, `engine`, `model`, `state` (`desired`/`ready`) | Replica counts |
+| `llm_k8s_workload_healthy` | gauge | same + `status` | 1 when healthy or scaled to zero |
+| `llm_k8s_workload_restarts` | gauge | same | Container restarts across the workload's pods |
+| `llm_k8s_workload_gpus_requested` | gauge | same | GPUs requested by its pods |
+| `llm_k8s_workload_requests_running` / `_waiting` | gauge | same | Engine queue, read through the pod proxy |
+| `llm_k8s_workload_generation_tokens_per_second` | gauge | same | Engine decode rate |
+| `llm_k8s_workload_kv_cache_usage_ratio` | gauge | same | Mean KV cache fill, 0 to 1 |
+| `llm_docker_container_up` | gauge | `host`, `container`, `engine`, `model`, `state`, `health` | 1 when running and not unhealthy |
+| `llm_docker_container_restarts` | gauge | `host`, `container`, `engine`, `model` | Docker restart count |
 ### GPUs (`llm_gpu_*`)
 
 | Metric | Type | Labels | Meaning |

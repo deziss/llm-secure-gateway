@@ -42,7 +42,7 @@ docker compose pull && docker compose up -d
 The `migrate` service applies database migrations on every start, then the gateway starts on port 6130.
 Open `http://<host>:6130/admin` to reach the admin UI.
 
-To upgrade, run `docker compose pull && docker compose up -d`. To pin a release, set `GATEWAY_TAG=1.1.0` in `.env`.
+To upgrade, run `docker compose pull && docker compose up -d`. To pin a release, set `GATEWAY_TAG=1.2.0` in `.env`.
 
 ## GPU agent (on each GPU host)
 
@@ -52,4 +52,14 @@ GPU_AGENT_TOKEN=<same as gateway> docker compose up -d
 ```
 
 Then add the host on **Admin → Observability → GPUs**, using the URL `http://<gpu-host>:9835` and the source `agent`.
+Since 1.2.0 the agent uses host networking (it probes engines on the host's `127.0.0.1`), so it is
+reached on the host's own address, or `http://host.docker.internal:9835` from a gateway container on
+the same machine. To track Docker-deployed models, see "Docker-deployed models" in
+[docs/OBSERVABILITY.md](../docs/OBSERVABILITY.md#docker-deployed-models).
+
+## Kubernetes-deployed models
+
+The gateway can track models running on Kubernetes without being deployed there: register the
+cluster on **Admin → Observability → Deployments** with a read-only token (RBAC manifest in
+[docs/OBSERVABILITY.md](../docs/OBSERVABILITY.md#kubernetes-deployed-models)).
 See [agent/README.md](../agent/README.md) for AMD and systemd installs.

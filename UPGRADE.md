@@ -1,5 +1,25 @@
 # Upgrade Guide
 
+## Upgrading to v1.2.0: inference engines, Ray Serve, Docker and Kubernetes tracking
+
+- **Migrations** `021_server_metrics_url` (nullable `metrics_url`, `dashboard_url` on
+  `model_server`) and `022_k8s_cluster` (new table) are additive and run with the usual `migrate`
+  step. On a dev stack where `docker-compose.override.yml` skips it:
+  `docker exec -w /app llm-gateway python scripts/migrate.py && docker restart llm-gateway`.
+  Rollback: `python scripts/migrate.py --downgrade` twice.
+- **GPU agent 1.2.0 uses host networking** in every compose file (`network_mode: host`, no `ports:`).
+  Engine discovery probes `127.0.0.1` and found nothing on the bridge network. If a GPU host is
+  registered by a Docker service name, change it to the host address (or
+  `http://host.docker.internal:9835` from a gateway container on the same machine). Port 9835 is
+  now bound on every host interface: keep it on a private network or firewall it.
+- **Docker discovery is opt-in**: mount `/var/run/docker.sock:ro` and `group_add` the docker gid.
+  The socket is root-equivalent on that host.
+- Servers registered as `custom` that expose engine metrics are now scraped (auto-detected)
+  instead of showing `unsupported`. Existing types are unchanged.
+- Three new default alert rules are seeded at startup: deployment unhealthy, restarting,
+  OOMKilled.
+- New optional env: `OBS_K8S_POLL_INTERVAL` (default 30 s).
+
 ## Upgrading to v0.24.x: efficiency rollups + at-least-once telemetry
 
 Migrations `018` (key rotation), `019` (prompt exemplars) and `020`

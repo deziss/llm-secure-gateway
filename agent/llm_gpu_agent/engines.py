@@ -44,9 +44,14 @@ LLAMACPP = "llamacpp"
 SGLANG = "sglang"
 TGI = "tgi"
 TRTLLM = "trtllm"
-RAY = "ray"
+LMDEPLOY = "lmdeploy"
+XINFERENCE = "xinference"
+LOCALAI = "localai"
+TRITON = "triton"
+RAY = "ray"  # also how Ray Serve is reported: runtime "ray", models from the proxy's /v1/models
 OPENAI_COMPATIBLE = "openai-compatible"
-KINDS = (VLLM, OLLAMA, LLAMACPP, SGLANG, TGI, TRTLLM, RAY, OPENAI_COMPATIBLE, "unknown")
+KINDS = (VLLM, OLLAMA, LLAMACPP, SGLANG, TGI, TRTLLM, LMDEPLOY, XINFERENCE, LOCALAI, TRITON,
+         RAY, OPENAI_COMPATIBLE, "unknown")
 
 RAY_WORKER = "default_worker.py"
 
@@ -54,6 +59,12 @@ RAY_WORKER = "default_worker.py"
 # Matching whole argv entries (plus adjacent pairs, for "vllm serve" / "ray start") is what
 # keeps a model checkpoint called "ray-1-bundle" from inventing a ray engine.
 _RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # LMDeploy first: `lmdeploy serve api_server` carries the bare token "api_server", which
+    # the vLLM rule below would otherwise claim.
+    (LMDEPLOY, ("lmdeploy", "lmdeploy serve", "lmdeploy.serve.openai.api_server")),
+    (XINFERENCE, ("xinference", "xinference-local", "xinference-supervisor", "xinference-worker")),
+    (LOCALAI, ("local-ai", "localai")),
+    (TRITON, ("tritonserver",)),
     (VLLM, ("vllm", "vllm serve", "vllm.entrypoints", "api_server", "vllm.scripts",
             "vllm.entrypoints.openai.api_server", "vllm.worker.worker",
             "vllm.worker.model_worker", "vllm.engine.async_llm_engine")),
@@ -70,11 +81,17 @@ _RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
            "ray.core.worker")),
 )
 
+# Ray Serve CLI pairs: `serve run app:graph` / `serve deploy config.yaml` start Serve under Ray.
+# Only the adjacent pair counts, so a bare "serve" argument does not make a process a Ray one.
+_RAY_SERVE_PAIRS = frozenset(("serve run", "serve deploy"))
+
 # Which engines expose which Prometheus path. Ollama reports per-model memory on /api/ps,
 # everything else runs the usual /metrics.
 _METRICS_PATH: dict[str, Optional[str]] = {
     VLLM: "/metrics", LLAMACPP: "/metrics", SGLANG: "/metrics", TRTLLM: "/metrics",
     TGI: "/metrics", RAY: "/metrics", OPENAI_COMPATIBLE: "/metrics", OLLAMA: "/api/ps",
+    LMDEPLOY: "/metrics", XINFERENCE: "/metrics", LOCALAI: "/metrics",
+    TRITON: "/metrics",  # Triton's Prometheus endpoint is its own port, 8002 by default
 }
 
 # Engines whose efficiency switches we know how to read off the command line. Others would
@@ -91,10 +108,13 @@ _PARSE_PATH = {OLLAMA: "ollama"}
 # OpenAI-compatible server port", reported as openai-compatible. Only documented defaults.
 _PORT_KINDS: dict[int, Optional[str]] = {
     11434: OLLAMA,                       # ollama
-    8000: None, 8080: None,              # vLLM OpenAI server, llama.cpp server
+    8000: None, 8080: None,              # vLLM OpenAI server, llama.cpp server; Ray Serve HTTP proxy default
     9000: TGI, 8021: TGI,                # text-generation-inference
-    30000: None, 23333: SGLANG,          # sglang
-    5000: None,                          # trtllm-serve / Ray Serve
+    30000: SGLANG,                       # sglang default port
+    23333: LMDEPLOY,                     # lmdeploy api_server default port
+    9997: XINFERENCE,                    # xinference default port
+    8002: TRITON,                        # triton metrics default; a bare listener never becomes an engine
+    5000: None,                          # trtllm-serve
     8081: None,                          # Ray Serve HTTP proxy
 }
 
@@ -190,8 +210,11 @@ def _uses_ray(tokens: set[str], argv: list[str]) -> bool:
     if {"ray", "ray start", "raylet", "ray-agent", "ray.util", "ray.serve",
             "ray.core.worker"} & tokens:
         return True
+    if _RAY_SERVE_PAIRS & tokens:
+        return True
     for entry in argv:
         low = entry.strip().lower()
+        # ray::ServeController, ray::ProxyActor, ray::HTTPProxyActor, ray::ServeReplica... are Serve actors
         if low.startswith("ray::") or low.startswith("ray://") or low.endswith(":default_worker"):
             return True
         if low == RAY_WORKER or low.endswith("/" + RAY_WORKER):

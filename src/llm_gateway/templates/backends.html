@@ -119,13 +119,27 @@
             name="backend_type"
             class="w-full bg-surface-inset border border-hairline rounded-control px-4 py-3 text-ink focus:ring-2 focus:ring-accent/30 outline-none transition cursor-pointer"
           >
-            <option value="ollama">Ollama</option>
-            <option value="vllm">vLLM</option>
-            <option value="llamacpp">llama.cpp</option>
-            <option value="openai">OpenAI</option>
-            <option value="groq">Groq</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="google">Google Gemini</option>
+            <optgroup label="Self-hosted engines">
+              <option value="ollama">Ollama</option>
+              <option value="vllm">vLLM</option>
+              <option value="llamacpp">llama.cpp</option>
+              <option value="ray-serve">Ray Serve / Ray Serve LLM</option>
+              <option value="sglang">SGLang</option>
+              <option value="tgi">Hugging Face TGI</option>
+              <option value="triton">NVIDIA Triton / TensorRT-LLM</option>
+              <option value="lmdeploy">LMDeploy</option>
+              <option value="nim">NVIDIA NIM</option>
+              <option value="kserve">KServe</option>
+              <option value="xinference">Xinference</option>
+              <option value="localai">LocalAI</option>
+              <option value="custom">Other OpenAI-compatible</option>
+            </optgroup>
+            <optgroup label="Cloud providers">
+              <option value="openai">OpenAI</option>
+              <option value="groq">Groq</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="google">Google Gemini</option>
+            </optgroup>
           </select>
         </div>
       </div>
@@ -175,6 +189,26 @@
           />
         </div>
       </div>
+
+      <details class="rounded-control border border-hairline/60 px-4 py-3" id="addEngineMetrics">
+        <summary class="text-caption font-medium text-ink-muted cursor-pointer">Engine metrics (optional)</summary>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3">
+          <div>
+            <label for="addMetricsUrl" class="block text-caption font-medium text-ink-muted mb-2">Metrics URL</label>
+            <input type="text" id="addMetricsUrl" name="metrics_url"
+              class="w-full bg-surface-inset border border-hairline rounded-control px-4 py-3 text-ink focus:ring-2 focus:ring-accent/30 outline-none transition"
+              placeholder="default: &lt;server&gt;/metrics" />
+            <p class="text-micro text-ink-muted mt-1">Ray Serve: Ray metrics export port, e.g. <code class="text-accent">http://ray-head:8080</code> (comma-separate one per node). Triton: <code class="text-accent">:8002</code>.</p>
+          </div>
+          <div>
+            <label for="addDashboardUrl" class="block text-caption font-medium text-ink-muted mb-2">Ray dashboard URL</label>
+            <input type="text" id="addDashboardUrl" name="dashboard_url"
+              class="w-full bg-surface-inset border border-hairline rounded-control px-4 py-3 text-ink focus:ring-2 focus:ring-accent/30 outline-none transition"
+              placeholder="http://ray-head:8265" />
+            <p class="text-micro text-ink-muted mt-1">Ray Serve only: application and deployment health.</p>
+          </div>
+        </div>
+      </details>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
         <div>
@@ -304,6 +338,26 @@
           />
         </div>
       </div>
+
+      <details class="rounded-control border border-hairline/60 px-4 py-3" id="editEngineMetrics">
+        <summary class="text-caption font-medium text-ink-muted cursor-pointer">Engine metrics (optional)</summary>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3">
+          <div>
+            <label for="editMetricsUrl" class="block text-caption font-medium text-ink-muted mb-2">Metrics URL</label>
+            <input type="text" id="editMetricsUrl" name="metrics_url"
+              class="w-full bg-surface-inset border border-hairline rounded-control px-4 py-3 text-ink focus:ring-2 focus:ring-accent/30 outline-none transition"
+              placeholder="default: &lt;server&gt;/metrics" />
+            <p class="text-micro text-ink-muted mt-1">Ray Serve: Ray metrics export port, e.g. <code class="text-accent">http://ray-head:8080</code> (comma-separate one per node). Triton: <code class="text-accent">:8002</code>.</p>
+          </div>
+          <div>
+            <label for="editDashboardUrl" class="block text-caption font-medium text-ink-muted mb-2">Ray dashboard URL</label>
+            <input type="text" id="editDashboardUrl" name="dashboard_url"
+              class="w-full bg-surface-inset border border-hairline rounded-control px-4 py-3 text-ink focus:ring-2 focus:ring-accent/30 outline-none transition"
+              placeholder="http://ray-head:8265" />
+            <p class="text-micro text-ink-muted mt-1">Ray Serve only: application and deployment health.</p>
+          </div>
+        </div>
+      </details>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
         <div>

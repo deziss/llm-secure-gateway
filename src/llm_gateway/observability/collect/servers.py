@@ -95,6 +95,7 @@ def metric_notes(server_type: str | None, stat: dict | None = None,
     rather than leaving the reader to wonder about the engine version; without it the wording
     stays as hedged as it has to be.
     """
+    _register_engine_scrapers()
     notes = dict(NOTES.get(server_type or "") or {})
     stat = stat or {}
     deploy = deploy or {}
@@ -128,6 +129,24 @@ _prev_counters: dict[str, tuple[float, float | None, float | None]] = {}
 _prev_series: dict[tuple[str, str, str], tuple[float, float]] = {}
 # efficiency series id -> {series key: previous counter value} (prefix/spec counters)
 _eff_prev: dict[str, dict[str, float]] = {}
+
+
+def drop_rate_state(prefix: str, keep: set[str]) -> None:
+    """Forget counter baselines of scrape targets named ``prefix...`` that are not in ``keep``.
+
+    Kubernetes pods come and go on every rollout; without this their baselines pile up.
+    """
+    def stale(name: str) -> bool:
+        return name.startswith(prefix) and name not in keep
+
+    for name in [n for n in _prev_counters if stale(n)]:
+        _prev_counters.pop(name, None)
+    for key in [k for k in _prev_series if stale(k[0])]:
+        _prev_series.pop(key, None)
+    # Efficiency/histogram state keys are "<target name>:<suffix>".
+    for key in [k for k in _eff_prev
+                if k.startswith(prefix) and not any(k.startswith(n + ":") for n in keep)]:
+        _eff_prev.pop(key, None)
 
 
 class ScrapeUnsupported(Exception):
@@ -464,9 +483,19 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
 
 async def scrape_vllm(client: httpx.AsyncClient, target: dict, now: float) -> dict[str, Any]:
     root = server_root(target["base_url"])
-    samples = promtext.parse((await _get(client, f"{root}/metrics", target.get("api_key"))).text)
+    url = (target.get("metrics_url") or "").strip() or f"{root}/metrics"
+    samples = promtext.parse((await _get(client, url, target.get("api_key"))).text)
     if not any(s.name.startswith("vllm:") for s in samples):
         raise ScrapeUnsupported("no vllm:* metrics at /metrics")
+    return parse_vllm_samples(target, samples, now)
+
+
+def parse_vllm_samples(target: dict, samples: list, now: float) -> dict[str, Any]:
+    """vLLM engine or production-stack router stats from already-parsed samples.
+
+    Shared with engines that embed vLLM (Ray Serve LLM, KServe, NIM) once their series
+    are renamed back to ``vllm:*``.
+    """
     if _is_router(samples):
         return _scrape_router(target, samples, now)
     kv = promtext.total(samples, "vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")  # 0..1 ratio
@@ -558,6 +587,26 @@ _SCRAPERS: dict[str, Callable[[httpx.AsyncClient, dict, float], Awaitable[dict[s
 }
 
 
+_engines_registered = False
+
+
+def _register_engine_scrapers() -> None:
+    """Add the engines.py scrapers on first use.
+
+    Not at import time: engines.py imports helpers from this module, so registering during
+    this module's import would make the import order of the two modules matter.
+    """
+    global _engines_registered
+    if _engines_registered:
+        return
+    from . import engines as _engines
+    _SCRAPERS.update(_engines.SCRAPERS)
+    for kind, notes in _engines.NOTES.items():
+        NOTES.setdefault(kind, notes)
+    SUPPORTED_TYPES.update(_engines.SCRAPERS)
+    _engines_registered = True
+
+
 def base_stat(target: dict) -> dict[str, Any]:
     return {
         "name": target["name"],
@@ -586,6 +635,7 @@ def base_stat(target: dict) -> dict[str, Any]:
 async def scrape_server(client: httpx.AsyncClient, target: dict, now: float | None = None) -> dict[str, Any]:
     """One scrape. Never raises for network or protocol problems; see module docstring."""
     now = time.time() if now is None else now
+    _register_engine_scrapers()
     stat = base_stat(target)
     scraper = _SCRAPERS.get(target.get("server_type") or "")
     if scraper is None:

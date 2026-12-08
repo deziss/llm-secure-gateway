@@ -138,6 +138,7 @@ async def collect_samples(now: float) -> None:
         host = h.get("name", "?")
         for g in h.get("gpus", []) or []:
             _add_gpu_samples(g, now, host=host)
+    _add_deployment_samples(snap, now)
 
     # Gateway + per-server views from LiveStats (60 s window).
     try:
@@ -164,6 +165,56 @@ async def collect_samples(now: float) -> None:
     # Aggregate throughput target for a global collapse rule.
     _series.add("gateway_tps_drop", "gateway", _agg_tps_from(rows), now)
     _series.prune(now)
+
+
+_BAD_SERVE = frozenset({"DEPLOY_FAILED", "UNHEALTHY"})
+_prev_container_restarts: dict[str, int] = {}
+
+
+def _add_deployment_samples(snap: dict, now: float) -> None:
+    """Deployment health from Ray Serve apps, k8s workloads and Docker containers."""
+    for s in snap.get("servers", []):
+        for app in s.get("ray_apps") or []:
+            for d in app.get("deployments") or []:
+                tgt = f"ray:{s.get('name')}/{app.get('name')}/{d.get('name')}"
+                _series.add("deployment_unhealthy", tgt, 1.0 if d.get("status") in _BAD_SERVE else 0.0, now)
+    try:
+        from ..observability.collect.k8s import get_snapshot as k8s_snapshot
+        clusters = k8s_snapshot()
+    except Exception:  # pragma: no cover - defensive
+        clusters = []
+    for c in clusters:
+        if c.get("status") != "ok":
+            continue
+        for w in c.get("workloads") or []:
+            tgt = f"k8s:{c.get('name')}/{w.get('namespace')}/{w.get('kind')}/{w.get('name')}"
+            bad = w.get("status") in ("down", "degraded")
+            _series.add("deployment_unhealthy", tgt, 1.0 if bad else 0.0, now)
+            _series.add("deployment_restarts", tgt, float(w.get("restarts_delta") or 0), now)
+            oom = any(p.get("last_termination_reason") == "OOMKilled" and p.get("restarts_delta")
+                      for p in w.get("pods") or [])
+            _series.add("deployment_oom", tgt, 1.0 if oom else 0.0, now)
+            for app in w.get("ray_apps") or []:
+                for d in app.get("deployments") or []:
+                    _series.add("deployment_unhealthy", f"{tgt}/{app.get('name')}/{d.get('name')}",
+                                1.0 if d.get("status") in _BAD_SERVE else 0.0, now)
+    for h in snap.get("gpu_hosts", []):
+        block = h.get("containers")
+        if not isinstance(block, dict):
+            continue
+        for ct in block.get("items") or []:
+            tgt = f"docker:{h.get('name')}/{ct.get('name') or ct.get('id')}"
+            # A container stopped cleanly on purpose (exit 0) is not an incident.
+            state = ct.get("state")
+            bad = (state in ("restarting", "dead") or ct.get("health") == "unhealthy"
+                   or (state == "exited" and ct.get("exit_code") not in (0, None)))
+            _series.add("deployment_unhealthy", tgt, 1.0 if bad else 0.0, now)
+            rc = int(ct.get("restart_count") or 0)
+            prev = _prev_container_restarts.get(tgt)
+            _prev_container_restarts[tgt] = rc
+            delta = rc - prev if prev is not None and rc >= prev else 0
+            _series.add("deployment_restarts", tgt, float(delta), now)
+            _series.add("deployment_oom", tgt, 1.0 if ct.get("oom_killed") and delta else 0.0, now)
 
 
 def live_series() -> AlertSeries:

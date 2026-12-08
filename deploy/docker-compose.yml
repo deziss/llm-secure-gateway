@@ -1,7 +1,7 @@
 # Pull-and-run deployment from GHCR (no source checkout needed).
 #   cp .env.example .env   # fill in the secrets
 #   docker compose pull && docker compose up -d --wait --wait-timeout 300
-# Pin a release with GATEWAY_TAG=1.1.0 (default: latest).
+# Pin a release with GATEWAY_TAG=1.2.0 (default: latest).
 #
 # `--wait` blocks until every long-running service reports healthy, so a bad
 # release is caught by the deploy command instead of by users. `up` alone would

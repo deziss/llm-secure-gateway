@@ -137,6 +137,23 @@ def resolve_hint(pid: int, lookup: Callable = psutil.Process, max_depth: int = M
     return None
 
 
+def ancestor_pids(pid: int, lookup: Optional[Callable] = None, max_depth: int = MAX_PARENT_DEPTH) -> list[int]:
+    """``[pid, parent, grandparent, ...]`` up to max_depth hops. Stops at init, cycles and errors."""
+    lookup = lookup or psutil.Process
+    out = [pid]
+    cur = pid
+    for _ in range(max_depth):
+        try:
+            ppid = int(lookup(cur).ppid())
+        except Exception:  # NoSuchProcess / AccessDenied / hand-made fakes
+            break
+        if ppid <= 1 or ppid in out:
+            break
+        out.append(ppid)
+        cur = ppid
+    return out
+
+
 def proc_name(pid: int, lookup: Callable = psutil.Process) -> Optional[str]:
     try:
         return lookup(pid).name()

@@ -199,7 +199,9 @@ List all registered LLM backends.
   {
     "name": "local-ollama",
     "base_url": "http://ollama:11434",
-    "backend_type": "ollama",  // "ollama" | "vllm" | "llamacpp" | "openai" | "anthropic" | "google" | "groq" | "custom"
+    "backend_type": "ollama",  // "ollama" | "vllm" | "llamacpp" | "ray-serve" | "sglang" | "tgi" | "triton" | "lmdeploy" | "nim" | "kserve" | "xinference" | "localai" | "openai" | "anthropic" | "google" | "groq" | "custom"
+    "metrics_url": null,       // optional: Prometheus URL(s) when not <server>/metrics (Ray metrics port, Triton :8002)
+    "dashboard_url": null,     // optional: Ray dashboard, for Ray Serve app/deployment status
     "models": ["llama3.2:latest", "mistral:latest"],
     "fallback_urls": [],
     "allowed_endpoints": ["api/chat", "api/generate", "v1/chat/completions"],
@@ -239,6 +241,10 @@ Update backend fields. Only provided fields are changed.
   "fallback_urls": ["http://backup:11434"]
 }
 ```
+
+
+Since v1.2.0 `metrics_url`, `dashboard_url`, `translation_mode` and `normalize_thinking` can be
+patched too; send `null` or `""` to clear a URL.
 
 ### `DELETE /admin/backends/{name}`
 Delete a backend and its associated permissions.
@@ -595,7 +601,7 @@ curl -X POST http://localhost:6130/provider/ollama/api/chat \
   -d '{"model": "llama3.2:latest", "messages": [...]}'
 ```
 
-**Valid provider values**: `ollama`, `vllm`, `openai`, `anthropic`, `google`, `groq`, `custom`
+**Valid provider values**: `ollama`, `vllm`, `llamacpp`, `ray-serve`, `sglang`, `tgi`, `triton`, `lmdeploy`, `nim`, `kserve`, `xinference`, `localai`, `openai`, `anthropic`, `google`, `groq`, `custom`
 
 ---
 
@@ -641,6 +647,28 @@ One-time upgrade that rewrites plaintext `llmbackend.api_key` values as Fernet-e
 When a key crosses 80% of `monthly_budget_usd`, subsequent responses carry an `X-Budget-Status` header and a `budget_warning` audit event is recorded once. Exceeding the budget returns `429` with error code `budget_exceeded`.
 
 ---
+## Observability: Kubernetes clusters (v1.2.0)
+
+Paths under `/admin/observability/k8s-clusters`.
+
+Read-only tracking of inference workloads on Kubernetes. Listing needs the manager role; changes
+need admin. Tokens are stored encrypted and returned masked; the CA certificate is never returned
+(`has_ca_cert` instead).
+
+| Method | Path | Body / result |
+|---|---|---|
+| `GET` | `/admin/observability/k8s-clusters` | `[{name, api_url, token (masked), has_ca_cert, verify_tls, namespaces, scrape_metrics, enabled, created_at, updated_at}]` |
+| `POST` | `/admin/observability/k8s-clusters` | `{name, api_url ("https://…:6443" or "in-cluster"), token?, ca_cert?, verify_tls=true, namespaces=[], scrape_metrics=true, enabled=true}` → `201` |
+| `PUT` | `/admin/observability/k8s-clusters/{name}` | any of the fields above; omitted or masked `token` keeps the stored one, `""` clears it |
+| `POST` | `/admin/observability/k8s-clusters/{name}/test` | `{ok, status, message|error, warnings, latency_ms}` |
+| `DELETE` | `/admin/observability/k8s-clusters/{name}` | `{deleted}`; nothing in the cluster is touched |
+
+The live payload (`GET /admin/observability/live`, `/stream`) carries a `deployments` object:
+`engines` (per model server: engine kind, status, Ray Serve `ray_apps`, linked k8s workload),
+`containers` (Docker inference containers reported by GPU agents), `docker_errors`, and `clusters`
+(per cluster: status, warnings, CRDs found, `workloads` with replicas, restarts, problems, pods and
+engine `metrics`). See [OBSERVABILITY.md](OBSERVABILITY.md#inference-engines-docker-and-kubernetes-deployments).
+
 
 ## Guardrails, prompt validation & key rotation (v0.20.0)
 

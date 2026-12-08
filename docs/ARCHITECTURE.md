@@ -2,7 +2,7 @@
 
 ## Overview
 
-The LLM Secure Gateway is a FastAPI monolith acting as a secure reverse proxy in front of one or more LLM backends (Ollama, vLLM, llama.cpp, OpenAI, Anthropic, Google, Groq, or custom). It enforces authentication, rate limiting, policy, and per-owner permissions before forwarding requests, and emits structured traces to Arize Phoenix.
+The LLM Secure Gateway is a FastAPI monolith acting as a secure reverse proxy in front of one or more LLM backends (Ollama, vLLM, llama.cpp, Ray Serve, SGLang, TGI, Triton / TensorRT-LLM, LMDeploy, NVIDIA NIM, KServe, Xinference, LocalAI, OpenAI, Anthropic, Google, Groq, or custom). It enforces authentication, rate limiting, policy, and per-owner permissions before forwarding requests, and emits structured traces to Arize Phoenix.
 
 ---
 
@@ -385,3 +385,21 @@ Backend polling endpoints:
 | `vllm`, `openai`, `groq`, `custom` | `GET /v1/models` |
 | `anthropic` | `GET /v1/models` (with `x-api-key` + `anthropic-version` headers) |
 | `google` | Not supported (returns empty list) |
+
+## Deployment tracking (v1.2.0)
+
+Three read-only sources feed **Observability → Deployments**:
+
+- **Model servers**: `observability/collect/servers.py` (vLLM, llama.cpp, Ollama) and
+  `observability/collect/engines.py` (Ray Serve + dashboard, SGLang, LMDeploy, TGI, Triton,
+  TensorRT-LLM, auto-detection for NIM / KServe / Xinference / LocalAI / custom), run by the poller.
+- **Docker**: the GPU agent's optional Docker Engine API discovery (`agent/llm_gpu_agent/containers.py`),
+  passed through the agent's `/v1/gpu` payload.
+- **Kubernetes**: `observability/collect/k8s.py`, its own background loop (`OBS_K8S_POLL_INTERVAL`,
+  default 30 s) over the `k8s_cluster` table. Lists pods, Deployments, StatefulSets, Services and the
+  KServe / KubeRay / NIM / LeaderWorkerSet CRDs, and reads engine metrics through the API-server pod
+  proxy. The DB session is closed before any cluster I/O; each refresh has an overall deadline.
+
+`observability/api.py::build_deployments` merges them into the live payload; gauges are in
+`export/server_gauges.py` and alert samples in `alerts/incidents.py::_add_deployment_samples`.
+

@@ -38,6 +38,23 @@ class BackendUpdate(BaseModel):
     api_key: Optional[str] = None
     models: Optional[List[str]] = None
     allowed_endpoints: Optional[List[str]] = None
+    metrics_url: Optional[str] = None
+    dashboard_url: Optional[str] = None
+    # Sent by the edit form all along but silently dropped until these were declared.
+    translation_mode: Optional[str] = None
+    normalize_thinking: Optional[bool] = None
+
+
+def _clean_optional_url(value: Optional[str]) -> Optional[str]:
+    """Blank -> None; bare host:port -> http://host:port; trailing slash dropped."""
+    if value is None:
+        return None
+    value = str(value).strip().rstrip("/")
+    if not value:
+        return None
+    if not value.startswith(("http://", "https://")):
+        value = f"http://{value}"
+    return value
 
 @router.post("", response_model=LLMBackend)
 async def register_backend(
@@ -65,6 +82,8 @@ async def register_backend(
         # A masked key echoed back from the UI means "unchanged" -> store nothing.
         if backend.api_key is not None and is_masked(str(backend.api_key)):
             backend.api_key = None
+        backend.metrics_url = _clean_optional_url(backend.metrics_url)
+        backend.dashboard_url = _clean_optional_url(backend.dashboard_url)
         if not backend.allowed_endpoints:
             backend.allowed_endpoints = ["*"]
         if backend.models is None:
@@ -78,7 +97,10 @@ async def register_backend(
         if not new_backend.models:
             try:
                 from ..services.federation_service import fetch_models_from_backend
-                models_found = await fetch_models_from_backend(new_backend)
+                async with httpx.AsyncClient() as client:
+                    models_found = await fetch_models_from_backend(
+                        client, new_backend.base_url, new_backend.backend_type, new_backend.api_key,
+                    )
                 if models_found:
                     new_backend.models = models_found
                     session.add(new_backend)
@@ -139,6 +161,13 @@ async def update_backend(
     # A masked api_key (e.g. "sk-...cdef" from the UI) means "no change".
     if is_masked(str(updates.get("api_key") or "")):
         updates.pop("api_key", None)
+    if updates.get("translation_mode") is not None and updates["translation_mode"] not in (
+        "none", "anthropic_to_openai", "openai_to_anthropic"
+    ):
+        raise HTTPException(status_code=422, detail="translation_mode must be none, anthropic_to_openai or openai_to_anthropic")
+    for url_field in ("metrics_url", "dashboard_url"):
+        if url_field in updates:
+            updates[url_field] = _clean_optional_url(updates[url_field])
     backend = await service.update_backend(session, name, updates)
     if not backend:
         raise HTTPException(status_code=404, detail="Backend not found")
