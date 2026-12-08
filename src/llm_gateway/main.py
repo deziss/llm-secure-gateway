@@ -245,8 +245,10 @@ from .routers import (
     notifications_router,
     ui_router,
     auth_aux_router,
+    spa_router,
 )
 
+app.include_router(spa_router)
 app.include_router(ui_router)
 app.include_router(auth_aux_router)
 app.include_router(admin_router)

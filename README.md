@@ -191,9 +191,9 @@ The gateway container compiles and initializes Alembic database migrations autom
 
 | Service / Interface | URL | Description |
 | :--- | :--- | :--- |
-| **Admin Dashboard** | `http://localhost:6130/admin/dashboard` | Main management portal |
-| **Authentication** | `http://localhost:6130/auth/login` | Login page for administrators & tenants |
-| **Interactive Playgrounds** | `http://localhost:6130/admin/view/playground` | Chat, compare, and embedding test suites |
+| **Admin UI** | `http://localhost:6130/app/` | Fleet board, servers, projects & keys, spend, observability, settings |
+| **Sign in** | `http://localhost:6130/app/login` | Login page for administrators & tenants |
+| **Interactive Playgrounds** | `http://localhost:6130/app/playground` | API tester, chat, compare and embedding playgrounds |
 | **REST API Documentation** | `http://localhost:6130/docs` | Interactive OpenAPI / Swagger interface |
 | **Phoenix Observability** | `http://localhost:6006` | Arize Phoenix tracing UI (if enabled) |
 | **Prometheus Metrics** | `http://localhost:6130/metrics` | Prometheus metrics scrape target |

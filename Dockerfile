@@ -22,11 +22,27 @@
 
 ARG PYTHON_IMAGE=python:3.14.7-slim
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.6
+ARG NODE_IMAGE=node:24-alpine
 
 # ─────────────────────────────────────────────────────────────────────────────
 # uv binary (pinned, so builds don't depend on whatever pip resolves today)
 # ─────────────────────────────────────────────────────────────────────────────
 FROM ${UV_IMAGE} AS uv
+
+# ─────────────────────────────────────────────────────────────────────────────
+# frontend — build the React admin UI (frontend/) to static files
+# Node never reaches the final image: only the built bundle is copied out.
+# ─────────────────────────────────────────────────────────────────────────────
+FROM ${NODE_IMAGE} AS frontend
+RUN corepack enable
+WORKDIR /build/frontend
+# Manifest + lock first: the install layer is cached until a dependency changes.
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
+COPY frontend ./
+# vite.config.ts writes to ../src/llm_gateway/static/app, i.e. /build/src/...
+RUN pnpm build
 
 # ─────────────────────────────────────────────────────────────────────────────
 # base — shared runtime configuration
@@ -79,12 +95,13 @@ LABEL org.opencontainers.image.title="llm-secure-gateway" \
 RUN useradd --create-home --uid 1000 --user-group --shell /usr/sbin/nologin gateway
 
 COPY --from=builder /opt/venv /opt/venv
-# App code. Templates and static assets live inside the package, so `src` covers
-# them. `alembic*` and `scripts` stay because `deploy/docker-compose.yml` and the
-# dev stack run `python scripts/migrate.py` from this image with no bind mounts.
+# App code. Email templates and static assets live inside the package, so `src`
+# covers them; the admin UI bundle comes from the `frontend` stage. `alembic*` and
+# `scripts` stay because `deploy/docker-compose.yml` and the dev stack run `python scripts/migrate.py` from this image with no bind mounts.
 # `pyproject.toml` is only metadata (the dev stack bind-mounts over it).
 COPY --chown=gateway:gateway pyproject.toml README.md ./
 COPY --chown=gateway:gateway src ./src
+COPY --from=frontend --chown=gateway:gateway /build/src/llm_gateway/static/app ./src/llm_gateway/static/app
 COPY --chown=gateway:gateway alembic.ini ./alembic.ini
 COPY --chown=gateway:gateway alembic ./alembic
 COPY --chown=gateway:gateway scripts ./scripts
@@ -115,6 +132,9 @@ COPY --from=test-builder /opt/venv /opt/venv
 # stops recognising async fixtures.
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY --from=frontend /build/src/llm_gateway/static/app ./src/llm_gateway/static/app
+COPY frontend/index.html frontend/package.json ./frontend/
+COPY frontend/src ./frontend/src
 COPY alembic.ini ./alembic.ini
 COPY alembic ./alembic
 COPY scripts ./scripts

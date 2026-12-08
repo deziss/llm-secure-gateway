@@ -1,3 +1,46 @@
+## [2.0.0] - 2026-12-08
+
+Release Notes: a new admin UI. The Jinja/jQuery pages are replaced by a React app at `/app`.
+
+### ✨ New admin UI
+
+- **One app at `/app`** (React 19, Vite 8, TanStack Router and Query, Tailwind CSS 4, Base UI, uPlot),
+  built from `frontend/` and served by the gateway. No Node process in production, no CDN: fonts
+  and every library are bundled.
+- **Fleet board dashboard**: every model on one board with a split-flap status (DOWN, SLOW, ERR,
+  OK, IDLE), worst first, with TTFT, KV cache, queue, tokens/s and when the status last changed;
+  KPI tiles whose top rule turns amber or red; a "Needs attention" strip for down servers,
+  budgets at 80 % or more and keys expiring within 7 days.
+- Every page ported: model servers, projects & keys, spend, aliases, the four playgrounds,
+  observability, users, audit history, settings, register / forgot / reset password.
+- Light, dark and system themes; works at phone width; WCAG 2.2 AA targets.
+
+### 🔒 Security
+
+- The CSP is now `script-src 'self'` everywhere (no `'unsafe-inline'`): the new UI ships no inline
+  script.
+
+### 🐛 Fixed
+
+- Password-reset emails linked to `/auth/reset_password`, a page that never existed. They now link
+  to `/app/reset-password?token=…`, and the old path redirects there.
+- The reset page called a nonexistent `GET /auth/verify-reset-token`; it now uses
+  `POST /auth/verify-forgot-password-token`.
+- Observability no longer shows "cost avoidance" figures the old page computed client-side from
+  invented prices.
+
+### 💥 Changed
+
+- Old page URLs (`/`, `/admin/dashboard`, `/admin/view/*`, `/admin/observability`, `/auth/login`,
+  `/auth/register`, `/auth/forgot-password`, `/auth/reset-password`) redirect to their `/app` routes,
+  query string kept.
+- Removed: Jinja admin templates, `static/js`, `static/css`, the vendored jQuery / DataTables /
+  Chart.js / lucide bundles, `build-css.sh`, the root `package.json` and the Tailwind 3 config.
+  Email templates are unchanged.
+- Docker: new `frontend` build stage (`node:24-alpine`); Node does not reach the runtime image.
+- CI: new `frontend` job (Biome, TypeScript, Vitest, build). `make frontend`, `make frontend-dev`,
+  `make frontend-check`.
+
 ## [1.2.0] - 2026-12-08
 
 Release Notes: Ray Serve and every popular inference engine monitored, plus models tracked on Docker and Kubernetes.

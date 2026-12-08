@@ -1,0 +1,495 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { type Column, DataTable } from "@/components/ui/data-table";
+import { Field, Select } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { EmptyState, Stat } from "@/components/ui/page";
+import { Panel, PanelHeader } from "@/components/ui/panel";
+import { StatusBadge } from "@/components/ui/status";
+import { api } from "@/lib/api";
+import { fmtAge, parseUtc } from "@/lib/format";
+import { useApiMutation } from "@/lib/mutation";
+import { RuleDialog, RuleTools, useRuleActions } from "./alerts-admin";
+import {
+  alertRulesQuery,
+  alertSummaryQuery,
+  com0Query,
+  incidentsQuery,
+  portAccessQuery,
+  qs,
+} from "./api";
+import { Com0Panel, InboxPanel } from "./com0-admin";
+import { severityHealth, sortIncidents } from "./logic";
+import type { AlertRule, Incident, PortHost, PortReport } from "./types";
+
+const when = (iso: string | null) => (iso ? (parseUtc(iso)?.toLocaleString() ?? "—") : "—");
+
+function duration(i: Incident) {
+  const start = parseUtc(i.started_at)?.getTime();
+  const end = i.resolved_at ? parseUtc(i.resolved_at)?.getTime() : Date.now();
+  if (!start || !end) return "—";
+  const s = Math.max(0, Math.round((end - start) / 1000));
+  return s < 120 ? `${s}s` : s < 7200 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`;
+}
+
+export function AlertsTab() {
+  const summary = useQuery(alertSummaryQuery);
+  const firing = useQuery(incidentsQuery("firing"));
+  const resolved = useQuery(incidentsQuery("resolved"));
+  const rules = useQuery(alertRulesQuery);
+  const com0 = useQuery(com0Query);
+  const ruleActions = useRuleActions();
+  const [editing, setEditing] = useState<AlertRule | "new" | null>(null);
+  const [severity, setSeverity] = useState("all");
+  const ack = useApiMutation(
+    (id: number) => api(`/admin/alerts/incidents/${id}/ack`, { method: "POST", body: {} }),
+    {
+      success: "Incident acknowledged",
+      invalidate: [
+        ["alerts", "incidents", "firing"],
+        ["alerts", "summary"],
+      ],
+    },
+  );
+  const active = useMemo(
+    () =>
+      sortIncidents(
+        (firing.data ?? []).filter((i) => severity === "all" || i.severity === severity),
+      ),
+    [firing.data, severity],
+  );
+
+  const incidentCols = (acked: boolean): Column<Incident>[] => [
+    {
+      id: "sev",
+      header: "Severity",
+      sortValue: (i) => i.severity,
+      cell: (i) => <StatusBadge health={severityHealth(i.severity)} label={i.severity} />,
+    },
+    {
+      id: "rule",
+      header: "Rule",
+      sortValue: (i) => i.rule_name,
+      cell: (i) => (
+        <>
+          <p className="font-semibold text-ink">{i.rule_name}</p>
+          <p className="text-caption text-ink-muted">{i.summary ?? i.metric}</p>
+        </>
+      ),
+    },
+    {
+      id: "target",
+      header: "Target",
+      className: "hidden md:table-cell",
+      cell: (i) => <span className="readout">{i.target ?? "—"}</span>,
+    },
+    {
+      id: "value",
+      header: "Value",
+      align: "right",
+      cell: (i) => <span className="readout">{i.value ?? "—"}</span>,
+    },
+    {
+      id: "started",
+      header: acked ? "Resolved" : "Started",
+      cell: (i) => (
+        <span className="text-caption">{acked ? when(i.resolved_at) : when(i.started_at)}</span>
+      ),
+    },
+    {
+      id: "dur",
+      header: "Duration",
+      align: "right",
+      cell: (i) => <span className="readout">{duration(i)}</span>,
+    },
+    ...(acked
+      ? []
+      : [
+          {
+            id: "ack",
+            header: "Ack",
+            align: "right" as const,
+            cell: (i: Incident) =>
+              i.ack_by ? (
+                <span className="text-caption text-ink-muted">by {i.ack_by}</span>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={ack.isPending && ack.variables === i.id}
+                  onClick={() => ack.mutate(i.id)}
+                >
+                  Acknowledge
+                </Button>
+              ),
+          },
+        ]),
+  ];
+
+  const ruleCols: Column<AlertRule>[] = [
+    {
+      id: "name",
+      header: "Rule",
+      sortValue: (r) => r.name,
+      cell: (r) => (
+        <>
+          <p className="font-semibold text-ink">{r.name}</p>
+          <p className="text-caption text-ink-muted">{r.description}</p>
+        </>
+      ),
+    },
+    {
+      id: "metric",
+      header: "Metric",
+      className: "hidden md:table-cell",
+      cell: (r) => <span className="readout">{r.metric}</span>,
+    },
+    {
+      id: "cond",
+      header: "Condition",
+      cell: (r) => (
+        <span className="readout">
+          {r.comparator} {r.threshold}
+          {r.window_s ? ` over ${r.window_s}s` : ""}
+        </span>
+      ),
+    },
+    {
+      id: "sev",
+      header: "Severity",
+      cell: (r) => (
+        <StatusBadge health={severityHealth(String(r.severity))} label={String(r.severity)} />
+      ),
+    },
+    {
+      id: "channels",
+      header: "Channels",
+      className: "hidden lg:table-cell",
+      cell: (r) => r.channels.join(", ") || "—",
+    },
+    {
+      id: "enabled",
+      header: "State",
+      cell: (r) => (
+        <StatusBadge health={r.enabled ? "ok" : "idle"} label={r.enabled ? "Enabled" : "Off"} />
+      ),
+    },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <dl className="grid grid-cols-2 gap-4 md:grid-cols-3">
+        <Stat label="Firing" value={summary.data?.firing ?? "—"} />
+        <Stat label="Resolved (24 h)" value={summary.data?.resolved_24h ?? "—"} />
+        <Stat label="Enabled rules" value={summary.data?.rules_enabled ?? "—"} />
+      </dl>
+
+      <Panel>
+        <PanelHeader
+          title="Active incidents"
+          description="Acknowledging records who saw the incident. It does not resolve it."
+          actions={
+            <>
+              <Field label="Severity" className="w-40">
+                {(p) => (
+                  <Select {...p} value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                    <option value="all">All</option>
+                    <option value="critical">Critical</option>
+                    <option value="warning">Warning</option>
+                    <option value="info">Info</option>
+                  </Select>
+                )}
+              </Field>
+              <Button
+                variant="secondary"
+                size="icon"
+                aria-label="Refresh alerts"
+                onClick={() => {
+                  void firing.refetch();
+                  void resolved.refetch();
+                  void summary.refetch();
+                }}
+              >
+                <RefreshCw className="size-4" aria-hidden />
+              </Button>
+            </>
+          }
+        />
+        <DataTable<Incident>
+          caption="Active incidents"
+          rows={active}
+          columns={incidentCols(false)}
+          rowKey={(i) => String(i.id)}
+          loading={firing.isLoading}
+          empty={
+            <EmptyState title="Nothing is firing">
+              Alerts appear here when a rule's threshold is crossed.
+            </EmptyState>
+          }
+        />
+      </Panel>
+
+      <Panel>
+        <PanelHeader
+          title="Recently resolved"
+          description="The 100 most recent resolved incidents."
+        />
+        <DataTable<Incident>
+          caption="Recently resolved incidents"
+          rows={resolved.data}
+          columns={incidentCols(true)}
+          rowKey={(i) => String(i.id)}
+          loading={resolved.isLoading}
+          empty={
+            <EmptyState title="No resolved incidents">
+              Resolved incidents are kept here for review.
+            </EmptyState>
+          }
+        />
+      </Panel>
+
+      <Panel>
+        <PanelHeader
+          title="Rules"
+          description="Thresholds that raise incidents. Custom rules can be edited and deleted; built-in rules can be turned on or off."
+          actions={
+            <Button size="sm" onClick={() => setEditing("new")}>
+              <Plus className="size-4" aria-hidden /> New rule
+            </Button>
+          }
+        />
+        <div className="border-b border-hairline p-4">
+          <RuleTools />
+        </div>
+        <DataTable<AlertRule>
+          caption="Alert rules"
+          rows={rules.data}
+          columns={[
+            ...ruleCols,
+            {
+              id: "actions",
+              header: <span className="sr-only">Actions</span>,
+              align: "right",
+              cell: (r) => (
+                <div className="flex flex-wrap justify-end gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => ruleActions.test.mutate(r.id)}
+                    loading={ruleActions.test.isPending && ruleActions.test.variables === r.id}
+                  >
+                    Test
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => ruleActions.toggle.mutate({ id: r.id, enabled: !r.enabled })}
+                  >
+                    {r.enabled ? "Turn off" : "Turn on"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Edit ${r.name}`}
+                    onClick={() => setEditing(r)}
+                  >
+                    <Pencil className="size-4" aria-hidden />
+                  </Button>
+                  {r.custom && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-label={`Delete ${r.name}`}
+                      onClick={() => void ruleActions.removeWithConfirm(r)}
+                    >
+                      <Trash2 className="size-4" aria-hidden />
+                    </Button>
+                  )}
+                </div>
+              ),
+            },
+          ]}
+          rowKey={(r) => r.id}
+          loading={rules.isLoading}
+          searchText={(r) => `${r.name} ${r.metric}`}
+          empty={
+            <EmptyState title="No rules yet">Create a rule, or import a rules file.</EmptyState>
+          }
+        />
+      </Panel>
+
+      {com0.data && <Com0Panel cfg={com0.data} isAdmin />}
+      {com0.data?.configured && <InboxPanel />}
+      {editing && (
+        <RuleDialog
+          target={editing === "new" ? undefined : editing}
+          onClose={() => setEditing(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Verdicts from port_access_service._severity, labelled as in the legacy page. */
+const PORT_SEVERITY: Record<string, { health: "ok" | "warn" | "down" | "idle"; label: string }> = {
+  clean: { health: "ok", label: "all hits explained" },
+  unexplained_hits: { health: "down", label: "unexplained hits on model ports" },
+  no_allowlist: { health: "warn", label: "agents without a trusted-IP allowlist" },
+  no_agent_data: { health: "warn", label: "no agent reporting port data" },
+  empty: { health: "idle", label: "no GPU hosts" },
+  disabled: { health: "idle", label: "report disabled" },
+};
+
+export function PortAccessTab() {
+  const q = useQuery(portAccessQuery);
+  const qc = useQueryClient();
+  const report: PortReport | undefined = q.data;
+  const refresh = async () => {
+    qc.setQueryData(
+      portAccessQuery.queryKey,
+      await api<PortReport>("/admin/observability/port-access?refresh=true"),
+    );
+  };
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-3xl text-sm text-ink-muted">
+          {report?.explanation ?? "Checking the ports the GPU agents watch."}
+        </p>
+        <div className="flex items-center gap-2">
+          {report && (
+            <StatusBadge
+              health={PORT_SEVERITY[report.severity]?.health ?? "unknown"}
+              label={PORT_SEVERITY[report.severity]?.label ?? report.severity}
+            />
+          )}
+          <Button
+            variant="secondary"
+            size="md"
+            onClick={() => void refresh()}
+            loading={q.isFetching}
+          >
+            <RefreshCw className="size-4" aria-hidden /> Refresh
+          </Button>
+        </div>
+      </div>
+      {report && (
+        <dl className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <Stat
+            label="Ports watched"
+            value={`${report.totals.ports_watched} (${report.totals.ports_listening} listening)`}
+          />
+          <Stat label="Hits" value={report.totals.hits} />
+          <Stat label="Unexplained hits" value={report.totals.hits_unexplained} />
+          <Stat label="Gateway-routed" value={report.totals.routed_requests} />
+        </dl>
+      )}
+      {report && report.hosts.length === 0 && (
+        <EmptyState title="No GPU hosts report port data">
+          Run the GPU agent with --watch-ports on each model host to see direct connections.
+        </EmptyState>
+      )}
+      {report?.hosts.map((h) => (
+        <PortHostCard key={h.host} host={h} />
+      ))}
+      <ExplainKey />
+    </div>
+  );
+}
+
+/** Map a raw API key to its token hash, as the port-access panel does. Only the hash is returned. */
+function ExplainKey() {
+  const [key, setKey] = useState("");
+  const [hash, setHash] = useState<string>();
+  const explain = useApiMutation(
+    (k: string) =>
+      api<{ key_hash: string | null }>(`/admin/observability/port-access/explain${qs({ key: k })}`),
+    { onSuccess: (r) => setHash(r.key_hash ?? "No token matches this key") },
+  );
+  return (
+    <Panel>
+      <PanelHeader
+        title="Explain an API key"
+        description="Paste a key seen on a port to find which token it belongs to. The key is not stored."
+      />
+      <form
+        className="flex flex-wrap items-end gap-3 p-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (key.trim()) explain.mutate(key.trim());
+        }}
+      >
+        <Field label="API key" className="min-w-64 flex-1">
+          {(p) => (
+            <Input
+              {...p}
+              type="password"
+              autoComplete="off"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+          )}
+        </Field>
+        <Button type="submit" variant="secondary" loading={explain.isPending}>
+          Explain
+        </Button>
+        {hash && (
+          <p role="status" className="readout text-sm">
+            {hash}
+          </p>
+        )}
+      </form>
+    </Panel>
+  );
+}
+
+function PortHostCard({ host: h }: { host: PortHost }) {
+  return (
+    <Panel>
+      <PanelHeader
+        title={h.host}
+        description={`${h.url ?? "no URL"} · egress ${h.egress_ip ?? "—"} · trusted ${h.trusted_ips?.join(", ") || "none configured"}${h.observed_at ? ` · observed ${fmtAge(h.observed_at)}` : ""}`}
+        actions={
+          <span
+            className={
+              h.hits_unexplained > 0
+                ? "text-caption font-semibold text-down"
+                : "text-caption text-ink-muted"
+            }
+          >
+            {h.hits} hits · {h.hits_unexplained} unexplained · {h.gateway_hits} routed
+          </span>
+        }
+      />
+      <div className="space-y-3 p-4">
+        {!h.reporting && (
+          <p className="text-caption text-warn">
+            {h.error ?? "The agent did not report port data."}
+          </p>
+        )}
+        {h.reporting && h.error && <p className="text-caption text-warn">{h.error}</p>}
+        {h.note && <p className="text-caption text-ink-muted">{h.note}</p>}
+        {(h.ports ?? []).map((p) => (
+          <div key={p.port} className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="readout font-semibold">:{p.port}</span>
+            <StatusBadge
+              health={p.listening ? "ok" : "warn"}
+              label={p.listening ? "listening" : "not listening"}
+            />
+            <StatusBadge
+              health={p.gateway_routed ? "ok" : "idle"}
+              label={p.gateway_routed ? "gateway routed here" : "no gateway traffic in window"}
+            />
+            <span className="text-caption text-ink-muted">
+              {[p.kind, (p.engines ?? []).join("/"), (p.models ?? []).join("/")]
+                .filter(Boolean)
+                .join(" · ") || "—"}
+            </span>
+          </div>
+        ))}
+      </div>
+    </Panel>
+  );
+}

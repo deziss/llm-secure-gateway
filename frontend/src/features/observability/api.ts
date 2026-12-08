@@ -1,0 +1,160 @@
+import { queryOptions } from "@tanstack/react-query";
+import { api } from "@/lib/api";
+import type {
+  AgentCompare,
+  AgentInsights,
+  AgentRun,
+  AgentRunDetail,
+  AgentSummary,
+  AlertRule,
+  AlertSummary,
+  Com0Config,
+  GpuHostRow,
+  History,
+  InboxFeed,
+  Incident,
+  IntegrationsResponse,
+  K8sCluster,
+  NodeHostRow,
+  PortReport,
+  Trace,
+} from "./types";
+
+/** Live payload: the same query key as the dashboard fleet board, so both share one cache entry. */
+export { obsLiveQuery } from "@/features/dashboard/fleet";
+
+/** Query string from the defined, non-empty values only. */
+export function qs(o: Record<string, string | number | boolean | null | undefined>): string {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(o))
+    if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
+  const s = p.toString();
+  return s ? `?${s}` : "";
+}
+
+export const historyQuery = (timeframe: string, server?: string, model?: string) =>
+  queryOptions({
+    queryKey: ["observability", "history", timeframe, server ?? "", model ?? ""],
+    queryFn: () => api<History>(`/admin/observability/history${qs({ timeframe, server, model })}`),
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+  });
+
+export const tracesQuery = queryOptions({
+  queryKey: ["observability", "traces"],
+  queryFn: () => api<Trace[]>("/admin/observability/traces?limit=100"),
+  refetchInterval: 3_000,
+});
+
+export const integrationsQuery = queryOptions({
+  queryKey: ["observability", "integrations"],
+  queryFn: () => api<IntegrationsResponse>("/admin/observability/integrations"),
+  refetchInterval: 30_000,
+});
+
+export const portAccessQuery = queryOptions({
+  queryKey: ["observability", "port-access"],
+  queryFn: () => api<PortReport>("/admin/observability/port-access"),
+  staleTime: 30_000,
+});
+
+export const gpuHostsQuery = queryOptions({
+  queryKey: ["observability", "gpu-hosts"],
+  queryFn: () => api<GpuHostRow[]>("/admin/observability/gpu-hosts"),
+});
+
+export const nodeHostsQuery = queryOptions({
+  queryKey: ["observability", "node-hosts"],
+  queryFn: () => api<NodeHostRow[]>("/admin/observability/node-hosts"),
+});
+
+export const k8sClustersQuery = queryOptions({
+  queryKey: ["observability", "k8s-clusters"],
+  queryFn: () => api<K8sCluster[]>("/admin/observability/k8s-clusters"),
+});
+
+export const groupsQuery = queryOptions({
+  queryKey: ["observability", "groups"],
+  queryFn: () => api<{ overrides: Record<string, string[]> }>("/admin/observability/groups"),
+});
+
+export const alertSummaryQuery = queryOptions({
+  queryKey: ["alerts", "summary"],
+  queryFn: () => api<AlertSummary>("/admin/alerts/summary"),
+  refetchInterval: 30_000,
+});
+
+export const incidentsQuery = (state: "firing" | "resolved") =>
+  queryOptions({
+    queryKey: ["alerts", "incidents", state],
+    queryFn: () =>
+      api<{ incidents: Incident[] }>(`/admin/alerts/incidents${qs({ state, limit: 100 })}`).then(
+        (r) => r.incidents,
+      ),
+    refetchInterval: 30_000,
+  });
+
+export const alertRulesQuery = queryOptions({
+  queryKey: ["alerts", "rules"],
+  queryFn: () => api<{ rules: AlertRule[] }>("/admin/alerts/rules").then((r) => r.rules),
+  staleTime: 60_000,
+});
+
+export const alertMetricsQuery = queryOptions({
+  queryKey: ["alerts", "metrics"],
+  queryFn: () =>
+    api<{
+      metrics: { metric: string; target_kind: string; unit: string; description: string }[];
+      comparators: string[];
+      severities: string[];
+    }>("/admin/alerts/metrics"),
+  staleTime: 300_000,
+});
+
+export const com0Query = queryOptions({
+  queryKey: ["notifications", "com0"],
+  queryFn: () => api<Com0Config>("/admin/notifications/com0"),
+});
+
+export const inboxQuery = queryOptions({
+  queryKey: ["notifications", "inbox"],
+  queryFn: () => api<InboxFeed>("/admin/notifications/inbox?limit=25"),
+  refetchInterval: 60_000,
+});
+
+export const agentSummaryQuery = (hours: number) =>
+  queryOptions({
+    queryKey: ["observability", "agents", "summary", hours],
+    queryFn: () => api<AgentSummary>(`/admin/observability/agents/summary${qs({ hours })}`),
+    refetchInterval: 15_000,
+  });
+
+export const agentInsightsQuery = (hours: number) =>
+  queryOptions({
+    queryKey: ["observability", "agents", "insights", hours],
+    queryFn: () => api<AgentInsights>(`/admin/observability/agent-insights${qs({ hours })}`),
+    refetchInterval: 30_000,
+  });
+
+export const agentRunsQuery = (agent: string, status: string) =>
+  queryOptions({
+    queryKey: ["observability", "agents", "runs", agent, status],
+    queryFn: () =>
+      api<{ runs: AgentRun[] }>(
+        `/admin/observability/agent-runs${qs({ limit: 50, agent, status })}`,
+      ).then((r) => r.runs),
+    refetchInterval: 15_000,
+  });
+
+export const agentRunQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["observability", "agents", "run", id],
+    queryFn: () => api<AgentRunDetail>(`/admin/observability/agent-runs/${encodeURIComponent(id)}`),
+  });
+
+export const agentCompareQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["observability", "agents", "compare", id],
+    queryFn: () =>
+      api<AgentCompare>(`/admin/observability/agent-runs/${encodeURIComponent(id)}/compare`),
+  });

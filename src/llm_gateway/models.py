@@ -245,6 +245,8 @@ class OwnerResponse(SQLModel):
     is_active: bool = True
     description: Optional[str] = None
     max_keys: int = 5
+    # Linked auth user, so the UI can show who a project belongs to.
+    user_id: Optional[str] = None
     created_at: datetime
     updated_at: Optional[datetime] = None
 

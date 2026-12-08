@@ -1,0 +1,171 @@
+@import "tailwindcss";
+
+@import "@fontsource-variable/atkinson-hyperlegible-next";
+@import "@fontsource-variable/atkinson-hyperlegible-mono";
+
+/*
+ * Departures Board tokens. The console reads like an airport departures board:
+ * charcoal enamel panels, every status a word you can read from across the room,
+ * signage yellow only where something can be done or is live. Flat colour, no
+ * shadows or gradients; status always pairs a colour with a word.
+ *
+ * Theme switch: `.dark` on <html> (app/theme.ts). Components use only the
+ * semantic names below. `accent` is a fill (dark ink on it in both themes);
+ * `accent-fg` is the accent used as text or an icon on a page surface.
+ */
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --surface-base: #f4f3ef;
+  --surface-raised: #ffffff;
+  --surface-inset: #ecebe6;
+  --surface-rail: #e9e8e3;
+  --surface-cell: #e2e1dc;
+  --hairline: #d9d8d2;
+  --ink: #16181b;
+  --ink-muted: #55585d;
+  --ink-faint: #6c6f74;
+  --accent: #ffc72c;
+  --accent-hover: #ffd459;
+  --accent-ink: #111214;
+  --accent-fg: #8a5a00;
+  --accent-soft: #fff4d1;
+  --ember: #c93a22;
+  --ok: #1f7a4f;
+  --warn: #9a5b00;
+  --down: #c93a22;
+  --info: #0e7490;
+  --ok-soft: #e3f1e9;
+  --warn-soft: #fbf0db;
+  --down-soft: #fbe6e2;
+  --chart-1: #c98a00;
+  --chart-2: #c93a22;
+  --chart-3: #1f7a4f;
+  --chart-4: #2b6cb0;
+  --chart-5: #6c6f74;
+  color-scheme: light;
+}
+
+.dark {
+  --surface-base: #16181b;
+  --surface-raised: #1e2125;
+  --surface-inset: #24282d;
+  --surface-rail: #111316;
+  --surface-cell: #0d0e10;
+  --hairline: #2c3036;
+  --ink: #f2f1ec;
+  --ink-muted: #a3a5a8;
+  --ink-faint: #8b8e92;
+  --accent: #ffc72c;
+  --accent-hover: #ffd459;
+  --accent-ink: #111214;
+  --accent-fg: #ffc72c;
+  --accent-soft: #2b2512;
+  --ember: #e0452b;
+  --ok: #2fb177;
+  --warn: #f0a202;
+  --down: #e0452b;
+  --info: #22d3ee;
+  --ok-soft: #14261d;
+  --warn-soft: #2a2210;
+  --down-soft: #2d1815;
+  --chart-1: #ffc72c;
+  --chart-2: #e0452b;
+  --chart-3: #2fb177;
+  --chart-4: #60a5fa;
+  --chart-5: #8b8e92;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-base: var(--surface-base);
+  --color-raised: var(--surface-raised);
+  --color-inset: var(--surface-inset);
+  --color-rail: var(--surface-rail);
+  --color-hairline: var(--hairline);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-faint: var(--ink-faint);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-fg: var(--accent-fg);
+  --color-cell: var(--surface-cell);
+  --color-ember: var(--ember);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-down: var(--down);
+  --color-info: var(--info);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn-soft: var(--warn-soft);
+  --color-down-soft: var(--down-soft);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+}
+
+@theme {
+  --font-sans: "Atkinson Hyperlegible Next Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Atkinson Hyperlegible Mono Variable", ui-monospace, Menlo, monospace;
+  /* Product type scale, ratio ~1.2, fixed rem (no fluid type in an operations UI). */
+  --text-micro: 0.6875rem;
+  --text-micro--line-height: 1rem;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1.125rem;
+  --radius-control: 0.25rem;
+  --radius-panel: 0.125rem;
+  --spacing-sidebar: 15rem;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@layer base {
+  html {
+    background: var(--color-base);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    caret-color: var(--color-accent-fg);
+    scrollbar-color: color-mix(in oklab, var(--color-ink-muted) 40%, transparent) transparent;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--color-accent) 28%, transparent);
+    color: var(--color-ink);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-accent-fg);
+    outline-offset: 2px;
+  }
+  a {
+    text-underline-offset: 3px;
+  }
+  /* Numbers line up in every table, KPI and axis. */
+  table,
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+  /* Readouts (KPIs, table figures) are set in the mono: measurement, not costume. */
+  .readout {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  /* Signage labels: small, uppercase, tracked. */
+  .sign {
+    font-size: var(--text-caption);
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      /* biome-ignore lint/complexity/noImportantStyles: reduced motion must beat every component */
+      animation-duration: 1ms !important;
+      /* biome-ignore lint/complexity/noImportantStyles: same */
+      transition-duration: 1ms !important;
+    }
+  }
+}

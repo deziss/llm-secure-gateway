@@ -1,113 +1,76 @@
 """
 Regression tests guaranteeing the admin UI stays fully self-hosted.
 
-The dashboard used to pull Tailwind, jQuery, DataTables, marked, highlight.js
-and umap-js from public CDNs.  On an air-gapped or egress-filtered host that
-left the UI unstyled and, because DataTables never loaded, completely unusable.
-Every library is now vendored under ``static/``.
-
-These tests fail the build if a CDN reference creeps back in.
+The old dashboard once pulled Tailwind, jQuery and friends from public CDNs; on
+an air-gapped or egress-filtered host that left it unusable. The React UI in
+``frontend/`` bundles every dependency (fonts included) with Vite, and the CSP
+is 'self'-only. These tests fail the build if an external asset creeps back in.
 """
 import re
 from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).resolve().parents[1] / "src" / "llm_gateway"
-TEMPLATES = SRC / "templates"
-STATIC = SRC / "static"
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src" / "llm_gateway"
+FRONTEND = ROOT / "frontend"
+BUILT = SRC / "static" / "app"
 
-# Matches src="..." / href="..." pointing at an absolute external URL.
-EXTERNAL_ASSET_RE = re.compile(
-    r"""<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["'](https?:)?//[^"']+["']""",
+EXTERNAL_TAG_RE = re.compile(
+    r"""<(?:script|link|img|iframe)\b[^>]*?\b(?:src|href)\s*=\s*["'](?:https?:)?//[^"']+["']""",
     re.IGNORECASE | re.DOTALL,
 )
-
-# Matches local asset references we expect to resolve on disk.
-LOCAL_ASSET_RE = re.compile(
-    r"""<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["'](/static/[^"']+)["']""",
-    re.IGNORECASE | re.DOTALL,
-)
+EXTERNAL_CSS_RE = re.compile(r"""(?:@import\s+|url\(\s*)["']?(?:https?:)?//""", re.IGNORECASE)
+EXTERNAL_IMPORT_RE = re.compile(r"""\b(?:from|import)\s*\(?\s*["']https?://""")
 
 
-def _templates():
-    return sorted(TEMPLATES.rglob("*.html"))
+def _sources():
+    files = [FRONTEND / "index.html"]
+    for ext in ("*.ts", "*.tsx", "*.css"):
+        files += sorted((FRONTEND / "src").rglob(ext))
+    return [f for f in files if f.is_file()]
 
 
-def test_templates_exist():
-    assert _templates(), f"no templates found under {TEMPLATES}"
+def test_frontend_sources_exist():
+    assert (FRONTEND / "index.html").is_file()
+    assert len(_sources()) > 10
 
 
-@pytest.mark.parametrize("template", _templates(), ids=lambda p: p.name)
-def test_no_external_script_or_stylesheet(template):
-    """No template may load JS or CSS from an external origin."""
-    matches = EXTERNAL_ASSET_RE.findall(template.read_text())
-    assert not matches, (
-        f"{template.relative_to(TEMPLATES)} loads an external asset. "
-        "Vendor it under src/llm_gateway/static/ and reference it as /static/..."
-    )
+@pytest.mark.parametrize("path", _sources(), ids=lambda p: str(p.relative_to(FRONTEND)))
+def test_no_external_assets_in_frontend_sources(path):
+    text = path.read_text()
+    assert not EXTERNAL_TAG_RE.search(text), f"{path.name} loads a tag from an external origin"
+    assert not EXTERNAL_CSS_RE.search(text), f"{path.name} imports CSS or a font from an external origin"
+    assert not EXTERNAL_IMPORT_RE.search(text), f"{path.name} imports a module from a URL"
 
 
-@pytest.mark.parametrize("template", _templates(), ids=lambda p: p.name)
-def test_no_cdn_document_write_fallback(template):
-    """document.write() CDN fallbacks defeat the point of vendoring."""
-    text = template.read_text()
-    assert "document.write" not in text, (
-        f"{template.relative_to(TEMPLATES)} contains a document.write() fallback"
-    )
+def test_built_bundle_is_self_hosted():
+    """When the bundle is built (Docker image, `make frontend`), check what actually ships."""
+    index = BUILT / "index.html"
+    if not index.is_file():
+        pytest.skip("frontend not built")
+    assert not EXTERNAL_TAG_RE.search(index.read_text())
+    for css in BUILT.rglob("*.css"):
+        assert not EXTERNAL_CSS_RE.search(css.read_text()), f"{css.name} references an external URL"
 
 
-@pytest.mark.parametrize("template", _templates(), ids=lambda p: p.name)
-def test_local_assets_resolve(template):
-    """Every /static/... reference must exist on disk."""
-    for ref in LOCAL_ASSET_RE.findall(template.read_text()):
-        # Strip cache-busting query strings and fragments (e.g. "?v=4").
-        path = ref.split("?", 1)[0].split("#", 1)[0]
-        target = STATIC / path[len("/static/"):]
-        assert target.is_file(), (
-            f"{template.relative_to(TEMPLATES)} references missing asset {ref}"
-        )
+def test_fonts_are_bundled_packages():
+    pkg = (FRONTEND / "package.json").read_text()
+    assert "@fontsource-variable/" in pkg
+    css = (FRONTEND / "src" / "styles" / "app.css").read_text()
+    assert "fonts.googleapis" not in css and "fonts.gstatic" not in css
 
 
-def test_vendored_libraries_present():
-    """The libraries the UI cannot function without are checked into the repo."""
-    required = [
-        "js/jquery.min.js",
-        "js/jquery.dataTables.min.js",
-        "js/chart.umd.min.js",
-        "js/lucide.min.js",
-        "js/purify.min.js",
-        "js/umap-js.min.js",
-        "js/marked.min.js",
-        "js/highlight.min.js",
-        "css/tailwind.min.css",
-        "css/jquery.dataTables.min.css",
-        "css/highlight-github-dark.min.css",
-    ]
-    missing = [name for name in required if not (STATIC / name).is_file()]
-    assert not missing, f"vendored assets missing: {missing}"
-
-
-def test_csp_allows_no_external_origins():
-    """
-    A 'self'-only script-src/style-src is what makes the fix permanent: a
-    re-added CDN tag is blocked by the browser instead of quietly shipping.
-    """
+def test_csp_allows_no_external_origins_or_inline_script():
     source = (SRC / "middleware.py").read_text()
     csp_block = source.split('Content-Security-Policy"] = (', 1)[1].split(")", 1)[0]
-    assert "http://" not in csp_block and "https://" not in csp_block, (
-        "Content-Security-Policy still whitelists external origins:\n" + csp_block
-    )
+    assert "http://" not in csp_block and "https://" not in csp_block, csp_block
+    assert "script_src = \"'self'\"" in source
 
 
-def test_tailwind_build_is_class_based_dark_mode():
-    """
-    The local Tailwind build must emit .dark rules, not prefers-color-scheme;
-    the UI toggles themes by adding .dark to <html>.
-    """
-    css = (STATIC / "css" / "tailwind.min.css").read_text()
-    assert "prefers-color-scheme" not in css, (
-        "tailwind.min.css was built with darkMode:'media'; "
-        "set darkMode:'class' in tailwind.config.js and re-run ./build-css.sh"
-    )
-    assert ".dark" in css, "tailwind.min.css contains no .dark variants"
+def test_legacy_ui_is_gone():
+    """The Jinja admin pages and vendored jQuery stack were retired in 2.0."""
+    assert not (SRC / "static" / "js").exists()
+    assert not (SRC / "static" / "css").exists()
+    leftovers = [p.name for p in (SRC / "templates").glob("*.html")]
+    assert not leftovers, f"legacy templates still shipped: {leftovers}"

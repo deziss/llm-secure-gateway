@@ -73,6 +73,41 @@ jobs:
             llm-gateway:test \
             python -m pytest tests/ -v --tb=short
 
+  # The React admin UI (frontend/). Lint, types, unit tests and a production
+  # build; the Docker image builds it again in its own `frontend` stage.
+  frontend:
+    name: Frontend (lint, types, tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint (Biome)
+        run: pnpm lint:ci
+
+      - name: Type-check
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
   # Cheap guard for the deploy path: a typo or bad interpolation in any of these
   # files otherwise only surfaces for whoever is trying to deploy.
   deploy-config:

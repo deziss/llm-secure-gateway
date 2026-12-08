@@ -324,24 +324,24 @@ Provider keys (`providerkey.encrypted_key`) and model-server API keys (`llmbacke
 
 ---
 
-## Static Assets
+## Admin UI
 
-Frontend JavaScript is served from `src/llm_gateway/static/js/` via FastAPI's `StaticFiles` mount at `/static`.
+The admin UI is a React single-page app in `frontend/` (React 19, Vite 8, TanStack Router + Query,
+Tailwind CSS 4, Base UI, uPlot). `make frontend` (or the Dockerfile's `frontend` stage) builds it into
+`src/llm_gateway/static/app/`, which `routers/spa.py` serves at `/app`:
 
-| File | Purpose |
-|---|---|
-| `globals.js` | `BASE_URL`, `USER_ROLE`, `fetchWithCsrf()`, `logout()` |
-| `ui-components.js` | `showToast()`, `showConfirm()`, `getInitials()`, `getAvatarColor()`, `escapeHtml()` |
-| `dashboard.js` | Dashboard metrics polling and chart rendering |
-| `backends.js` | Backend CRUD, model sync, health check UI |
-| `owners.js` | Owner/permission/key management UI |
-| `users.js` | User management and invite UI |
-| `settings.js` | System settings toggle and invite code management |
-| `playground.js` | API playground request builder |
-| `chat-playground.js` | Chat interface with streaming support |
-| `embedding-playground.js` | Embedding visualization with UMAP |
+- `/app/assets/*` — content-hashed bundles, cached for a year (`immutable`).
+- every other `/app/*` path — `index.html` (`no-store`), so client routes survive a reload.
+- `GET /admin/ui/context` — bootstrap JSON: signed-in user and role, license capabilities, tier,
+  registration flag, remember-me days, dev-mode flag, policy scope options.
 
-All state-changing UI requests use `fetchWithCsrf()` which automatically includes the CSRF token from the `csrf_token` cookie in the `X-CSRF-Token` header.
+The UI talks only to the existing JSON APIs under `/admin` and `/auth` with the session cookie and the
+CSRF double-submit header. It ships no inline script and no CDN asset, so the CSP is
+`script-src 'self'`. Pre-2.0 page URLs (`/admin/dashboard`, `/admin/view/*`, `/auth/login`, …)
+redirect to their `/app` routes (`routers/ui.py`). `/static` now only carries the logo and favicon.
+
+Development: `make frontend-dev` runs Vite on :5173 and proxies API calls to `GATEWAY_URL`
+(default `http://localhost:8000`). `make frontend-check` runs Biome, TypeScript and Vitest.
 
 ---
 

@@ -781,7 +781,7 @@ async def stream(request: Request, session: AsyncSession = Depends(get_session),
 
 
 @router.get("/traces")
-async def list_recent_traces(limit: int = 100):
+async def list_recent_traces(limit: int = 100, user=Depends(require_manager)):
     """Retrieve in-memory traces for the live trace waterfall explorer."""
     buf = get_trace_buffer()
     return [t.model_dump() for t in buf.get_all(limit=limit)]

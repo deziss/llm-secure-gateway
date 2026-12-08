@@ -1,5 +1,20 @@
 # Upgrade Guide
 
+## Upgrading to v2.0.0: new admin UI
+
+- **The admin UI moved to `/app`.** Old URLs redirect, so bookmarks and links in sent emails keep
+  working. Sign-in, sessions, roles, API keys and every JSON API are unchanged; no migration.
+- **Reverse proxies**: if you route the admin UI by path, add `/app` (and `/app/assets`) next to
+  `/admin` and `/auth`. Assets under `/app/assets/` are content-hashed and sent with a one-year
+  `immutable` cache header; `index.html` is `no-store`.
+- **Building from source** needs Node 24 and pnpm (via `corepack enable`) for `make frontend`, or
+  just build the Docker image, which does it in a `frontend` stage. Running from a source checkout
+  without building shows a 503 page at `/app` that says to run `make frontend`.
+- **CSP is stricter** (`script-src 'self'`, no `'unsafe-inline'`). If you injected inline scripts
+  into the old templates (analytics, banners), they no longer run; the templates are gone.
+- Custom forks that edited `src/llm_gateway/templates/*.html` or `static/js/*.js` must port those
+  changes to `frontend/src/`.
+
 ## Upgrading to v1.2.0: inference engines, Ray Serve, Docker and Kubernetes tracking
 
 - **Migrations** `021_server_metrics_url` (nullable `metrics_url`, `dashboard_url` on

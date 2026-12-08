@@ -61,13 +61,14 @@ class SecurityHeadersMiddleware:
                 headers["X-Frame-Options"] = "DENY"
                 headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
                 headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-                # Every front-end library is vendored under /static, so the policy is
-                # 'self'-only.  Keeping it strict is what prevents a CDN dependency from
-                # silently creeping back in: any re-added <script src="https://..."> is
-                # blocked by the browser during development instead of shipping.
+                # The admin UI (/app) is a built bundle with no inline script and no CDN
+                # dependency, so script-src is 'self' only. Keeping it strict is what
+                # stops a CDN or inline script from silently creeping back in: the
+                # browser blocks it during development instead of it shipping.
+                script_src = "'self'"
                 headers["Content-Security-Policy"] = (
                     "default-src 'self'; "
-                    "script-src 'self' 'unsafe-inline'; "
+                    f"script-src {script_src}; "
                     "style-src 'self' 'unsafe-inline'; "
                     "font-src 'self' data:; "
                     "img-src 'self' data:; "
@@ -179,8 +180,11 @@ class AuthMiddleware:
         # downstream routers see request.state.user exactly as before.
         request = Request(scope)
 
-        # Skip auth for docs, health, root, and admin
-        if request.url.path in ["/", "/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"] or request.url.path.startswith(("/admin", "/auth", "/static", "/api/v1/bots", "/api/client-snippets")):
+        # Skip auth for docs, health, root, admin, and the React UI shell
+        # (/app serves only static files; every data call it makes goes to
+        # /admin or /auth, which enforce the session themselves).
+        path = request.url.path
+        if path in ["/", "/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico", "/app"] or path.startswith(("/admin", "/auth", "/static", "/app/", "/api/v1/bots", "/api/client-snippets")):
             await self.app(scope, receive, send)
             return
 

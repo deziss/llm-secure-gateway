@@ -50,7 +50,7 @@ class EmailService:
 
     async def send_welcome_email(self, user_email: str) -> None:
         subject = "Welcome to LLM Gateway"
-        context = {"email": user_email, "login_url": f"{APP_BASE_URL}/auth/login"}
+        context = {"email": user_email, "login_url": f"{APP_BASE_URL}/app/login"}
         html = self._render_template("welcome.html", context)
         await self._send(user_email, subject, html)
 
@@ -59,7 +59,7 @@ class EmailService:
 
     async def send_reset_password_email(self, user_email: str, token: str, base_url: str) -> None:
         subject = "Reset Your Password 🔑"
-        reset_link = f"{base_url}/auth/reset_password?token={token}"
+        reset_link = f"{base_url}/app/reset-password?token={token}"
         context = {"email": user_email, "reset_link": reset_link}
         html = self._render_template("reset_password.html", context)
         await self._send(user_email, subject, html)

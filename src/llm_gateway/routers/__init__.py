@@ -9,6 +9,7 @@ from .audit import router as audit_router
 from .dashboard import router as dashboard_router
 from .bots import router as bots_router
 from .ui import router as ui_router
+from .spa import router as spa_router
 from .auth_aux import router as auth_aux_router
 
 from .aliases import router as aliases_router

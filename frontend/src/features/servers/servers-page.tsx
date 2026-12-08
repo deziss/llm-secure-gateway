@@ -1,0 +1,331 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Plus, RefreshCw } from "lucide-react";
+import { useMemo, useState } from "react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm";
+import { type Column, DataTable } from "@/components/ui/data-table";
+import { Flap, type FlapTone } from "@/components/ui/flap";
+import { Badge, EmptyState, Page, PageHeader } from "@/components/ui/page";
+import { Panel } from "@/components/ui/panel";
+import { Skeleton } from "@/components/ui/skeleton";
+import { type Health, StatusBadge } from "@/components/ui/status";
+import { useUIContext } from "@/features/session/api";
+import { api } from "@/lib/api";
+import { fmtAge } from "@/lib/format";
+import { useApiMutation } from "@/lib/mutation";
+import {
+  type CircuitRow,
+  circuitQuery,
+  enc,
+  type ModelServer,
+  serversKeys,
+  serversQuery,
+} from "./api";
+import { type HealthView, useHealth } from "./health";
+import { circuitView, serverTypeLabel } from "./logic";
+import { ManageModelsDialog, ModelListDialog } from "./models-dialog";
+import { ServerFormDialog } from "./server-form";
+
+type Dialog = { kind: "form"; name?: string } | { kind: "list" | "models"; name: string } | null;
+
+const FLAP: Record<HealthView["phase"], { word: string; tone: FlapTone }> = {
+  checking: { word: "Checking", tone: "idle" },
+  online: { word: "Online", tone: "ok" },
+  offline: { word: "Offline", tone: "down" },
+};
+
+function HealthCell({ view }: { view?: HealthView }) {
+  const phase = view?.phase ?? "checking";
+  const f = FLAP[phase];
+  let detail: string | null = null;
+  if (view?.phase === "online" && view.result.checked_path) {
+    detail = `${view.result.checked_path} HTTP ${view.result.http_status}`;
+  } else if (view?.phase === "offline") {
+    detail = view.error ?? "No probe path answered";
+  }
+  return (
+    <div className="grid gap-1">
+      <Flap word={f.word} status={f.tone} label={`Health: ${f.word}`} />
+      {detail && <span className="readout text-micro text-ink-muted">{detail}</span>}
+    </div>
+  );
+}
+
+export function ServersPage() {
+  const ctx = useUIContext();
+  const isAdmin = ctx.user?.role === "admin";
+  const qc = useQueryClient();
+  const servers = useQuery(serversQuery);
+  const circuit = useQuery(circuitQuery);
+  const rows = servers.data;
+  const names = useMemo(() => (rows ?? []).map((s) => s.name), [rows]);
+  const { views, recheck } = useHealth(names);
+  const [dialog, setDialog] = useState<Dialog>(null);
+
+  const circuitByName = useMemo(() => {
+    const m = new Map<string, CircuitRow>();
+    for (const c of circuit.data ?? []) m.set(c.name, c);
+    return m;
+  }, [circuit.data]);
+
+  const byName = (name?: string): ModelServer | undefined =>
+    name ? rows?.find((s) => s.name === name) : undefined;
+
+  const syncOne = useApiMutation(
+    (name: string) =>
+      api<{ count: number }>(`/admin/servers/${enc(name)}/sync-models`, { method: "POST" }),
+    {
+      success: (r, name) => `${name}: ${r.count} models synced`,
+      invalidate: [serversKeys.list, serversKeys.circuit],
+    },
+  );
+
+  const syncAll = useApiMutation(
+    async (list: string[]) => {
+      const results = await Promise.allSettled(
+        list.map((n) =>
+          api<{ count: number }>(`/admin/servers/${enc(n)}/sync-models`, { method: "POST" }),
+        ),
+      );
+      return list.filter((_, i) => results[i]?.status === "rejected");
+    },
+    {
+      onSuccess: (failed, list) => {
+        if (failed.length === 0) toast.success(`All ${list.length} servers synced`);
+        else
+          toast.warning(
+            `Sync incomplete: ${failed.join(", ")} did not return a model list. Check the base URL and API key.`,
+          );
+      },
+      invalidate: [serversKeys.list, serversKeys.circuit],
+    },
+  );
+
+  const removeServer = useApiMutation(
+    (name: string) => api(`/admin/servers/${enc(name)}`, { method: "DELETE" }),
+    {
+      success: (_r, name) => `Server '${name}' removed`,
+      invalidate: [serversKeys.list, serversKeys.circuit],
+    },
+  );
+
+  const confirm = useConfirm();
+  const onDelete = async (s: ModelServer) => {
+    const ok = await confirm({
+      title: `Revoke ${s.name}?`,
+      body: "Requests routed to this server stop at once. If an alias still points here, the gateway refuses the delete and says which one.",
+      confirmLabel: "Revoke server",
+      danger: true,
+    });
+    if (ok) removeServer.mutate(s.name);
+  };
+
+  const onTest = async (s: ModelServer) => {
+    const view = await recheck(s.name);
+    if (view.phase === "online") toast.success(`${s.name} is reachable`);
+    else toast.error(`${s.name} is unreachable. No probe path answered in time.`);
+  };
+
+  const columns: Column<ModelServer>[] = [
+    {
+      id: "name",
+      header: "Server",
+      sortValue: (s) => s.name,
+      cell: (s) => (
+        <div className="min-w-0">
+          <div className="font-semibold text-ink">{s.name}</div>
+          <div className="readout truncate text-caption text-ink-muted">{s.base_url}</div>
+        </div>
+      ),
+    },
+    {
+      id: "type",
+      header: "Type and health",
+      sortValue: (s) => views[s.name]?.phase ?? "checking",
+      cell: (s) => (
+        <div className="grid justify-items-start gap-2">
+          <Badge>{serverTypeLabel(s.backend_type)}</Badge>
+          <HealthCell view={views[s.name]} />
+        </div>
+      ),
+    },
+    {
+      id: "circuit",
+      header: "Circuit",
+      sortValue: (s) => circuitByName.get(s.name)?.state ?? "",
+      cell: (s) => {
+        const c = circuitByName.get(s.name);
+        if (!c) return <span className="text-caption text-ink-faint">No traffic yet</span>;
+        const v = circuitView(c.state);
+        return (
+          <div className="grid justify-items-start gap-1">
+            <StatusBadge health={v.tone as Health} label={v.label} />
+            <span className="readout text-micro text-ink-muted">
+              {c.avg_latency_ms != null
+                ? `${Math.round(c.avg_latency_ms)} ms avg`
+                : "no latency yet"}
+            </span>
+          </div>
+        );
+      },
+    },
+    {
+      id: "models",
+      header: "Models",
+      align: "right",
+      sortValue: (s) => s.models.length,
+      cell: (s) => (
+        <button
+          type="button"
+          className="readout rounded-control px-2 py-1 text-sm font-semibold text-ink underline-offset-4 hover:underline"
+          onClick={() => setDialog({ kind: "list", name: s.name })}
+          aria-label={`${s.models.length} models on ${s.name}. Show list.`}
+        >
+          {s.models.length}
+        </button>
+      ),
+    },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      cell: (s) => (
+        <div className="flex flex-wrap justify-end gap-1">
+          {s.backend_type === "ollama" && isAdmin && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setDialog({ kind: "models", name: s.name })}
+            >
+              Manage models
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => onTest(s)}
+            loading={views[s.name]?.phase === "checking"}
+          >
+            Test connection
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => syncOne.mutate(s.name)}
+            loading={syncOne.isPending && syncOne.variables === s.name}
+          >
+            Sync models
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setDialog({ kind: "form", name: s.name })}
+          >
+            Edit
+          </Button>
+          <Button size="sm" variant="ghost" className="text-down" onClick={() => onDelete(s)}>
+            Delete
+          </Button>
+        </div>
+      ),
+    },
+  ];
+
+  const listDialogServer = dialog && dialog.kind !== "form" ? byName(dialog.name) : undefined;
+  const formServer = dialog?.kind === "form" ? byName(dialog.name) : undefined;
+
+  return (
+    <Page>
+      <PageHeader
+        title="Model servers"
+        description="Upstreams the gateway routes to. Health is probed on load; circuit state is the live breaker."
+        actions={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => syncAll.mutate(names)}
+              loading={syncAll.isPending}
+              disabled={names.length === 0}
+            >
+              <RefreshCw aria-hidden />
+              Sync all models
+            </Button>
+            <Button variant="primary" onClick={() => setDialog({ kind: "form" })}>
+              <Plus aria-hidden />
+              Add server
+            </Button>
+          </>
+        }
+      />
+
+      {servers.isError ? (
+        <Panel className="grid place-items-center gap-3 p-8 text-center">
+          <p className="text-sm text-ink">
+            Couldn't load model servers.{" "}
+            {servers.error instanceof Error ? servers.error.message : ""}
+          </p>
+          <Button onClick={() => servers.refetch()}>Try again</Button>
+        </Panel>
+      ) : (
+        <Panel>
+          {servers.isPending ? (
+            <div className="grid gap-2 p-4">
+              <Skeleton className="h-10" />
+              <Skeleton className="h-10" />
+            </div>
+          ) : (
+            <DataTable
+              caption="Model servers"
+              rows={rows}
+              columns={columns}
+              rowKey={(s) => s.name}
+              searchText={(s) => `${s.name} ${s.base_url} ${s.backend_type}`}
+              searchLabel="Filter servers"
+              initialSort={{ id: "name" }}
+              pageSize={25}
+              empty={
+                <EmptyState
+                  title="No model servers yet"
+                  action={
+                    <Button variant="primary" onClick={() => setDialog({ kind: "form" })}>
+                      Add server
+                    </Button>
+                  }
+                >
+                  Add an Ollama, vLLM or OpenAI-compatible server. Models appear here after the
+                  first sync.
+                </EmptyState>
+              }
+            />
+          )}
+        </Panel>
+      )}
+
+      {circuit.isError && (
+        <p className="text-caption text-ink-muted">
+          Circuit state is unavailable right now. Health above is still live.
+        </p>
+      )}
+      {servers.dataUpdatedAt > 0 && (
+        <p className="readout text-micro text-ink-faint">Listed {fmtAge(servers.dataUpdatedAt)}</p>
+      )}
+
+      <ServerFormDialog
+        key={dialog?.kind === "form" ? `form-${dialog.name ?? "new"}` : "form-closed"}
+        open={dialog?.kind === "form"}
+        onOpenChange={(o) => !o && setDialog(null)}
+        server={formServer}
+      />
+      <ModelListDialog server={listDialogServer} onOpenChange={(o) => !o && setDialog(null)} />
+      <ManageModelsDialog
+        server={dialog?.kind === "models" ? byName(dialog.name) : undefined}
+        onOpenChange={(o) => {
+          if (!o) {
+            setDialog(null);
+            void qc.invalidateQueries({ queryKey: serversKeys.list });
+          }
+        }}
+      />
+    </Page>
+  );
+}

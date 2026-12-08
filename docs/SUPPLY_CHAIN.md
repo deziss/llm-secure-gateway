@@ -26,11 +26,11 @@ package is public and inspects anonymously.
 
 ```bash
 # Provenance: which commit and workflow built this image?
-docker buildx imagetools inspect ghcr.io/deziss/llm-secure-gateway:1.2.0 \
+docker buildx imagetools inspect ghcr.io/deziss/llm-secure-gateway:2.0.0 \
   --format '{{json .Provenance}}' | jq -r '.predicate.buildDefinition.invocationURI, .subject[0].name'
 
 # SBOM: what is inside?
-docker buildx imagetools inspect ghcr.io/deziss/llm-secure-gateway:1.2.0 \
+docker buildx imagetools inspect ghcr.io/deziss/llm-secure-gateway:2.0.0 \
   --format '{{json .SBOM}}'
 ```
 

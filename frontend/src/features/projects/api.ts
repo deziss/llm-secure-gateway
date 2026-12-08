@@ -1,0 +1,181 @@
+import { queryOptions } from "@tanstack/react-query";
+import { api } from "@/lib/api";
+
+/** "user" is shown as Personal, "project" as Team (legacy owners.js). */
+export type OwnerType = "user" | "project";
+
+export interface Owner {
+  id: string;
+  type: OwnerType;
+  name: string;
+  email: string | null;
+  description: string | null;
+  block_endpoints: boolean;
+  is_active: boolean;
+  max_keys: number;
+  created_at: string;
+  updated_at: string | null;
+  /** Not in the current OwnerResponse; read it only if the API starts returning it. */
+  user_id?: string | null;
+}
+
+export interface ApiKey {
+  prefix: string;
+  owner_id: string;
+  scopes: string[];
+  expires_at: string | null;
+  created_at: string;
+  is_active: boolean;
+  rate_limit_rpm: number | null;
+  rate_limit_tpm: number | null;
+  max_concurrency: number | null;
+  monthly_budget_usd: number | null;
+  rotated_from: string | null;
+  rotated_at: string | null;
+  rotation_grace_days: number;
+  rotate_interval_days: number | null;
+}
+
+/** Returned once by POST /admin/keys and POST /admin/keys/{prefix}/rotate. */
+export interface IssuedKey {
+  api_key: string;
+  prefix: string;
+  owner_id: string;
+  scopes: string[];
+  created_at: string;
+  expires_at: string | null;
+}
+
+export interface OwnerPermission {
+  id: number;
+  owner_id: string;
+  backend_name: string;
+  allowed_models: string[];
+  created_at: string;
+}
+
+export interface BackendName {
+  name: string;
+}
+
+export interface ProjectBody {
+  id?: string;
+  name: string;
+  email: string | null;
+  type: OwnerType;
+  description: string | null;
+  max_keys: number;
+  block_endpoints: boolean;
+  is_active?: boolean;
+}
+
+export interface KeyCreateBody {
+  owner: string;
+  scopes: string[];
+  rate_limit_rpm?: number;
+  rate_limit_tpm?: number;
+  max_concurrency?: number;
+}
+
+export interface Snippets {
+  claude_code?: string;
+  cursor?: string;
+  continue_dev?: string;
+  python_openai?: string;
+  python_anthropic?: string;
+  curl_openai?: string;
+  curl_anthropic?: string;
+}
+
+const enc = encodeURIComponent;
+
+export const ownersQuery = queryOptions({
+  queryKey: ["projects", "owners"],
+  queryFn: () => api<Owner[]>("/admin/projects?limit=500"),
+});
+
+export const ownerKeysQuery = (ownerId: string) =>
+  queryOptions({
+    queryKey: ["projects", "keys", ownerId],
+    queryFn: () => api<ApiKey[]>(`/admin/projects/${enc(ownerId)}/keys?limit=500`),
+  });
+
+export const ownerPermissionsQuery = (ownerId: string) =>
+  queryOptions({
+    queryKey: ["projects", "permissions", ownerId],
+    queryFn: () => api<OwnerPermission[]>(`/admin/projects/${enc(ownerId)}/permissions?limit=500`),
+  });
+
+export const backendNamesQuery = queryOptions({
+  queryKey: ["projects", "backends"],
+  queryFn: () => api<BackendName[]>("/admin/servers?limit=100"),
+});
+
+/** Managers and admins only: the Users list is refused to developers. */
+export const userEmailsQuery = queryOptions({
+  queryKey: ["projects", "user-emails"],
+  queryFn: () => api<{ id: string; email: string }[]>("/admin/users?limit=1000"),
+});
+
+/** Admin only; the expiry note in the issue dialog is skipped for everyone else. */
+export const keyExpiryDaysQuery = queryOptions({
+  queryKey: ["projects", "key-expiry-days"],
+  queryFn: async () => {
+    const rows = await api<{ key: string; value: string }[]>("/admin/settings");
+    const v = rows.find((r) => r.key === "KEY_EXPIRY_DAYS")?.value;
+    const n = Number.parseInt(v ?? "0", 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  },
+  retry: false,
+});
+
+export const snippetsQuery = (key: string, model: string) =>
+  queryOptions({
+    queryKey: ["projects", "snippets", key, model],
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (key) params.set("key", key);
+      if (model) params.set("model", model);
+      return api<Snippets>(`/api/client-snippets?${params.toString()}`);
+    },
+    staleTime: 60_000,
+  });
+
+export const createProject = (body: ProjectBody) =>
+  api<Owner>("/admin/projects", {
+    method: "POST",
+    body: body as unknown as Record<string, unknown>,
+  });
+
+export const updateProject = (id: string, body: Partial<ProjectBody>) =>
+  api<Owner>(`/admin/projects/${enc(id)}`, {
+    method: "PATCH",
+    body: body as unknown as Record<string, unknown>,
+  });
+
+export const deleteProject = (id: string) =>
+  api(`/admin/projects/${enc(id)}`, { method: "DELETE" });
+
+export const issueKey = (body: KeyCreateBody) =>
+  api<IssuedKey>("/admin/keys", {
+    method: "POST",
+    body: body as unknown as Record<string, unknown>,
+  });
+
+export const revokeKey = (prefix: string) =>
+  api(`/admin/keys/${enc(prefix)}`, { method: "DELETE" });
+
+export const rotateKey = (prefix: string, graceDays?: number) =>
+  api<IssuedKey>(`/admin/keys/${enc(prefix)}/rotate`, {
+    method: "POST",
+    body: graceDays === undefined ? {} : { grace_days: graceDays },
+  });
+
+export const addPermission = (ownerId: string, backend: string, models: string[]) =>
+  api<OwnerPermission>(`/admin/projects/${enc(ownerId)}/permissions`, {
+    method: "POST",
+    body: { backend_name: backend, allowed_models: models, allowed_endpoints: ["*"] },
+  });
+
+export const removePermission = (ownerId: string, permissionId: number) =>
+  api(`/admin/projects/${enc(ownerId)}/permissions/${permissionId}`, { method: "DELETE" });

@@ -119,14 +119,17 @@ Liveness probe. No authentication required.
 ```
 
 ### `GET /admin/dashboard`
-Returns admin dashboard HTML (UI endpoint).
+Redirects to the admin UI at `/app/` (kept for old bookmarks).
+
+### `GET /admin/ui/context`
+Bootstrap for the admin UI: `{version, user|null, caps, tier, registration, remember_days,
+allow_insecure_http, scope_options}`. Answers 200 when signed out (`user: null`).
 
 ### Dashboard data endpoints
 
 The dashboard page asks for each card on **its own schedule** instead of pulling one
 big payload every 30 s, so these endpoints exist separately. Each card's refresh
-cadence is configurable in the dashboard's **Customise** menu and is floored by a
-server-defined minimum; all responses carry `Cache-Control` / `ETag` validators, and
+cadence is floored by a server-defined minimum; all responses carry `Cache-Control` / `ETag` validators, and
 `/spend` is additionally long-cached because it only buckets by day.
 
 | Endpoint | Feeds | Default / minimum cadence |

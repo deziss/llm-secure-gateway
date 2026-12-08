@@ -43,6 +43,11 @@ def test_remember_days_clamped(monkeypatch):
 
 def test_login_page_offers_remember_me():
     from pathlib import Path
-    html = (Path(users.__file__).resolve().parents[1] / "templates" / "login.html").read_text()
-    assert 'id="login-remember"' in html and "/auth/cookie-remember/login" in html
-    assert "localStorage.setItem(\"login.remember\"" in html and "password" not in html.split('localStorage.setItem("login.remember"')[1][:80]
+    session = Path(users.__file__).resolve().parents[3] / "frontend" / "src" / "features" / "session"
+    api = (session / "api.ts").read_text()
+    form = (session / "login-form.tsx").read_text()
+    assert "/auth/cookie-remember/login" in api and "/auth/cookie/login" in api
+    # Only the checkbox choice is remembered, never the password.
+    assert 'REMEMBER_KEY = "login.remember"' in form
+    assert "localStorage.setItem(REMEMBER_KEY, remember" in form
+    assert "password" not in form.split("localStorage.setItem(REMEMBER_KEY")[1][:60]

@@ -9,7 +9,7 @@ __pycache__/
 # Virtual Environments
 # =========================
 venv/
-.venv/
+.venv*
 env/
 ENV/
 
@@ -95,7 +95,6 @@ cookies.txt
 # =========================
 # Workspace tools
 # =========================
-.qoder/
 node_modules/
 package-lock.json
 graphify-out/
@@ -123,6 +122,9 @@ import_gateway_data.sh
 .agents/
 .claude/
 .continue/
+.impeccable/
+.qoder/
+.pdm-build/
 skills/
 skills-lock.json
 
@@ -135,3 +137,14 @@ skills-lock.json
 
 # Personal AI-agent instruction file (RTK tooling notes, local only)
 CLAUDE.md
+
+# React admin UI build output (frontend/ -> vite build)
+src/llm_gateway/static/app/
+frontend/node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+
+# Retired Jinja/vanilla-JS admin UI, kept locally for reference only
+_legacy_ui/
+

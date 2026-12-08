@@ -57,10 +57,15 @@ nginx.conf
 *.md
 !README.md
 
-# Frontend sources — compiled CSS ships under src/llm_gateway/static
-package.json
-package-lock.json
-build-css.sh
+# Frontend: sources are built inside the image (`frontend` stage); never send
+# local installs, local builds or test output into the context.
+**/node_modules
+frontend/dist
+frontend/test-results
+frontend/playwright-report
+src/llm_gateway/static/app
+_legacy_ui/
+.impeccable/
 
 # Operator-only scripts
 dump_db.sh
