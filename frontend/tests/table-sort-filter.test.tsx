@@ -371,17 +371,17 @@ describe("Table sorting and filtering", () => {
       expect(sections()).toBe(1);
     });
 
-    it("shows no switch and the Models heading when only model rows exist", () => {
+    it("keeps the Models and Servers tabs and shows Models by status when only model rows exist", () => {
       const models: BoardRow[] = [makeBoardRow({ key: "s1/llama", name: "llama-3" })];
 
       render(<FleetBoard modelRows={models} serverRows={[]} loading={false} />);
 
       expect(screen.getByRole("heading", { name: "Models by status" })).toBeInTheDocument();
-      expect(screen.queryByRole("tab", { name: "Models" })).not.toBeInTheDocument();
-      expect(screen.queryByRole("tab", { name: "Servers" })).not.toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Models" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Servers" })).toHaveAttribute("aria-selected", "false");
     });
 
-    it("shows no switch and the Servers heading when only server rows exist", () => {
+    it("keeps the Models and Servers tabs and falls back to Servers by status when only server rows exist", () => {
       const servers: BoardRow[] = [
         makeBoardRow({ key: "srv-a", name: "vllm-prod", latency: 210, tokS: null }),
       ];
@@ -393,7 +393,8 @@ describe("Table sorting and filtering", () => {
       const switchTabs = within(panel)
         .getAllByRole("tab")
         .filter((t) => ["Models", "Servers"].includes(t.textContent?.trim() ?? ""));
-      expect(switchTabs).toHaveLength(0);
+      expect(switchTabs).toHaveLength(2);
+      expect(screen.getByRole("tab", { name: "Servers" })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByText("vllm-prod")).toBeInTheDocument();
     });
 

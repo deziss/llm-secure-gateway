@@ -124,8 +124,8 @@ export function platformsFor(m: ObsModel, d?: ObsDeployments): Platform[] {
 }
 
 export const obsLiveQuery = queryOptions({
-  queryKey: ["observability", "live"],
-  queryFn: () => api<ObsLive>("/admin/observability/live"),
+  queryKey: ["observability", "live", "fleet"],
+  queryFn: () => api<ObsLive>("/admin/observability/live?topics=models,servers,deployments"),
   refetchInterval: 5_000,
 });
 

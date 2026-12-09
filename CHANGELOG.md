@@ -1,3 +1,11 @@
+## [2.1.2] - 2026-12-09
+
+Release Notes: Keep Dashboard FleetBoard Models/Servers tabs visible and scope dashboard live query topics.
+
+### 🐛 Fixed
+
+- **Dashboard FleetBoard**: Kept the **Models** and **Servers** view tabs visible whenever the board has data or is loading, defaulting to **Models** while loading or when model rows exist (`fleet-board.tsx`), and scoped `obsLiveQuery` to `?topics=models,servers,deployments` (`fleet.ts`).
+
 ## [2.1.1] - 2026-12-09
 
 Release Notes: Ray Serve & multi-engine deployed model tracking, port access deployed-servers panel, live topic/history polish, and Docker socket discovery defaults.

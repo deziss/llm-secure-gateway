@@ -57,18 +57,20 @@ export function FleetBoard({
   /** Server rows are still loading. */
   serverLoading?: boolean;
 }) {
-  const [view, setView] = useState<BoardView>("models");
+  const [userView, setUserView] = useState<BoardView | null>(null);
   const [tab, setTab] = useState<Tab>("all");
   const [q, setQ] = useState("");
   const [sort, setSort] = useState<SortState>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(10);
-  // The Models/Servers switch follows the data, never the licence flag: it appears whenever *both*
-  // datasets actually have rows. A dataset with nothing to show never gets a tab of its own.
+  // Keep both Models and Servers tabs available whenever the board has data or is loading,
+  // defaulting to Models while loading or when model rows exist, and falling back to Servers
+  // only when model telemetry is unavailable.
   const hasModels = (modelRows?.length ?? 0) > 0;
   const hasServers = (serverRows?.length ?? 0) > 0;
-  const switchable = hasModels && hasServers;
-  const activeView: BoardView = switchable ? view : hasModels ? "models" : "servers";
+  const switchable = hasModels || hasServers || loading || serverLoading;
+  const activeView: BoardView =
+    userView ?? (hasModels || loading ? "models" : hasServers ? "servers" : "models");
   const modelView = activeView === "models";
   const data = activeView === "models" ? modelRows : serverRows;
   const busy = activeView === "models" ? loading : serverLoading;
@@ -186,7 +188,7 @@ export function FleetBoard({
                   role="tab"
                   aria-selected={activeView === id}
                   onClick={() => {
-                    setView(id);
+                    setUserView(id);
                     setPage(0);
                   }}
                   className={cn(

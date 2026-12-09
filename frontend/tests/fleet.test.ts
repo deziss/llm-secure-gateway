@@ -1,3 +1,6 @@
+import { render, screen } from "@testing-library/react";
+import { createElement } from "react";
+import { FleetBoard } from "@/features/dashboard/fleet-board";
 import { modelRows, modelStatus, type ObsModel, serverRows } from "@/features/dashboard/fleet";
 
 const base: ObsModel = {
@@ -113,4 +116,20 @@ test("server fallback rows have no platforms", () => {
     { name: "x", backend_type: "ollama", models: 1, state: "closed", avg_latency_ms: 1 },
   ]);
   expect(rows[0]?.platforms).toEqual([]);
+});
+
+test("FleetBoard always renders Models and Servers tabs when server rows exist", () => {
+  const sRows = serverRows([
+    { name: "159", backend_type: "vllm", models: 10, state: "idle", avg_latency_ms: null },
+  ]);
+  render(
+    createElement(FleetBoard, {
+      modelRows: undefined,
+      serverRows: sRows,
+      loading: false,
+      serverLoading: false,
+    }),
+  );
+  expect(screen.getByRole("tab", { name: "Models" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "Servers" })).toBeTruthy();
 });
