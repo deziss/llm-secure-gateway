@@ -473,3 +473,24 @@ def test_ray_serve_proxy_models_come_from_the_serve_v1_models_endpoint():
     assert found[0]["kind"] == "ray" and found[0]["runtime"] == "ray"
     assert found[0]["pids"] == [50, 51, 52]
     assert found[0]["models"] == ["qwen3-30b-fp8", "alias-one"] and found[0]["model_source"] == "api"
+
+
+def test_ray_serve_replica_extracts_app_and_deployment_without_ports():
+    d = discovery({60: (["ray::ServeReplica:kokoro:KokoroTTS"], 1, [])})
+    found, _ = d.discover()
+    assert len(found) == 1
+    assert found[0]["kind"] == "ray" and found[0]["runtime"] == "ray"
+    assert found[0]["models"] == ["kokoro", "KokoroTTS"]
+    assert found[0]["model_source"] == "cmdline"
+
+
+def test_tgi_probe_falls_back_to_info_when_v1_models_unavailable():
+    d = discovery(
+        {70: (["text-generation-launcher", "--port", "9000"], 1, [9000])},
+        bodies={"http://127.0.0.1:9000/info": {"model_id": "meta-llama/Llama-3.1-8B-Instruct"}},
+    )
+    found, _ = d.discover()
+    assert len(found) == 1
+    assert found[0]["kind"] == "tgi"
+    assert found[0]["models"] == ["meta-llama/Llama-3.1-8B-Instruct"]
+    assert found[0]["model_source"] == "api"

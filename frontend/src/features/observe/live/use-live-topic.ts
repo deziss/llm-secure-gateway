@@ -22,6 +22,7 @@ type BufferedFrame =
 export interface UseLiveTopicOptions {
   enabled?: boolean;
   expectedIntervalMs?: number;
+  connectTimeoutMs?: number;
 }
 
 export interface UseLiveTopicResult {
@@ -45,7 +46,7 @@ export function useLiveTopic(
   topics: readonly LiveTopic[],
   options: UseLiveTopicOptions = {},
 ): UseLiveTopicResult {
-  const { enabled = true, expectedIntervalMs = 5_000 } = options;
+  const { enabled = true, expectedIntervalMs = 5_000, connectTimeoutMs = 3_500 } = options;
   const qc = useQueryClient();
   const topicsParam = useMemo(() => [...new Set(topics)].sort().join(","), [topics]);
 
@@ -117,6 +118,14 @@ export function useLiveTopic(
     let es: EventSource | null = null;
     let errors = 0;
     let wasOpen = false;
+    let connectTimer: number | null = null;
+
+    const clearConnectTimer = () => {
+      if (connectTimer !== null) {
+        window.clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    };
 
     const flush = () => {
       rafRef.current = null;
@@ -172,22 +181,26 @@ export function useLiveTopic(
     };
 
     const onSnapshot = (e: Event) => {
+      clearConnectTimer();
       errors = 0;
       setMode("sse");
       enqueue("snapshot", e as MessageEvent<string>);
     };
     const onPatch = (e: Event) => {
+      clearConnectTimer();
       errors = 0;
       setMode("sse");
       enqueue("patch", e as MessageEvent<string>);
     };
     const onMessage = (e: Event) => {
+      clearConnectTimer();
       errors = 0;
       setMode("sse");
       enqueue("snapshot", e as MessageEvent<string>);
     };
 
     const stopStream = () => {
+      clearConnectTimer();
       if (!es) return;
       es.removeEventListener("snapshot", onSnapshot);
       es.removeEventListener("patch", onPatch);
@@ -209,10 +222,18 @@ export function useLiveTopic(
       wasOpen = false;
       setMode("connecting");
       es = new EventSource(streamUrl, { withCredentials: true });
+      connectTimer = window.setTimeout(() => {
+        connectTimer = null;
+        if (!wasOpen) {
+          stopStream();
+          setMode("polling");
+        }
+      }, connectTimeoutMs);
       es.addEventListener("snapshot", onSnapshot);
       es.addEventListener("patch", onPatch);
       es.addEventListener("message", onMessage);
       es.onopen = () => {
+        clearConnectTimer();
         errors = 0;
         setMode("sse");
         if (wasOpen) void resync();
@@ -250,7 +271,7 @@ export function useLiveTopic(
       }
       bufferRef.current = [];
     };
-  }, [enabled, qc, resync, streamUrl]);
+  }, [connectTimeoutMs, enabled, qc, resync, streamUrl]);
 
   useEffect(() => {
     if (!enabled || lastUpdatedAt === null) return;

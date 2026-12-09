@@ -177,16 +177,24 @@ export interface History {
 
 export interface GpuHistoryPoint {
   timestamp: string;
+  util_avg?: number | null;
+  mem_pct_avg?: number | null;
+  cpu_avg?: number | null;
   gpu_util_avg_pct?: number | null;
   vram_pct?: number | null;
   temp_c?: number | null;
+  temp_avg?: number | null;
   power_w?: number | null;
+  power_avg?: number | null;
   cpu_pct?: number | null;
   mem_used_pct?: number | null;
 }
 
 export interface GpuHistoryHost {
-  name: string;
+  name?: string;
+  host?: string;
+  gpu_index?: number;
+  uuid?: string | null;
   kind?: "gpu" | "node" | string;
   series: GpuHistoryPoint[];
 }
@@ -325,6 +333,37 @@ export interface PortHost {
   }[];
 }
 
+export interface DeployedServerPort {
+  server: string;
+  server_type?: string | null;
+  kind?: string | null;
+  status: string;
+  url: string;
+  host: string;
+  port: number | null;
+  access_mode: "nginx_proxy" | "direct" | (string & {});
+  access_label: string;
+  models: string[];
+  docker_match?: {
+    host: string;
+    container: string;
+    image?: string | null;
+    engine?: string | null;
+    ports: number[];
+    models: string[];
+  } | null;
+  k8s_match?: {
+    cluster?: string;
+    namespace?: string;
+    service?: string;
+    pod?: string;
+  } | null;
+  port_watched: boolean;
+  port_listening: boolean;
+  port_hits: number;
+  cross_check_status: "matched" | "proxy_fronted" | "unverified" | (string & {});
+}
+
 export interface PortReport {
   severity: string;
   explanation: string;
@@ -336,6 +375,7 @@ export interface PortReport {
     routed_requests: number;
   };
   hosts: PortHost[];
+  deployed_servers?: DeployedServerPort[];
 }
 
 /** A live model row, including the fields the page reads beyond the fleet type. */

@@ -97,3 +97,27 @@ def test_rows_use_launch_flags_to_explain_missing_counters():
     assert row({"deploy_prefix_caching": None, "deploy_spec_decode": None})[
         "metric_notes"]["eff_prefix_hit_pct"] == NOTE_PREFIX_UNSUPPORTED
     assert row({"deploy_prefix_caching": False})["metric_notes"]["itl_ms"] == "hedge"
+
+
+def test_with_server_rows_includes_loaded_models_from_ray_serve_and_ollama():
+    srvs = [
+        {
+            "name": "ray-1",
+            "server_type": "ray-serve",
+            "status": "ok",
+            "models": [],
+            "loaded_models": [{"name": "KokoroTTS"}],
+            "model_stats": {},
+        },
+        {
+            "name": "ollama-1",
+            "server_type": "ollama",
+            "status": "ok",
+            "models": [],
+            "loaded_models": [{"name": "llama3:8b", "size_bytes": 1000, "vram_bytes": 1000}],
+            "model_stats": {},
+        },
+    ]
+    rows = {(r["server"], r["model"]) for r in with_server_rows([], srvs)}
+    assert ("ray-1", "KokoroTTS") in rows
+    assert ("ollama-1", "llama3:8b") in rows

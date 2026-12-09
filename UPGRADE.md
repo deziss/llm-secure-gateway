@@ -1,5 +1,11 @@
 # Upgrade Guide
 
+## Upgrading to v2.1.1: Engine model tracking, port access & live stream fixes
+
+- **No database migration** is required when upgrading from `v2.1.0`.
+- **Docker agent container discovery**: `docker-compose.yml`, `docker-compose.prod.yml`, and `agent/docker-compose.yml` now enable the read-only `/var/run/docker.sock` mount and `group_add: ["${DOCKER_GID:-999}"]` by default on the `llm-gpu-agent` service. Set `DOCKER_GID=$(getent group docker | cut -d: -f3)` if your host `docker` group ID differs from `999`, or remove the mount if you do not want Docker container discovery.
+- **`llm-gpu-agent` v2.1.1**: Matches the gateway version (`2.1.1`) and adds `ray::ServeReplica:<app>:<deployment>` model extraction plus TGI `/info` fallback.
+
 ## Upgrading to v2.1.0: Observability 2.1, tiered rollups & push agents
 
 - **Migration `023_obs_tiers`** adds `model_telemetry_1h`, `model_telemetry_1d`, `gpu_metrics_1m`, `gpu_metrics_1h`, `node_metrics_1m`, `node_metrics_1h`, `ttft_hist` and composite `(server, model, bucket_time)` + Postgres BRIN indexes on `model_telemetry_rollups`, `mode` + `token_hash` on `gpu_host` and `node_hosts`, and the partial unique index `uq_alert_incidents_firing` on `alert_incidents`.

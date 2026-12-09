@@ -474,6 +474,183 @@ def attach_tokens(peers: list[dict], entries: list[dict[str, Any]]) -> list[dict
 # --------------------------------------------------------------------------- #
 # Building the report (pure: takes the poller snapshot, returns plain data)
 # --------------------------------------------------------------------------- #
+def _server_models(server: dict[str, Any]) -> list[str]:
+    raw = server.get("loaded_models") or server.get("models") or []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or item.get("name") or "").strip()
+            if mid:
+                out.append(mid)
+    return out
+
+
+def _container_ports(container: dict[str, Any]) -> list[int]:
+    ports: list[int] = []
+    for p in container.get("ports") or []:
+        if isinstance(p, int):
+            ports.append(p)
+        elif isinstance(p, dict):
+            for k in ("host_port", "public_port", "container_port", "port"):
+                val = p.get(k)
+                if val is not None:
+                    try:
+                        ports.append(int(val))
+                    except (TypeError, ValueError):
+                        pass
+        elif isinstance(p, str):
+            head = p.split("/", 1)[0].split("->")[0].rsplit(":", 1)[-1]
+            try:
+                ports.append(int(head))
+            except (TypeError, ValueError):
+                pass
+    return sorted(set(ports))
+
+
+def _classify_server_access(url: str, port: int | None, allowlist: dict[str, Any]) -> tuple[str, str]:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url or "")
+    scheme = (parts.scheme or "").lower()
+    host = normalize_ip(parts.hostname or "")
+    path = (parts.path or "").strip("/")
+    proxy_cidrs = [str(e.get("ip") or "") for e in (allowlist.get("trusted_proxy_cidrs") or [])]
+
+    is_proxy_port = port in (80, 443)
+    is_https = scheme == "https"
+    has_proxy_prefix = bool(path and path not in ("v1", "v2"))
+    is_trusted_proxy_ip = bool(host and proxy_cidrs and in_cidrs(host, proxy_cidrs))
+
+    if is_proxy_port or is_https or has_proxy_prefix or is_trusted_proxy_ip:
+        return "nginx_proxy", "Nginx / Reverse Proxy"
+    return "direct", "Direct Port Access"
+
+
+def build_deployed_servers_map(
+    snapshot: dict[str, Any] | None,
+    *,
+    allowlist: dict[str, Any],
+    host_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Map deployed vLLM/inference ports from added servers and cross-check with Docker/K8s."""
+    from urllib.parse import urlsplit
+
+    servers = list((snapshot or {}).get("servers") or [])
+    gpu_hosts = list((snapshot or {}).get("gpu_hosts") or [])
+    clusters = list((snapshot or {}).get("clusters") or [])
+    if not servers:
+        return []
+
+    k8s_links: dict[str, Any] = {}
+    if clusters:
+        try:
+            from ..observability.collect import k8s as k8s_mod
+
+            k8s_links = k8s_mod.link_servers(servers, clusters)
+        except Exception:
+            k8s_links = {}
+
+    docker_containers: list[dict[str, Any]] = []
+    for gh in gpu_hosts:
+        h_name = str(gh.get("name") or "")
+        h_ip = _host_ip(str(gh.get("url") or ""))
+        block = gh.get("containers") or {}
+        items = block.get("items") or [] if isinstance(block, dict) else []
+        for c in items:
+            if isinstance(c, dict):
+                docker_containers.append({
+                    "host": h_name,
+                    "host_ip": h_ip,
+                    "name": c.get("name") or c.get("id") or "container",
+                    "image": c.get("image"),
+                    "engine": c.get("engine") or c.get("kind"),
+                    "status": c.get("status") or c.get("state"),
+                    "ports": _container_ports(c),
+                    "models": _server_models(c),
+                })
+
+    watched_by_port: dict[int, dict[str, Any]] = {}
+    for hr in host_rows:
+        for pr in hr.get("ports") or []:
+            try:
+                pnum = int(pr.get("port"))
+            except (TypeError, ValueError):
+                continue
+            watched_by_port[pnum] = {
+                "host": hr.get("host"),
+                "listening": bool(pr.get("listening")),
+                "hits": _as_int(pr.get("hits")),
+            }
+
+    mapped: list[dict[str, Any]] = []
+    for srv in servers:
+        if not isinstance(srv, dict):
+            continue
+        name = str(srv.get("name") or "")
+        url = str(srv.get("url") or "")
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "http").lower()
+        host = parts.hostname or ""
+        port = parts.port if parts.port is not None else (443 if scheme == "https" else 80 if scheme == "http" else None)
+        access_mode, access_label = _classify_server_access(url, port, allowlist)
+        models = _server_models(srv)
+        model_set = set(models)
+        srv_ip = _host_ip(url)
+
+        docker_match = None
+        for dc in docker_containers:
+            port_hit = port is not None and port in dc["ports"]
+            host_hit = bool(srv_ip and dc["host_ip"] and srv_ip == dc["host_ip"]) or (host and host == dc["host"])
+            model_hit = bool(model_set and model_set.intersection(dc["models"]))
+            if (port_hit and (host_hit or not dc["host_ip"])) or (access_mode == "nginx_proxy" and model_hit) or (port_hit and model_hit):
+                docker_match = {
+                    "host": dc["host"],
+                    "container": dc["name"],
+                    "image": dc["image"],
+                    "engine": dc["engine"],
+                    "ports": dc["ports"],
+                    "models": dc["models"],
+                }
+                break
+
+        k8s_match = k8s_links.get(name) if name else None
+        watch_info = watched_by_port.get(port) if port is not None else None
+        if not watch_info and docker_match:
+            for dp in docker_match["ports"]:
+                if dp in watched_by_port:
+                    watch_info = watched_by_port[dp]
+                    break
+
+        if docker_match or k8s_match or watch_info:
+            cross_check_status = "matched"
+        elif access_mode == "nginx_proxy":
+            cross_check_status = "proxy_fronted"
+        else:
+            cross_check_status = "unverified"
+
+        mapped.append({
+            "server": name,
+            "server_type": srv.get("server_type"),
+            "kind": srv.get("kind"),
+            "status": srv.get("status") or "unknown",
+            "url": url,
+            "host": host,
+            "port": port,
+            "access_mode": access_mode,
+            "access_label": access_label,
+            "models": models,
+            "docker_match": docker_match,
+            "k8s_match": k8s_match,
+            "port_watched": bool(watch_info),
+            "port_listening": bool(watch_info and watch_info.get("listening")),
+            "port_hits": _as_int(watch_info.get("hits")) if watch_info else 0,
+            "cross_check_status": cross_check_status,
+        })
+    return mapped
+
+
 def build_report(
     snapshot: dict[str, Any] | None,
     *,
@@ -646,8 +823,12 @@ def build_report(
         })
 
     unexplained_total = totals["hits_unexplained"]
+    sorted_hosts = sorted(host_rows, key=lambda h: (-h["hits_unexplained"], str(h["host"])))
     return {
-        "hosts": sorted(host_rows, key=lambda h: (-h["hits_unexplained"], str(h["host"]))),
+        "hosts": sorted_hosts,
+        "deployed_servers": build_deployed_servers_map(
+            snapshot, allowlist=allowlist, host_rows=sorted_hosts
+        ),
         "totals": {
             **totals,
             "by_verdict": verdict_counts,
@@ -870,13 +1051,28 @@ async def get_report(*, use_cache: bool = True, window: float | None = None) -> 
             return {**value, "cached": True}
 
     hosts: list[dict[str, Any]] = []
+    servers: list[dict[str, Any]] = []
+    clusters: list[dict[str, Any]] = []
     try:
-        from ..observability.collect import poller
+        from ..observability import leader
+        from ..observability.collect import k8s as k8s_mod, poller
 
-        hosts = list(poller.get_snapshot().get("gpu_hosts") or [])
+        snap = poller.get_snapshot()
+        hosts = list(snap.get("gpu_hosts") or [])
+        servers = list(snap.get("servers") or [])
+        clusters = list(k8s_mod.get_snapshot() or [])
+        if not leader.is_leader():
+            cluster_targets = await poller.read_cluster_targets()
+            if isinstance(cluster_targets, dict):
+                servers = list(cluster_targets.get("servers") or servers)
+                if cluster_targets.get("gpu_hosts"):
+                    by_name = {h.get("name"): h for h in cluster_targets["gpu_hosts"]}
+                    for h in hosts:
+                        by_name[h.get("name")] = h
+                    hosts = list(by_name.values())
     except Exception:  # pragma: no cover - poller import is safe; snapshot may be cold
         logger.debug("port_access: poller snapshot unavailable", exc_info=True)
-    snapshot = {"gpu_hosts": hosts}
+    snapshot = {"gpu_hosts": hosts, "servers": servers, "clusters": clusters}
 
     report = build_report(snapshot, window=window)
     try:

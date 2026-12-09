@@ -511,3 +511,71 @@ def test_build_report_passes_workload_metadata_through():
 
     snapshot = agent_snapshot(port_overrides={"workload": "not-a-dict"})
     assert _report(snapshot=snapshot)["hosts"][0]["ports"][0]["workload"] is None
+
+
+def test_deployed_servers_map_nginx_direct_and_docker_crosscheck():
+    snapshot = {
+        "servers": [
+            {
+                "name": "vllm-nginx",
+                "url": "https://vllm.example.com/v1",
+                "server_type": "vllm",
+                "status": "serving",
+                "loaded_models": ["qwen3-8b"],
+            },
+            {
+                "name": "vllm-direct",
+                "url": "http://10.0.0.5:8000/v1",
+                "server_type": "vllm",
+                "status": "serving",
+                "loaded_models": ["llama-3"],
+            },
+            {
+                "name": "vllm-unverified",
+                "url": "http://10.0.0.9:8009/v1",
+                "server_type": "vllm",
+                "status": "serving",
+                "loaded_models": ["mistral-7b"],
+            },
+        ],
+        "gpu_hosts": [
+            {
+                "name": "gpu-box-1",
+                "url": "http://10.0.0.5:9101",
+                "containers": {
+                    "enabled": True,
+                    "error": None,
+                    "items": [
+                        {
+                            "name": "vllm-qwen",
+                            "image": "vllm/vllm-openai:latest",
+                            "engine": "vllm",
+                            "ports": [8000],
+                            "models": ["qwen3-8b"],
+                        }
+                    ],
+                },
+            }
+        ],
+        "clusters": [],
+    }
+    report = _report(snapshot=snapshot)
+    deployed = {row["server"]: row for row in report["deployed_servers"]}
+
+    nginx_row = deployed["vllm-nginx"]
+    assert nginx_row["port"] == 443
+    assert nginx_row["access_mode"] == "nginx_proxy"
+    assert nginx_row["docker_match"]["container"] == "vllm-qwen"
+    assert nginx_row["cross_check_status"] == "matched"
+
+    direct_row = deployed["vllm-direct"]
+    assert direct_row["port"] == 8000
+    assert direct_row["access_mode"] == "direct"
+    assert direct_row["docker_match"]["container"] == "vllm-qwen"
+    assert direct_row["cross_check_status"] == "matched"
+
+    unverified_row = deployed["vllm-unverified"]
+    assert unverified_row["port"] == 8009
+    assert unverified_row["access_mode"] == "direct"
+    assert unverified_row["docker_match"] is None
+    assert unverified_row["cross_check_status"] == "unverified"

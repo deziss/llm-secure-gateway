@@ -341,3 +341,43 @@ async def test_new_openai_compatible_types_use_v1_models():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
         for t in (BackendType.SGLANG, BackendType.RAY_SERVE, BackendType.LMDEPLOY, BackendType.NIM):
             assert await fetch_models_from_backend(c, "http://e:8000", t) == ["m1"]
+
+
+async def test_ray_serve_and_other_engines_populate_loaded_models():
+    t_ray_llm = _target("ray-llm", "ray-serve", metrics_url="http://head:8080")
+    out_llm = await _scrape(t_ray_llm, {"http://head:8080/metrics": _ray_body(10, 100.0, 2)}, now=3000.0)
+    assert out_llm["loaded_models"] == [{"name": "llama-3"}]
+
+    dash_with_cfg = {
+        "applications": {
+            "kokoro": {
+                "status": "RUNNING",
+                "deployments": {
+                    "KokoroTTS": {"status": "HEALTHY", "replica_states": {"RUNNING": 2}},
+                },
+            },
+            "llm_app": {
+                "status": "RUNNING",
+                "deployments": {
+                    "VLLMDeployment": {
+                        "status": "HEALTHY",
+                        "replica_states": {"RUNNING": 1},
+                        "deployment_config": {"user_config": {"model_id": "meta-llama/Llama-3.1-8B"}},
+                    },
+                    "Router": {"status": "HEALTHY"},
+                },
+            },
+        }
+    }
+    t_ray_dash = _target("ray-dash", "ray-serve", dashboard_url="http://head:8265")
+    out_dash = await _scrape(t_ray_dash, {"http://head:8265/api/serve/applications/": dash_with_cfg}, now=3000.0)
+    assert [m["name"] for m in out_dash["loaded_models"]] == ["KokoroTTS", "meta-llama/Llama-3.1-8B"]
+    assert "Router" not in out_dash["model_stats"]
+
+    t_tgi = _target("tgi-1", "tgi")
+    tgi_metrics = "tgi_queue_size 1\ntgi_batch_current_size 2\n"
+    out_tgi = await _scrape(t_tgi, {
+        "http://eng:8000/metrics": tgi_metrics,
+        "http://eng:8000/v1/models": {"data": [{"id": "mistral-7b"}]},
+    }, now=3000.0)
+    assert out_tgi["loaded_models"] == [{"name": "mistral-7b"}]

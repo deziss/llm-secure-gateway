@@ -291,7 +291,7 @@ def parse_spec(spec: EngineSpec, target: dict, samples: list, now: float) -> dic
         "gen_tok_s": gen_s,
         "prompt_tok_s": prompt_s,
         "itl_ms": itl,
-        "loaded_models": [],
+        "loaded_models": [{"name": m} for m in sorted(model_stats)],
         "engines": [],
         "model_stats": model_stats,
         **eff,
@@ -336,7 +336,7 @@ def parse_triton(target: dict, samples: list, now: float) -> dict[str, Any]:
         "kv_cache_pct": _pct(kv),
         "gen_tok_s": None,
         "prompt_tok_s": None,
-        "loaded_models": [],
+        "loaded_models": [{"name": m} for m in sorted(model_stats)],
         "engines": [],
         "model_stats": model_stats,
         **_efficiency(f"{name}:total", None, None, None, None, None, None),
@@ -447,7 +447,7 @@ def parse_ray_serve(target: dict, samples: list, now: float) -> dict[str, Any]:
     inner = ray_vllm_samples(samples)
     if inner:
         vstat = parse_vllm_samples(target, inner, now)
-        for fld in ("kv_cache_pct", "gen_tok_s", "prompt_tok_s", "model_stats"):
+        for fld in ("kv_cache_pct", "gen_tok_s", "prompt_tok_s", "loaded_models", "model_stats"):
             stat[fld] = vstat.get(fld)
         stat.update({k: v for k, v in vstat.items() if k.startswith("eff_")})
         if stat["running"] is None:
@@ -456,7 +456,77 @@ def parse_ray_serve(target: dict, samples: list, now: float) -> dict[str, Any]:
             stat["waiting"] = vstat.get("waiting")
         stat["serve_llm"] = True
     stat["ray_apps"] = list(apps.values())
+    _sync_ray_models(stat)
     return stat
+
+
+_RAY_PROXY_DEPLOYMENTS = frozenset({
+    "Router", "ProxyActor", "HTTPProxyActor", "OpenAIProxy", "OpenAIProxyActor",
+})
+_RAY_GENERIC_DEPLOYMENTS = frozenset({
+    "VLLMDeployment", "LLMDeployment", "Deployment", "ModelDeployment",
+})
+
+
+def _ray_user_config_model(dbody: dict[str, Any]) -> str | None:
+    cfg = (dbody.get("deployment_config") or {}).get("user_config")
+    if not isinstance(cfg, dict):
+        return None
+    for key in ("model_id", "model_name", "model"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    llm_cfg = cfg.get("llm_config")
+    if isinstance(llm_cfg, dict):
+        for nested_key in ("model_id", "model_name", "model"):
+            val = llm_cfg.get(nested_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        loading = llm_cfg.get("model_loading_config")
+        if isinstance(loading, dict):
+            val = loading.get("model_id") or loading.get("model_source")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _sync_ray_models(stat: dict[str, Any]) -> None:
+    """Populate loaded_models (and model_stats if empty) from Ray Serve apps/deployments."""
+    model_stats = stat.setdefault("model_stats", {})
+    if model_stats:
+        if not stat.get("loaded_models"):
+            stat["loaded_models"] = [{"name": m} for m in sorted(model_stats)]
+        return
+    loaded: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for app in stat.get("ray_apps") or []:
+        app_name = app.get("name") or "default"
+        deps = [d for d in (app.get("deployments") or []) if d.get("name") not in _RAY_PROXY_DEPLOYMENTS]
+        for dep in deps:
+            dep_name = dep.get("name")
+            if not dep_name:
+                continue
+            model_name = dep.get("model_name")
+            if not model_name:
+                if len(deps) == 1 and app_name != "default" and dep_name in _RAY_GENERIC_DEPLOYMENTS:
+                    model_name = app_name
+                else:
+                    model_name = dep_name
+            if model_name not in seen:
+                seen.add(model_name)
+                loaded.append({"name": model_name})
+            if model_name not in model_stats:
+                model_stats[model_name] = {
+                    "rps": dep.get("rps"),
+                    "running": dep.get("ongoing"),
+                    "waiting": dep.get("queued"),
+                    "out_tok_s": None,
+                    "itl_ms": dep.get("latency_ms"),
+                    "kv_cache_pct": None,
+                    "engines": dep.get("replicas_healthy") or 1,
+                }
+    if loaded:
+        stat["loaded_models"] = loaded
 
 
 def merge_ray_dashboard(stat: dict[str, Any], payload: Any) -> None:
@@ -496,7 +566,11 @@ def merge_ray_dashboard(stat: dict[str, Any], payload: Any) -> None:
                     dep["replicas_healthy"] = dep["replica_states"].get("RUNNING")
             if dbody.get("message"):
                 dep["message"] = str(dbody["message"])[:300]
+            cfg_model = _ray_user_config_model(dbody)
+            if cfg_model:
+                dep["model_name"] = cfg_model
     stat["ray_apps"] = list(apps.values())
+    _sync_ray_models(stat)
 
 
 def ray_health(stat: dict[str, Any]) -> dict[str, int]:

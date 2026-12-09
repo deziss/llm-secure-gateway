@@ -569,3 +569,37 @@ def test_get_live_hub_singleton():
     h2 = live_hub.get_live_hub()
     assert h1 is h2
     assert isinstance(h1, live_hub.LiveHub)
+
+
+async def test_stream_events_serves_cached_snapshot_immediately():
+    build_calls = 0
+
+    async def builder(overrides):
+        nonlocal build_calls
+        build_calls += 1
+        return _sample_full_snapshot(build_calls, gpu_util=55.0)
+
+    hub = live_hub.LiveHub(
+        payload_builder=builder,
+        rev_fn=lambda: 2,
+        overrides_fn=lambda: None,
+        cache_ttl_s=0.1,
+        poll_interval_s=0.01,
+    )
+
+    # Warm cache at rev=1
+    await hub.get_payload(1, {})
+    assert build_calls == 1
+
+    # Fresh SSE stream (no Last-Event-ID) should emit the cached snapshot
+    # immediately without blocking on a second builder call before frame 1.
+    req = FakeStreamRequest(disconnect_after=0)
+    gen = hub.stream_events(req, overrides={}, topics=("gpus",))
+    f0 = await anext(gen)
+    assert f0.startswith("retry: 2000\n")
+    assert ": connected\n" in f0
+    f1 = _parse_sse_frame(await anext(gen))
+    assert f1["event"] == "snapshot"
+    assert f1["id"] == "1"
+    assert build_calls == 1
+    await gen.aclose()

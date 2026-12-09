@@ -372,6 +372,15 @@ def _parser_for(kind: Optional[str]) -> Callable[[Any], list[str]]:
     return models_from_ollama if kind == OLLAMA else models_from_openai
 
 
+def models_from_tgi_info(body: Any) -> list[str]:
+    """``model_id`` from TGI's /info endpoint when /v1/models is unavailable."""
+    if not isinstance(body, dict):
+        return []
+    ident = body.get("model_id")
+    name = str(ident).strip() if ident is not None else ""
+    return [name] if name else []
+
+
 class Prober:
     """Loopback-only GET helper with a TTL cache keyed on (kind, url)."""
 
@@ -412,6 +421,15 @@ class Prober:
                     answered = bool(models)
             except Exception as exc:  # OSError/URLError/HTTP errors/timeouts: expected
                 logger.debug("engine probe failed for %s: %s", url, exc)
+            if not answered and kind == TGI:
+                try:
+                    self.calls += 1
+                    body = _decode(self._urlopen(url + "/info", self.timeout))
+                    if body is not None:
+                        models = [m[:200] for m in models_from_tgi_info(body)][:MAX_MODELS]
+                        answered = bool(models)
+                except Exception as exc:
+                    logger.debug("TGI /info probe failed for %s: %s", url, exc)
         self._cache.put(key, (models, answered),
                         ttl=self.hit_ttl if answered else self.miss_ttl)
         return models, answered
@@ -466,11 +484,34 @@ def _engine_name(kind: str, ports: list[int]) -> str:
     return f"{kind}-{ports[0]}" if ports else kind
 
 
+_RAY_REPLICA_PREFIX = "ray::servereplica:"
+_RAY_GENERIC_NAMES = frozenset({
+    "default", "router", "proxyactor", "httpproxyactor", "openaiproxy",
+    "openaiproxyactor", "vllmdeployment", "llmdeployment", "deployment", "modeldeployment",
+})
+
+
+def _ray_serve_replica_models(argv: list[str]) -> list[str]:
+    """Extract app/deployment names from ``ray::ServeReplica:<app>:<deployment>``."""
+    out: list[str] = []
+    for entry in argv:
+        low = entry.strip().lower()
+        if not low.startswith(_RAY_REPLICA_PREFIX):
+            continue
+        raw = entry.strip()[len(_RAY_REPLICA_PREFIX):]
+        for part in raw.split(":"):
+            part = part.strip()
+            if part and part.lower() not in _RAY_GENERIC_NAMES:
+                out.append(part)
+    return out
+
+
 def _cmdline_models(argvs: list[list[str]]) -> list[str]:
     """Model names guessable from command lines, including every --served-model-name entry."""
     names: list[str] = []
     for argv in argvs:
         names.extend(model_hints(argv))
+        names.extend(_ray_serve_replica_models(argv))
         stem = _gguf(argv)
         if stem:
             names.append(stem)

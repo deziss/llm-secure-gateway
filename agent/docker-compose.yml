@@ -13,12 +13,12 @@ services:
     # The gateway reaches it at http://<gpu-host-ip>:9835, or from the gateway container at
     # http://host.docker.internal:9835 (the gateway service maps host-gateway).
     network_mode: host
-    # Optional, read-only Docker container discovery (GPU_AGENT_DOCKER=auto|on|off, default auto).
-    # Opt-in: uncomment the mount to let the agent read the Docker Engine API. SECURITY: the
-    # Docker socket is root-equivalent on this host and the :ro suffix does not restrict the
-    # API. Only mount it if you accept that.
-    # volumes:
-    #   - /var/run/docker.sock:/var/run/docker.sock:ro
+    # Read-only Docker container discovery (GPU_AGENT_DOCKER=auto|on|off, default auto).
+    # SECURITY: the Docker socket is root-equivalent on this host and the :ro suffix does not
+    # restrict the API. Remove this mount if you do not want Docker container discovery.
+    volumes:
+      - ${DOCKER_SOCK_PATH:-/var/run/docker.sock}:/var/run/docker.sock:ro
+    group_add: ["${DOCKER_GID:-999}"]
     environment:
       GPU_AGENT_TOKEN: ${GPU_AGENT_TOKEN:?set GPU_AGENT_TOKEN}
       GPU_AGENT_PORT: "9835"

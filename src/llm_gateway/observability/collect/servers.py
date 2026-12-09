@@ -499,7 +499,7 @@ def _scrape_router(target: dict, samples: list, now: float) -> dict[str, Any]:
         "kv_cache_pct": round(sum(total_kvs) / len(total_kvs), 1) if total_kvs else None,
         "gen_tok_s": _total("out_tok_s"),
         "prompt_tok_s": _total("in_tok_s"),
-        "loaded_models": [],
+        "loaded_models": [{"name": m} for m in sorted(model_stats)],
         "engines": engines,
         "model_stats": model_stats,
         **total_eff,
@@ -555,7 +555,7 @@ def parse_vllm_samples(target: dict, samples: list, now: float) -> dict[str, Any
         "kv_cache_pct": kv * 100.0 if kv is not None else None,
         "gen_tok_s": gen_s,
         "prompt_tok_s": prompt_s,
-        "loaded_models": [],
+        "loaded_models": [{"name": m} for m in sorted(model_stats)],
         "engines": [],
         "model_stats": model_stats,
         **_eff_from_samples(f'{target["name"]}:total', samples),
@@ -657,6 +657,33 @@ def base_stat(target: dict) -> dict[str, Any]:
     }
 
 
+async def _probe_openai_models(client: httpx.AsyncClient, target: dict) -> list[dict[str, str]]:
+    """Best-effort GET /v1/models when a server's metrics omit per-model series."""
+    base = (target.get("base_url") or "").strip()
+    if not base:
+        return []
+    url = f"{server_root(base)}/v1/models"
+    try:
+        r = await client.get(url, headers=_headers(target.get("api_key")))
+        if r.status_code != 200:
+            return []
+        body = r.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    rows = body.get("data") if isinstance(body, dict) else body
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in rows:
+        ident = item.get("id") if isinstance(item, dict) else item
+        name = str(ident).strip() if ident is not None else ""
+        if name and name not in seen:
+            seen.add(name)
+            out.append({"name": name})
+    return out
+
+
 async def scrape_server(client: httpx.AsyncClient, target: dict, now: float | None = None) -> dict[str, Any]:
     """One scrape. Never raises for network or protocol problems; see module docstring."""
     now = time.time() if now is None else now
@@ -669,6 +696,12 @@ async def scrape_server(client: httpx.AsyncClient, target: dict, now: float | No
         return stat
     try:
         stat.update(await scraper(client, target, now))
+        if not stat.get("loaded_models") and stat.get("model_stats"):
+            stat["loaded_models"] = [{"name": m} for m in sorted(stat["model_stats"])]
+        if not stat.get("loaded_models") and target.get("server_type") != "ollama":
+            probed = await _probe_openai_models(client, target)
+            if probed:
+                stat["loaded_models"] = probed
         stat["status"] = "ok"
         stat["metric_notes"] = metric_notes(stat.get("kind") or target.get("server_type"), stat)
     except ScrapeUnsupported as e:

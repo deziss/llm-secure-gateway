@@ -497,6 +497,12 @@ def record_poll_metrics() -> None:
             continue
         model_stats = s_data.get("model_stats") or {}
         models = list(t.get("models") or [])
+        if not models:
+            models = [
+                m for lm in (s_data.get("loaded_models") or [])
+                for m in [lm.get("name") if isinstance(lm, dict) else lm]
+                if isinstance(m, str) and m
+            ]
         # Rollups keep the windowed efficiency ratio when the scraper could
         # compute one (since previous scrape), else fall back to the engine's
         # cumulative ratio; the historical average then tracks "recent effort".

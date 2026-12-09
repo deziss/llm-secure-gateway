@@ -314,12 +314,38 @@ class LiveHub:
     ) -> AsyncIterator[str]:
         """Yield SSE frames (``retry``, ``snapshot``, ``patch``, and ``: ping``)."""
         active_topics = parse_topics(topics)
-        yield "retry: 2000\n\n"
+        yield "retry: 2000\n: connected\n\n"
 
         rev = self._rev_fn()
         eff_ov = self._effective_overrides(overrides)
-        curr_full, _, curr_json = await self._get_full_and_slice(rev, eff_ov, active_topics)
         client_rev = self._parse_last_event_id(request, last_event_id)
+
+        # Serve any cached snapshot immediately on fresh connect so the client
+        # transitions out of "Connecting..." without waiting for a cold rebuild;
+        # the loop below will push a delta patch if rev has moved ahead.
+        cached = self._cache
+        if (
+            client_rev is None
+            and cached is not None
+            and cached.get("overrides_sig") == _overrides_sig(eff_ov)
+        ):
+            cached_full = cached["payload"]
+            cached_rev = int(cached.get("rev", rev))
+            slices = cached["topic_slices"]
+            entry = slices.get(active_topics)
+            if entry is None:
+                sliced = _slice_payload(cached_full, active_topics)
+                entry = {
+                    "data": sliced,
+                    "json": json.dumps(sliced, default=str),
+                }
+                slices[active_topics] = entry
+            curr_full = cached_full
+            curr_json = entry["json"]
+            sent_rev = cached_rev
+        else:
+            curr_full, _, curr_json = await self._get_full_and_slice(rev, eff_ov, active_topics)
+            sent_rev = rev
 
         if client_rev is not None and client_rev in self._history and client_rev <= rev:
             if client_rev < rev:
@@ -333,9 +359,9 @@ class LiveHub:
                     }
                     yield f"event: patch\nid: {rev}\ndata: {json.dumps(patch_obj, default=str)}\n\n"
         else:
-            yield f"event: snapshot\nid: {rev}\ndata: {curr_json}\n\n"
+            yield f"event: snapshot\nid: {sent_rev}\ndata: {curr_json}\n\n"
 
-        last_sent_rev = rev
+        last_sent_rev = sent_rev
         prev_full: dict[str, Any] = curr_full
         now = self.clock()
         next_snapshot_at = now + self.full_snapshot_interval_s

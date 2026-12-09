@@ -387,6 +387,10 @@ Ray Serve notes:
 - Each application and deployment appears under its server on the Deployments tab with status,
   healthy/target replicas, ongoing and queued requests, request and error rates, and mean latency.
   With Ray Serve LLM the Models tab also gets per-model KV cache, token rates and prefix-cache ratio.
+- Deployed models are populated from `ray_vllm*` per-model metrics, dashboard
+  `deployment_config.user_config` (`model_id` / `model_name` / `model`), non-proxy deployment names,
+  or a best-effort `GET /v1/models` probe. On GPU hosts, the agent also attributes
+  `ray::ServeReplica:<app>:<deployment>` processes to their app/deployment models.
 
 Metric names drift between engine releases, so every lookup accepts the documented alternatives. A
 blank cell carries a tooltip explaining what the engine does not publish.

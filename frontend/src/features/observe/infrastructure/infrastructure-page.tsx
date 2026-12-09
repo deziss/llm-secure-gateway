@@ -150,8 +150,12 @@ export function InfrastructurePage() {
               <GpusTab live={data} showAdmin={false} />
               {gpuHistoryHosts.length > 0 && (
                 <div className="grid gap-4 lg:grid-cols-2">
-                  {gpuHistoryHosts.map((h) => (
-                    <GpuHistoryPanel key={h.name} host={h} timeframe={range} />
+                  {gpuHistoryHosts.map((h, i) => (
+                    <GpuHistoryPanel
+                      key={`${hostLabel(h)}-${h.gpu_index ?? i}`}
+                      host={h}
+                      timeframe={range}
+                    />
                   ))}
                 </div>
               )}
@@ -162,8 +166,8 @@ export function InfrastructurePage() {
               <InfrastructureTab live={data} showAdmin={false} />
               {nodeHistoryHosts.length > 0 && (
                 <div className="grid gap-4 lg:grid-cols-2">
-                  {nodeHistoryHosts.map((h) => (
-                    <NodeHistoryPanel key={h.name} host={h} timeframe={range} />
+                  {nodeHistoryHosts.map((h, i) => (
+                    <NodeHistoryPanel key={`${hostLabel(h)}-${i}`} host={h} timeframe={range} />
                   ))}
                 </div>
               )}
@@ -177,26 +181,36 @@ export function InfrastructurePage() {
   );
 }
 
+function hostLabel(host: GpuHistoryHost): string {
+  return host.host || host.name || "Unknown host";
+}
+
+function gpuHostTitle(host: GpuHistoryHost): string {
+  const base = hostLabel(host);
+  return host.gpu_index != null ? `${base} · GPU ${host.gpu_index}` : base;
+}
+
 function GpuHistoryPanel({ host, timeframe }: { host: GpuHistoryHost; timeframe: string }) {
+  const titleName = gpuHostTitle(host);
   const data = useMemo<AlignedData>(
     () => [
       host.series.map((p) => ts(p.timestamp)),
-      host.series.map((p) => p.gpu_util_avg_pct ?? null),
-      host.series.map((p) => p.vram_pct ?? null),
+      host.series.map((p) => p.util_avg ?? p.gpu_util_avg_pct ?? null),
+      host.series.map((p) => p.mem_pct_avg ?? p.vram_pct ?? null),
     ],
     [host.series],
   );
   return (
     <Panel>
       <PanelHeader
-        title={`${host.name} · GPU history (${timeframe})`}
+        title={`${titleName} · GPU history (${timeframe})`}
         description="Average GPU compute and VRAM utilisation (%)."
       />
       <div className="p-4">
         <UPlotChart
           data={data}
           height={200}
-          label={`GPU utilisation and VRAM history for ${host.name}`}
+          label={`GPU utilisation and VRAM history for ${titleName}`}
           build={() => ({
             legend: { show: true, live: true },
             cursor: { points: { show: false } },
@@ -229,25 +243,26 @@ function GpuHistoryPanel({ host, timeframe }: { host: GpuHistoryHost; timeframe:
 }
 
 function NodeHistoryPanel({ host, timeframe }: { host: GpuHistoryHost; timeframe: string }) {
+  const titleName = hostLabel(host);
   const data = useMemo<AlignedData>(
     () => [
       host.series.map((p) => ts(p.timestamp)),
-      host.series.map((p) => p.cpu_pct ?? null),
-      host.series.map((p) => p.mem_used_pct ?? null),
+      host.series.map((p) => p.cpu_avg ?? p.cpu_pct ?? null),
+      host.series.map((p) => p.mem_pct_avg ?? p.mem_used_pct ?? null),
     ],
     [host.series],
   );
   return (
     <Panel>
       <PanelHeader
-        title={`${host.name} · Node history (${timeframe})`}
+        title={`${titleName} · Node history (${timeframe})`}
         description="CPU and memory utilisation (%)."
       />
       <div className="p-4">
         <UPlotChart
           data={data}
           height={200}
-          label={`CPU and memory history for ${host.name}`}
+          label={`CPU and memory history for ${titleName}`}
           build={() => ({
             legend: { show: true, live: true },
             cursor: { points: { show: false } },

@@ -173,15 +173,14 @@ services:
     # The gateway reaches it at http://<gpu-host-ip>:9835, or from the gateway container at
     # http://host.docker.internal:9835 (the gateway service maps host-gateway).
     network_mode: host
-    # Optional, read-only Docker container discovery (GPU_AGENT_DOCKER=auto|on|off, default auto).
-    # Opt-in: uncomment the mount to let the agent read the Docker Engine API. SECURITY: the
-    # Docker socket is root-equivalent on this host and the :ro suffix does not restrict the
-    # API. Only mount it if you accept that.
-    # volumes:
-    #   - /var/run/docker.sock:/var/run/docker.sock:ro
-    # The agent runs as a non-root user: also add the host's docker group id
-    # (getent group docker | cut -d: -f3), or the socket read fails with PermissionError.
-    # group_add: ["${DOCKER_GID:-999}"]
+    # Read-only Docker container discovery (GPU_AGENT_DOCKER=auto|on|off, default auto).
+    # SECURITY: the Docker socket is root-equivalent on this host and the :ro suffix does not
+    # restrict the API. Remove this mount if you do not want Docker container discovery.
+    volumes:
+      - ${DOCKER_SOCK_PATH:-/var/run/docker.sock}:/var/run/docker.sock:ro
+    # The agent runs as a non-root user: set DOCKER_GID=$(getent group docker | cut -d: -f3)
+    # if your host docker group id is not 999.
+    group_add: ["${DOCKER_GID:-999}"]
     environment:
       # Interpolation must not fail when the gpu profile is off (e.g. CI runs
       # `compose config` without a token); the agent itself refuses to start

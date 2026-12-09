@@ -462,10 +462,19 @@ export function PortAccessTab() {
           <Stat label="Gateway-routed" value={report.totals.routed_requests} />
         </dl>
       )}
-      {report && report.hosts.length === 0 && (
+      {report && (report.deployed_servers?.length ?? 0) > 0 && (
+        <DeployedServersPortPanel servers={report.deployed_servers ?? []} />
+      )}
+      {report && report.hosts.length === 0 && (report.deployed_servers?.length ?? 0) === 0 && (
         <EmptyState title="No GPU hosts report port data">
           Run the GPU agent with --watch-ports on each model host to see direct connections.
         </EmptyState>
+      )}
+      {report && report.hosts.length === 0 && (report.deployed_servers?.length ?? 0) > 0 && (
+        <p className="text-caption text-ink-muted">
+          No GPU agent is running with --watch-ports for Layer-4 connection counts; showing deployed
+          ports from added model servers and Docker/Kubernetes cross-checks above.
+        </p>
       )}
       {report?.hosts.map((h) => (
         <PortHostCard key={h.host} host={h} />
@@ -517,6 +526,74 @@ function ExplainKey() {
           </p>
         )}
       </form>
+    </Panel>
+  );
+}
+
+function DeployedServersPortPanel({
+  servers,
+}: {
+  servers: NonNullable<PortReport["deployed_servers"]>;
+}) {
+  return (
+    <Panel>
+      <PanelHeader
+        title="Deployed model servers · Nginx & direct port map"
+        description="Ports extracted from added model servers, classified as Nginx/reverse proxy vs direct access and cross-checked with Docker & Kubernetes deployments."
+      />
+      <div className="divide-y divide-hairline">
+        {servers.map((s) => (
+          <div
+            key={`${s.server}-${s.url}`}
+            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm"
+          >
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-ink">{s.server}</span>
+                <span className="readout text-caption text-ink-muted">
+                  {s.host}
+                  {s.port != null ? `:${s.port}` : ""}
+                </span>
+                <StatusBadge
+                  health={s.access_mode === "nginx_proxy" ? "ok" : "warn"}
+                  label={s.access_label}
+                />
+                <StatusBadge
+                  health={
+                    s.cross_check_status === "matched"
+                      ? "ok"
+                      : s.cross_check_status === "proxy_fronted"
+                        ? "idle"
+                        : "warn"
+                  }
+                  label={
+                    s.cross_check_status === "matched"
+                      ? "Docker/K8s matched"
+                      : s.cross_check_status === "proxy_fronted"
+                        ? "Proxy-fronted"
+                        : "Unverified host port"
+                  }
+                />
+              </div>
+              <p className="text-caption text-ink-muted">
+                Models: {s.models.length > 0 ? s.models.join(", ") : "none reported"}
+                {s.docker_match &&
+                  ` · Docker: ${s.docker_match.container} (${s.docker_match.host}${
+                    s.docker_match.ports.length > 0
+                      ? ` :${s.docker_match.ports.join(", :")}`
+                      : ""
+                  })`}
+                {s.k8s_match &&
+                  ` · K8s: ${[s.k8s_match.cluster, s.k8s_match.namespace, s.k8s_match.service || s.k8s_match.pod]
+                    .filter(Boolean)
+                    .join("/")}`}
+                {s.port_watched &&
+                  ` · Agent watch: ${s.port_listening ? "listening" : "closed"} (${s.port_hits} hits)`}
+              </p>
+            </div>
+          </div>
+        ))}
+      </div>
     </Panel>
   );
 }

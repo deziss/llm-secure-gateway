@@ -1,3 +1,20 @@
+## [2.1.1] - 2026-12-09
+
+Release Notes: Ray Serve & multi-engine deployed model tracking, port access deployed-servers panel, live topic/history polish, and Docker socket discovery defaults.
+
+### 🐛 Fixed & Improved
+
+- **Ray Serve & multi-engine deployed model tracking**:
+  - `parse_ray_serve` now copies `loaded_models` from embedded `ray_vllm*` metrics and derives deployed models & per-deployment `model_stats` from `ray_apps` (including `deployment_config.user_config` `model_id` / `model_name` / `model` in `merge_ray_dashboard`, skipping proxy/router deployments).
+  - `parse_vllm_samples`, `_scrape_router`, `parse_spec` (SGLang, LMDeploy, TGI, TRT-LLM), and `parse_triton` now populate `loaded_models` from `model_stats`; `scrape_server` falls back to a best-effort `GET /v1/models` probe when metrics omit per-model series (such as TGI or llama.cpp).
+  - `with_server_rows`, `build_deployments`, and `record_poll_metrics` surface and record `loaded_models` alongside `models` and `model_stats`.
+  - `llm-gpu-agent` (`2.1.1`) extracts `ray::ServeReplica:<app>:<deployment>` model names on GPU processes without listening ports and falls back to `GET /info` (`model_id`) for TGI when `/v1/models` is unavailable.
+- **Port Access & Live Observability**:
+  - Added `DeployedServersPortPanel` in **Port access** (`tab-alerts.tsx`) and server/container port matching in `port_access_service.py`.
+  - Improved `LiveHub` delta/snapshot handling (`live_hub.py`), `useLiveTopic` reconnect/resync (`use-live-topic.ts`), and GPU/Node history host labels in **Observe › Infrastructure** (`infrastructure-page.tsx`).
+- **Docker Compose**:
+  - Enabled read-only Docker socket mount (`DOCKER_SOCK_PATH`) and `DOCKER_GID` by default in `docker-compose.yml`, `docker-compose.prod.yml`, and `agent/docker-compose.yml` for out-of-the-box container discovery.
+
 ## [2.1.0] - 2026-12-08
 
 Release Notes: Observability 2.1 — split Observe pages, operational Reports with LLM-narrated PDFs, tiered Postgres rollups, push-mode GPU agents (v2.1.0), topic-scoped SSE delta streams, table/nav UI polish, Community 1-project quota, and 2.0 form/API gap closures.

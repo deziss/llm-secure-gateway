@@ -192,6 +192,10 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
     for srv in servers:
         names = list(srv.get("models") or [])
         names += [m for m in (srv.get("model_stats") or {}) if m not in names]
+        for lm in srv.get("loaded_models") or []:
+            m = lm.get("name") if isinstance(lm, dict) else lm
+            if isinstance(m, str) and m and m not in names:
+                names.append(m)
         for model in names:
             by_key.setdefault((srv["name"], model), {
                 "server": srv["name"], "server_type": srv.get("server_type"), "model": model,
@@ -422,6 +426,8 @@ def build_deployments(servers: list[dict], hosts: list[dict], clusters: list[dic
             "kv_cache_pct": s.get("kv_cache_pct"),
             "gen_tok_s": s.get("gen_tok_s"),
             "ray_apps": s.get("ray_apps"),
+            "loaded_models": s.get("loaded_models") or [],
+            "models": s.get("models") or [],
             "ray_dashboard_error": s.get("ray_dashboard_error"),
             "ray_metrics_error": s.get("ray_metrics_error"),
             "k8s": links.get(s.get("name") or ""),
