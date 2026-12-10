@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -352,6 +353,7 @@ def test_seq_keeps_rising_across_agent_restart(monkeypatch):
     assert restarted.drain_samples(1)[0]["seq"] > last_acked
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions/symlinks")
 def test_spool_dir_and_files_are_private(tmp_path):
     import os
     import stat
@@ -365,6 +367,7 @@ def test_spool_dir_and_files_are_private(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions/symlinks")
 def test_spool_refuses_symlinked_dir(tmp_path):
     target = tmp_path / "elsewhere"
     target.mkdir()
