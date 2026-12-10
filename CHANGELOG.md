@@ -1,14 +1,17 @@
 ## [2.2.1] - 2026-12-10
 
-Release Notes: ships the `024` migration that some 2.2.0 databases were already stamped with, and fixes the observability leader's Postgres lock connection holding a transaction open.
+Release Notes: fixes adding a model server (and creating users or projects) failing on Postgres with `invalid input value for enum backendtype` or `type "backendtype" does not exist`, ships the `024` migration some 2.2.0 databases were already stamped with, and fixes the observability leader's Postgres lock connection holding a transaction open.
 
 ### 🗄️ Database
 
+- **Adding a server failed on Postgres** (`invalid input value for enum backendtype: "RAY_SERVE"`, or `type "backendtype" does not exist` on a database built only by migrations): `ModelServer.backend_type`, `Owner.type` and `User.role` were mapped as native Postgres enums, so every insert cast the value to `::backendtype` / `::ownertype` / `::role`. Migrations always created these columns as VARCHAR, so the type was missing on migrated databases and stale (no newer server types) on ones first built by `create_all`. The models now use non-native enums (VARCHAR holding the same member names, no stored values change).
+- **Migration `025_enum_columns_to_varchar`**: converts any of those three columns still typed as a native enum to `VARCHAR(32)`, keeping data and defaults. No-op where they are already VARCHAR and on SQLite. The old enum types are left in place, unused.
 - **Migration `024_backendtype_enum_values`**: adds every current server type (`OLLAMA`, `VLLM`, `LLAMACPP`, `RAY_SERVE`, `SGLANG`, `TGI`, `TRITON`, `LMDEPLOY`, `NIM`, `XINFERENCE`, `LOCALAI`, `KSERVE`, `OPENAI`, `ANTHROPIC`, `GOOGLE`, `GROQ`, `CUSTOM`) to the Postgres `backendtype` enum when that type exists. Databases first created with `create_all` before migrations existed can have an enum-typed `backend_type` column that rejects newer server types until this runs. It is idempotent (`ADD VALUE IF NOT EXISTS`) and a no-op on SQLite or where the enum does not exist. It also fixes `migrate` failing with `Can't locate revision 024_backendtype_enum_values` on databases already stamped at `024`.
 
 ### 🐛 Fixes
 
 - **Leader lock connection stayed "idle in transaction"**: the pinned connection holding the `obs:leader` Postgres advisory lock was opened in a transaction, so it held back VACUUM's xmin horizon for as long as the replica led, and a server-side `idle_in_transaction_session_timeout` would kill it and drop the lock. It now runs in autocommit (`observability/leader.py`).
+- **Agent compose and env examples carry Port Access settings**: `GPU_AGENT_WATCH_PORTS`, `GPU_AGENT_TRUSTED_IPS` and `GPU_AGENT_DOCKER` are passed to `llm-gpu-agent` in `docker-compose.yml`, `docker-compose.prod.yml` and `agent/docker-compose.yml`, and documented in `.env.example`, `deploy/.env.example` and the new `agent/.env.example`. Without `GPU_AGENT_WATCH_PORTS` the panel shows "agent did not report port data".
 - **Leader fallback is logged**: the first failed Redis lease check now logs a warning naming the error before falling back to the Postgres lock.
 
 ## [2.2.0] - 2026-12-10

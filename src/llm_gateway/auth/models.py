@@ -1,6 +1,7 @@
 from typing import Optional
 from datetime import datetime, timezone
 from sqlalchemy import DateTime
+from sqlalchemy import Enum as SAEnum
 from sqlmodel import SQLModel, Field
 import uuid
 from enum import Enum
@@ -33,7 +34,11 @@ class User(SQLModel, table=True):
     is_active: bool = Field(default=True)
     is_superuser: bool = Field(default=False)
     is_verified: bool = Field(default=False)
-    role: Role = Field(default=Role.VIEWER)
+    # Non-native (VARCHAR), matching the migrations; see models.ModelServer.
+    role: Role = Field(
+        default=Role.VIEWER,
+        sa_type=SAEnum(Role, native_enum=False, create_constraint=False, length=32),
+    )
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     last_login: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))

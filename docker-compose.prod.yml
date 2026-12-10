@@ -333,6 +333,15 @@ services:
       # when GPU_AGENT_TOKEN is empty.
       GPU_AGENT_TOKEN: ${GPU_AGENT_TOKEN:-}
       GPU_AGENT_PORT: "9835"
+      # Port Access: extra model-serving ports to watch (engine-discovered ports are
+      # always watched once this is set, even empty), e.g. 13313. Comma separated.
+      GPU_AGENT_WATCH_PORTS: "${GPU_AGENT_WATCH_PORTS:-}"
+      # Approved callers of those ports: the gateway's egress IP and any nginx/proxy.
+      # Empty = every hit counts as unapproved.
+      GPU_AGENT_TRUSTED_IPS: "${GPU_AGENT_TRUSTED_IPS:-}"
+      # Container discovery through the docker.sock mount above (auto|on|off); lets the
+      # gateway match a watched port to its container.
+      GPU_AGENT_DOCKER: "${GPU_AGENT_DOCKER:-auto}"
     # NVIDIA: expose all GPUs through the nvidia container runtime.
     # For AMD (ROCm), replace the deploy block with device mounts — see agent/docker-compose.yml.
     deploy:

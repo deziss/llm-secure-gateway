@@ -2,6 +2,7 @@ from enum import Enum
 import uuid
 from typing import Optional, List, Dict
 from sqlalchemy import DateTime, String, TypeDecorator
+from sqlalchemy import Enum as SAEnum
 from sqlmodel import SQLModel, Field, Column, Relationship
 from pydantic import computed_field, model_validator
 from sqlalchemy import JSON, UniqueConstraint, Index, Text, text as sa_text
@@ -112,7 +113,13 @@ class ModelServer(SQLModel, table=True):
 
     name: str = Field(primary_key=True, index=True, description="Unique name for the backend")
     base_url: str = Field(description="Base URL of the LLM server")
-    backend_type: BackendType = Field(default=BackendType.OLLAMA)
+    # Non-native: stored as VARCHAR (member names), matching the migrations.
+    # A native enum makes SQLAlchemy cast binds to ::backendtype, which fails
+    # on databases built by migrations (no such type) or with a stale type.
+    backend_type: BackendType = Field(
+        default=BackendType.OLLAMA,
+        sa_type=SAEnum(BackendType, native_enum=False, create_constraint=False, length=32),
+    )
     api_key: Optional[str] = Field(default=None, sa_column=Column(EncryptedString(), nullable=True), description="API Key for the backend (encrypted at rest)")
     models: List[str] = Field(default_factory=list, sa_column=Column(JSON), description="List of available models")
     fallback_urls: List[str] = Field(default_factory=list, sa_column=Column(JSON), description="Fallback backend URLs tried when base_url fails")
@@ -220,7 +227,10 @@ class OwnerType(str, Enum):
 
 class Owner(SQLModel, table=True):
     id: str = Field(primary_key=True, index=True, description="Unique identifier (e.g., 'user:123')")
-    type: OwnerType = Field(description="Type of owner")
+    type: OwnerType = Field(
+        description="Type of owner",
+        sa_type=SAEnum(OwnerType, native_enum=False, create_constraint=False, length=32),
+    )
     name: str = Field(description="Human-readable name")
     email: Optional[str] = Field(default=None, description="Contact email")
     user_id: Optional[str] = Field(default=None, description="Linked Auth User ID", index=True)

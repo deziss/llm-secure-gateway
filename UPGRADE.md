@@ -4,8 +4,9 @@
 
 Gateway and frontend are `2.2.1`; `llm-gpu-agent` stays at `2.2.0` (no agent changes).
 
-1. **Run the migrations.** 2.2.1 adds `024_backendtype_enum_values` (adds every server type to the Postgres `backendtype` enum where it exists; idempotent, no-op on SQLite). Same commands as below. A database already stamped at `024` needs this release: older code fails `migrate` with `Can't locate revision`.
-2. **Restart every replica.** No configuration changes.
+1. **Run the migrations.** 2.2.1 adds `024_backendtype_enum_values` (adds every server type to the Postgres `backendtype` enum where it exists) and `025_enum_columns_to_varchar` (turns `model_server.backend_type`, `owner.type` and `user.role` into VARCHAR where an old install left them as native enums). Both are idempotent and no-ops on SQLite. Same commands as below. This fixes `invalid input value for enum backendtype` when adding a Ray Serve, SGLang, TGI or other newer server. A database already stamped at `024` needs this release: older code fails `migrate` with `Can't locate revision`.
+2. **Restart every replica.** No gateway configuration changes.
+3. **Optional, Port Access:** on each GPU host set `GPU_AGENT_WATCH_PORTS` (for example `13313`) and `GPU_AGENT_TRUSTED_IPS` (gateway egress and proxy IPs) for the agent; see `agent/.env.example`. The bundled compose files now pass them through.
 
 ## Upgrading to v2.2.0: scaling, replicas & security fixes
 
