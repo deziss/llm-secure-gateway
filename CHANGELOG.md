@@ -1,4 +1,10 @@
-## [Unreleased]
+## [2.2.3] - 2026-12-10
+
+Release Notes: Ray Serve model sync from `/-/routes` and Ray Serve replica counts on Model servers and Deployments. Gateway, frontend and `llm-gpu-agent` are 2.2.3; no migrations or new settings.
+
+### 🐛 Fixes
+
+- **Windows CI**: the agent's Docker permission hint no longer calls POSIX-only `os.getgroups`/`os.getgid` unguarded, and its unix-socket test is skipped on Windows (2.2.2's Windows job failed on it).
 
 ### ✨ Features
 

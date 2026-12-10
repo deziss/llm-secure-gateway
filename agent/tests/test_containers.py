@@ -5,6 +5,7 @@ No test touches a real socket, a real daemon or wall-clock sleeps.
 """
 import json
 import socket
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -341,6 +342,7 @@ class _FakeLookupFull(FakeLookupProc):
         return ["python"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="unix sockets and gids are POSIX-only")
 def test_permission_hint_names_socket_gid(tmp_path, monkeypatch):
     from llm_gpu_agent import containers as c
 
@@ -348,8 +350,8 @@ def test_permission_hint_names_socket_gid(tmp_path, monkeypatch):
     sock.write_text("")
     gid = sock.stat().st_gid
     ep = c.resolve_endpoint({"DOCKER_HOST": f"unix://{sock}"})
-    monkeypatch.setattr(c.os, "getgroups", lambda: [])
-    monkeypatch.setattr(c.os, "getgid", lambda: gid + 1)
+    monkeypatch.setattr(c.os, "getgroups", lambda: [], raising=False)
+    monkeypatch.setattr(c.os, "getgid", lambda: gid + 1, raising=False)
     assert f"DOCKER_GID={gid}" in c.permission_hint(ep)
-    monkeypatch.setattr(c.os, "getgroups", lambda: [gid])
+    monkeypatch.setattr(c.os, "getgroups", lambda: [gid], raising=False)
     assert "SELinux" in c.permission_hint(ep)

@@ -1,5 +1,9 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.3: Ray Serve replicas
+
+Gateway, frontend and `llm-gpu-agent` are `2.2.3`; no migrations or new settings. Restart every replica. To see Ray Serve replicas, the gateway must reach the server's Ray metrics port (set the server's **Metrics URL**, e.g. `http://<host>:8080`) or its dashboard (`:8265`, probed on the server's host automatically). Never expose the Ray dashboard publicly: its job API runs code on the host. See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
+
 ## Upgrading to v2.2.2: fixes only
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.2`. No migrations beyond 2.2.1's (`024`–`026`) and no new settings.

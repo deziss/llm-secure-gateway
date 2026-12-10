@@ -147,7 +147,9 @@ def permission_hint(endpoint: "Endpoint") -> str:
         gid = os.stat(endpoint.path).st_gid
     except OSError:
         return f"PermissionError on {endpoint.path}"
-    if gid in os.getgroups() or gid == os.getgid():
+    groups = getattr(os, "getgroups", lambda: [])()
+    own = getattr(os, "getgid", lambda: None)()
+    if gid in groups or gid == own:
         # Group matches, still denied: SELinux/AppArmor label or socket mode.
         return (f"PermissionError on {endpoint.path} (group {gid} already granted; "
                 "check SELinux/AppArmor, e.g. security_opt: label=disable)")
