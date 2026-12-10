@@ -31,6 +31,11 @@ import { circuitView, serverTypeLabel } from "./logic";
 import { ManageModelsDialog, ModelListDialog } from "./models-dialog";
 import { ServerFormDialog } from "./server-form";
 
+interface SyncResult {
+  count: number;
+  skipped?: boolean;
+}
+
 type Dialog = { kind: "form"; name?: string } | { kind: "list" | "models"; name: string } | null;
 
 const FLAP: Record<HealthView["phase"], { word: string; tone: FlapTone }> = {
@@ -105,9 +110,12 @@ export function ServersPage() {
 
   const syncOne = useApiMutation(
     (name: string) =>
-      api<{ count: number }>(`/admin/servers/${enc(name)}/sync-models`, { method: "POST" }),
+      api<SyncResult>(`/admin/servers/${enc(name)}/sync-models`, { method: "POST" }),
     {
-      success: (r, name) => `${name}: ${r.count} models synced`,
+      success: (r, name) =>
+        r.skipped
+          ? `${name}: no model list to sync (endpoint server); ${r.count} configured models kept`
+          : `${name}: ${r.count} models synced`,
       invalidate: [serversKeys.list, serversKeys.circuit],
     },
   );
@@ -116,14 +124,24 @@ export function ServersPage() {
     async (list: string[]) => {
       const results = await Promise.allSettled(
         list.map((n) =>
-          api<{ count: number }>(`/admin/servers/${enc(n)}/sync-models`, { method: "POST" }),
+          api<SyncResult>(`/admin/servers/${enc(n)}/sync-models`, { method: "POST" }),
         ),
       );
-      return list.filter((_, i) => results[i]?.status === "rejected");
+      const failed = list.filter((_, i) => results[i]?.status === "rejected");
+      const skipped = list.filter((_, i) => {
+        const r = results[i];
+        return r?.status === "fulfilled" && r.value.skipped === true;
+      });
+      return { failed, skipped };
     },
     {
-      onSuccess: (failed, list) => {
-        if (failed.length === 0) toast.success(`All ${list.length} servers synced`);
+      onSuccess: ({ failed, skipped }, list) => {
+        if (failed.length === 0)
+          toast.success(
+            skipped.length
+              ? `${list.length - skipped.length} servers synced; ${skipped.join(", ")} kept configured models (no model list)`
+              : `All ${list.length} servers synced`,
+          );
         else
           toast.warning(
             `Sync incomplete: ${failed.join(", ")} did not return a model list. Check the base URL and API key.`,

@@ -234,27 +234,56 @@ _HEALTH_TIMEOUT = httpx.Timeout(connect=2.0, read=3.0, write=3.0, pool=2.0)
 _HEALTH_TOTAL_BUDGET = 6.0  # seconds, across all probed paths combined
 
 
-async def _probe_backend(url: str) -> Optional[tuple]:
-    """Try each candidate path in priority order within one overall deadline.
+def _probe_urls(url: str) -> list[tuple[str, str]]:
+    """(label, absolute URL) to try, in priority order.
 
-    Returns (path, status_code) for the first path that answers below 500, or
-    None if nothing answered before the budget expired.
+    A base URL may be an endpoint itself (Ray Serve app at ``/tts``), so the base
+    URL as given and the server root (Ray Serve's ``/-/healthz``) count too.
     """
+    from urllib.parse import urlsplit
+
+    out = [(p, f"{url}{p}") for p in _HEALTH_PROBE_PATHS]
+    parts = urlsplit(url)
+    if parts.path.strip("/"):
+        origin = f"{parts.scheme}://{parts.netloc}"
+        out.append((parts.path, url))
+        out += [(p, f"{origin}{p}") for p in ("/-/healthz", "/health", "/")]
+    seen, uniq = set(), []
+    for label, u in out:
+        if u not in seen:
+            seen.add(u)
+            uniq.append((label, u))
+    return uniq
+
+
+async def _probe_backend(url: str) -> Optional[tuple]:
+    """Probe every candidate path at once within one overall deadline.
+
+    Returns (path, status_code) for the highest-priority path that answered
+    below 500, or None if nothing answered before the budget expired.
+    """
+    candidates = _probe_urls(url)
+    results: dict[int, int] = {}
     try:
         async with asyncio.timeout(_HEALTH_TOTAL_BUDGET):
             async with httpx.AsyncClient(timeout=_HEALTH_TIMEOUT) as client:
-                for path in _HEALTH_PROBE_PATHS:
+                async def _one(i: int, target: str) -> None:
                     try:
-                        r = await client.get(f"{url}{path}")
+                        r = await client.get(target)
                     except Exception:
-                        continue
+                        return
                     if r.status_code < 500:
-                        return path, r.status_code
+                        results[i] = r.status_code
+
+                await asyncio.gather(*(_one(i, u) for i, (_, u) in enumerate(candidates)))
     except (TimeoutError, asyncio.TimeoutError):
         pass
     except Exception:
         pass
-    return None
+    if not results:
+        return None
+    best = min(results)
+    return candidates[best][0], results[best]
 
 
 @router.get("/{name}/health")
@@ -345,6 +374,12 @@ async def sync_backend_models(
         await service.update_backend(session, name, {"models": models_found})
         await session.commit()
         return {"backend": name, "synced": True, "models": models_found, "count": len(models_found)}
+    if r.status_code in (404, 405):
+        # The base URL is an endpoint (e.g. a Ray Serve TTS app at /tts) with no model
+        # list. That is a valid server: keep its configured models and say so.
+        return {"backend": name, "synced": False, "skipped": True,
+                "models": list(backend.models or []), "count": len(backend.models or []),
+                "reason": f"no model list at {tried} (HTTP {r.status_code}); configured models kept"}
     # Reachable but returned no usable model list. Report it as a failure so the
     # UI says so, instead of a 200 the admin page rendered as "Success".
     raise HTTPException(
