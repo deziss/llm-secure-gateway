@@ -121,3 +121,45 @@ def test_with_server_rows_includes_loaded_models_from_ray_serve_and_ollama():
     rows = {(r["server"], r["model"]) for r in with_server_rows([], srvs)}
     assert ("ray-1", "KokoroTTS") in rows
     assert ("ollama-1", "llama3:8b") in rows
+
+
+def test_build_deployments_enriches_ray_replicas_and_host_models():
+    from llm_gateway.observability.api import build_deployments
+
+    servers = [{
+        "name": "ray-srv",
+        "server_type": "ray-serve",
+        "kind": "ray-serve",
+        "status": "ok",
+        "gpu_host": "gpu-1",
+        "ray_apps": [{
+            "name": "kokoro",
+            "status": "RUNNING",
+            "deployments": [{"name": "KokoroTTS", "status": "HEALTHY", "replicas_healthy": 2, "replicas_target": 2}],
+        }],
+    }]
+    hosts = [{
+        "name": "gpu-1",
+        "gpus": [{
+            "index": 6,
+            "mem_total_mib": 97920,
+            "processes": [
+                {"pid": 101, "name": "ray::ServeReplica:kokoro:KokoroTTS", "used_memory_mib": 1600, "engine": "ray", "engine_models": ["kokoro", "KokoroTTS"]},
+                {"pid": 102, "name": "ray::ServeReplica:kokoro:KokoroTTS", "used_memory_mib": 1700, "engine": "ray", "engine_models": ["kokoro", "KokoroTTS"]},
+                {"pid": 201, "name": "VLLM::EngineCore", "used_memory_mib": 87400, "engine": "vllm", "engine_models": ["llama-3.3-70b"], "server": "159"},
+            ],
+        }],
+    }]
+    dep = build_deployments(servers, hosts, [])
+    kokoro_dep = dep["engines"][0]["ray_apps"][0]["deployments"][0]
+    assert kokoro_dep["gpu_replicas"] == 2
+    assert kokoro_dep["vram_used_mib"] == 3300.0
+    assert kokoro_dep["gpus"] == ["GPU6"]
+
+    by_model = {r["model"]: r for r in dep["host_models"]}
+    assert by_model["kokoro:KokoroTTS"]["replicas"] == 2
+    assert by_model["kokoro:KokoroTTS"]["vram_used_mib"] == 3300.0
+    assert by_model["kokoro:KokoroTTS"]["engine"] == "ray"
+    assert by_model["llama-3.3-70b"]["replicas"] == 1
+    assert by_model["llama-3.3-70b"]["vram_used_mib"] == 87400.0
+    assert by_model["llama-3.3-70b"]["server"] == "159"

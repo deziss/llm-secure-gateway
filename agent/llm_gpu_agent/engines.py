@@ -491,6 +491,15 @@ _RAY_GENERIC_NAMES = frozenset({
 })
 
 
+def _ray_serve_replica_key(argv: list[str]) -> Optional[str]:
+    """Return normalized ``app:deployment`` key for ``ray::ServeReplica:<app>:<dep>``."""
+    for entry in argv:
+        low = entry.strip().lower()
+        if low.startswith(_RAY_REPLICA_PREFIX):
+            return low[len(_RAY_REPLICA_PREFIX):].strip(":") or None
+    return None
+
+
 def _ray_serve_replica_models(argv: list[str]) -> list[str]:
     """Extract app/deployment names from ``ray::ServeReplica:<app>:<deployment>``."""
     out: list[str] = []
@@ -774,11 +783,16 @@ class Discovery:
         runner all land in the parent's record instead of becoming a second phantom engine.
         """
         groups: dict[int, dict] = {}
+        replica_roots: dict[str, int] = {}
         for pid in sorted(argvs):
             runtime, kind = classify_proc(argvs[pid])
             if kind is None and runtime is None:
                 continue  # not an engine and not Ray: don't spend a listen-port read on it
-            root = self._owner(pid, ppids, argvs)
+            rep_key = _ray_serve_replica_key(argvs[pid])
+            if rep_key:
+                root = replica_roots.setdefault(rep_key, pid)
+            else:
+                root = self._owner(pid, ppids, argvs)
             group = groups.setdefault(root, {"root": root, "kinds": [], "pids": [],
                                              "argvs": [], "runtime": None})
             if not group["runtime"]:

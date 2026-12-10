@@ -98,11 +98,23 @@ export interface ObsEngine {
   fetched_at: string | null;
 }
 
+export interface ObsHostModel {
+  host: string;
+  model: string;
+  engine: string;
+  server: string | null;
+  replicas: number;
+  vram_used_mib: number | null;
+  gpu_total_mib: number | null;
+  gpus: string[];
+}
+
 export interface ObsDeployments {
   engines: ObsEngine[];
   containers: ObsContainer[];
   docker_errors: { host: string; error: string }[];
   clusters: ObsCluster[];
+  host_models?: ObsHostModel[];
 }
 
 export interface ObsLive {

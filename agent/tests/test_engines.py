@@ -484,6 +484,21 @@ def test_ray_serve_replica_extracts_app_and_deployment_without_ports():
     assert found[0]["model_source"] == "cmdline"
 
 
+def test_ray_serve_replicas_group_by_deployment_even_under_shared_raylet():
+    d = discovery({
+        10: (["raylet"], 1, []),
+        20: (["ray::VLLMHttpServer", "--model", "llama-3"], 10, [8000]),
+        31: (["ray::ServeReplica:kokoro:KokoroTTS"], 10, []),
+        32: (["ray::ServeReplica:kokoro:KokoroTTS"], 10, []),
+        33: (["ray::ServeReplica:kokoro:KokoroTTS"], 10, []),
+    }, bodies={"http://127.0.0.1:8000/v1/models": {"data": [{"id": "llama-3"}]}})
+    found, _ = d.discover()
+    by_kind = {e["kind"]: e for e in found}
+    assert by_kind["vllm"]["models"] == ["llama-3"]
+    assert by_kind["ray"]["pids"] == [31, 32, 33]
+    assert by_kind["ray"]["models"] == ["kokoro", "KokoroTTS"]
+
+
 def test_tgi_probe_falls_back_to_info_when_v1_models_unavailable():
     d = discovery(
         {70: (["text-generation-launcher", "--port", "9000"], 1, [9000])},

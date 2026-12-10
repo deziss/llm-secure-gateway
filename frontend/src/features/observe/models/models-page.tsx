@@ -71,21 +71,97 @@ export function ModelsPage() {
     [navigate],
   );
 
+  const allModels = useMemo<LiveModel[]>(() => {
+    const byKey = new Map<string, LiveModel>();
+    const makeIdle = (server: string, model: string, serverType: string | null): LiveModel => ({
+      server,
+      model,
+      server_type: serverType,
+      rps_10s: 0,
+      rps_60s: 0,
+      requests_60s: 0,
+      errors_60s: 0,
+      waiting: 0,
+      generating: 0,
+      server_waiting: null,
+      server_running: null,
+      tok_s_throughput: null,
+      tok_s_throughput_live: null,
+      tok_s_decode: null,
+      server_tok_s: null,
+      server_rps: null,
+      itl_ms: null,
+      ttft_p50_ms: null,
+      kv_cache_pct: null,
+      inflight_bytes: 0,
+      delta_s_avg: 0,
+      delta_s_live: 0,
+      rps_trend: null,
+    });
+    for (const m of (data?.models ?? []) as LiveModel[]) {
+      byKey.set(`${m.server}/${m.model}`, m);
+    }
+    for (const hm of hist.data?.models ?? []) {
+      const key = `${hm.server}/${hm.model}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          ...makeIdle(hm.server, hm.model, hm.server_type ?? null),
+          rps_60s: hm.avg_rps ?? 0,
+          requests_60s: hm.total_requests ?? 0,
+          errors_60s: hm.errors ?? 0,
+          tok_s_throughput: hm.tok_s_throughput ?? null,
+          itl_ms: hm.itl_ms ?? null,
+        });
+      }
+    }
+    for (const srv of data?.servers ?? []) {
+      const ext = srv as typeof srv & {
+        kind?: string | null;
+        models?: string[];
+        model_stats?: Record<string, unknown>;
+        loaded_models?: (string | { name?: string })[];
+      };
+      const sType = ext.server_type ?? ext.kind ?? null;
+      const names = new Set<string>(ext.models ?? []);
+      for (const k of Object.keys(ext.model_stats ?? {})) names.add(k);
+      for (const lm of ext.loaded_models ?? []) {
+        const n = typeof lm === "string" ? lm : lm?.name;
+        if (n) names.add(n);
+      }
+      for (const mdl of names) {
+        const key = `${srv.name}/${mdl}`;
+        if (!byKey.has(key)) {
+          byKey.set(key, makeIdle(srv.name, mdl, sType));
+        }
+      }
+    }
+    return Array.from(byKey.values());
+  }, [data?.models, data?.servers, hist.data?.models]);
+
   const board = useMemo(
-    () => (data ? new Map(modelRows(data).map((r) => [r.key, r])) : new Map()),
-    [data],
+    () =>
+      allModels.length > 0 || data
+        ? new Map(
+            modelRows({
+              generated_at: data?.generated_at ?? "",
+              models: allModels,
+              servers: data?.servers ?? [],
+              deployments: data?.deployments,
+            }).map((r) => [r.key, r]),
+          )
+        : new Map(),
+    [allModels, data],
   );
 
   const serverOptions = useMemo(
-    () => [...new Set((data?.models ?? []).map((m) => m.server))].sort(),
-    [data?.models],
+    () => [...new Set(allModels.map((m) => m.server))].sort(),
+    [allModels],
   );
   const activeServer =
     serverFilter === "all" || serverOptions.includes(serverFilter) ? serverFilter : "all";
 
   const filteredModels = useMemo(() => {
-    const models = (data?.models ?? []) as LiveModel[];
-    return models.filter((m) => {
+    return allModels.filter((m) => {
       if (activeServer !== "all" && m.server !== activeServer) return false;
       if (statusFilter !== "all") {
         const r = board.get(`${m.server}/${m.model}`);
@@ -96,17 +172,16 @@ export function ModelsPage() {
       }
       return true;
     });
-  }, [data?.models, activeServer, statusFilter, board]);
+  }, [allModels, activeServer, statusFilter, board]);
 
   const filtersActive = activeServer !== "all" || statusFilter !== "all" || liveQuery.trim() !== "";
 
   const fleetStats = useMemo(() => {
-    const models = data?.models ?? [];
     let active = 0;
     let attention = 0;
     let fleetRps = 0;
     let fleetErrors = 0;
-    for (const m of models) {
+    for (const m of allModels) {
       const r = board.get(`${m.server}/${m.model}`);
       if (r?.serving) active += 1;
       if (r?.attention) attention += 1;
@@ -117,7 +192,7 @@ export function ModelsPage() {
     const windowReqs = histModels.reduce((acc, m) => acc + (m.total_requests || 0), 0);
     const windowToks = histModels.reduce((acc, m) => acc + (m.total_tokens || 0), 0);
     return {
-      total: models.length,
+      total: allModels.length,
       active,
       attention,
       fleetRps,
@@ -125,7 +200,7 @@ export function ModelsPage() {
       windowReqs: hist.data ? windowReqs : null,
       windowToks: hist.data ? windowToks : null,
     };
-  }, [data, board, hist.data]);
+  }, [allModels, board, hist.data]);
 
   const cols = useMemo<SortColumn<LiveModel>[]>(
     () => [
@@ -354,16 +429,22 @@ export function ModelsPage() {
       <dl className="grid grid-cols-2 gap-4 rounded-panel border border-hairline bg-raised p-4 sm:grid-cols-3 lg:grid-cols-6">
         <Stat
           label="Fleet models"
-          value={data ? fmtNumber(fleetStats.total) : "—"}
-          sub={data ? `${fleetStats.active} serving` : undefined}
+          value={data || hist.data ? fmtNumber(fleetStats.total) : "—"}
+          sub={data || hist.data ? `${fleetStats.active} serving` : undefined}
         />
         <Stat
           label="Attention needed"
-          value={data ? fmtNumber(fleetStats.attention) : "—"}
+          value={data || hist.data ? fmtNumber(fleetStats.attention) : "—"}
           sub="DOWN / ERR / SLOW"
         />
-        <Stat label="Fleet RPS (60s)" value={data ? fmtFixed(fleetStats.fleetRps, 2) : "—"} />
-        <Stat label="Errors (60s)" value={data ? fmtNumber(fleetStats.fleetErrors) : "—"} />
+        <Stat
+          label="Fleet RPS (60s)"
+          value={data || hist.data ? fmtFixed(fleetStats.fleetRps, 2) : "—"}
+        />
+        <Stat
+          label="Errors (60s)"
+          value={data || hist.data ? fmtNumber(fleetStats.fleetErrors) : "—"}
+        />
         <Stat
           label={`Requests (${range})`}
           value={fleetStats.windowReqs == null ? "—" : fmtNumber(fleetStats.windowReqs)}
@@ -374,7 +455,7 @@ export function ModelsPage() {
         />
       </dl>
 
-      {!data ? (
+      {!data && !hist.data ? (
         !live.isError && (
           <div className="space-y-2">
             <Skeleton className="h-10" />
@@ -386,7 +467,13 @@ export function ModelsPage() {
           <div className="flex justify-end">
             <Segmented label="Board view" value={view} options={VIEW_OPTIONS} onChange={setView} />
           </div>
-          <GroupsTab live={data} />
+          {data ? (
+            <GroupsTab live={data} />
+          ) : (
+            <EmptyState title="Waiting for live group data">
+              Groups appear once the live stream or poll returns GPU/server data.
+            </EmptyState>
+          )}
         </div>
       ) : (
         <SortTable<LiveModel>
@@ -440,7 +527,7 @@ export function ModelsPage() {
                 </button>
               )}
               <span className="self-center text-caption text-ink-muted" aria-live="polite">
-                {filteredModels.length} of {data.models.length} models
+                {filteredModels.length} of {allModels.length} models
               </span>
               <Segmented
                 label="Board view"
@@ -454,7 +541,7 @@ export function ModelsPage() {
           onQueryChange={setLiveQuery}
           onRowClick={onRowClick}
           empty={
-            data.models.length > 0 ? (
+            allModels.length > 0 ? (
               <EmptyState title="No matching models">
                 Clear or adjust the filters to see models.
               </EmptyState>

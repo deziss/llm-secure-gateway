@@ -406,6 +406,131 @@ def _public_cluster(c: dict) -> dict:
     return {k: v for k, v in c.items() if k not in ("token", "ca_cert")}
 
 
+def _ray_proc_tags(proc_name: str) -> tuple[str, ...] | None:
+    low = (proc_name or "").strip().lower()
+    if not low.startswith("ray::servereplica:"):
+        return None
+    parts = [p.strip() for p in proc_name.strip()[len("ray::servereplica:"):].split(":") if p.strip()]
+    return tuple(parts) if parts else None
+
+
+def _enrich_ray_apps(ray_apps: list[dict] | None, hosts: list[dict], gpu_host: str | None) -> list[dict] | None:
+    if not ray_apps:
+        return ray_apps
+    scoped_hosts = [h for h in hosts if not gpu_host or h.get("name") == gpu_host]
+    multi_host = len(scoped_hosts) > 1
+    procs: list[tuple[str, int, dict]] = []
+    for h in scoped_hosts:
+        hname = str(h.get("name") or "")
+        for g in h.get("gpus") or []:
+            gidx = g.get("index")
+            if gidx is None:
+                continue
+            for p in g.get("processes") or []:
+                procs.append((hname, int(gidx), p))
+    out_apps: list[dict] = []
+    for app in ray_apps:
+        app_name = str(app.get("name") or "")
+        new_deps: list[dict] = []
+        for dep in app.get("deployments") or []:
+            dep_name = str(dep.get("name") or "")
+            model_name = str(dep.get("model_name") or "")
+            candidates = [c for c in (model_name, dep_name, app_name) if c and c.lower() != "default"]
+            matched: list[tuple[str, int, dict]] = []
+            for hname, gidx, p in procs:
+                pname = str(p.get("name") or "")
+                tags = _ray_proc_tags(pname)
+                if tags is not None:
+                    tag_app = tags[0].lower() if len(tags) >= 1 else ""
+                    tag_dep = tags[1].lower() if len(tags) >= 2 else ""
+                    if (app_name and tag_app == app_name.lower() and (not tag_dep or tag_dep == dep_name.lower())) or (
+                        not app_name and tag_dep == dep_name.lower()
+                    ):
+                        matched.append((hname, gidx, p))
+                        continue
+                if p.get("engine") == "ray" or pname.lower().startswith("ray::"):
+                    p_models = gpu_mod._proc_models(p)
+                    if any(gpu_mod._same_model(pm, cand) for pm in p_models for cand in candidates):
+                        matched.append((hname, gidx, p))
+            pids = {p.get("pid") for _, _, p in matched if p.get("pid") is not None}
+            gpu_replicas = len(pids) if pids else len(matched)
+            vrams = [float(p["used_memory_mib"]) for _, _, p in matched if p.get("used_memory_mib") is not None]
+            gpus = sorted({f"{hname}:GPU{gidx}" if multi_host else f"GPU{gidx}" for hname, gidx, _ in matched})
+            new_deps.append({
+                **dep,
+                "gpu_replicas": gpu_replicas,
+                "vram_used_mib": round(sum(vrams), 1) if vrams else None,
+                "gpus": gpus,
+            })
+        out_apps.append({**app, "deployments": new_deps})
+    return out_apps
+
+
+def _build_host_models(hosts: list[dict]) -> list[dict]:
+    """Per-host breakdown of deployed models & Ray Serve replicas from GPU processes."""
+    buckets: dict[tuple[str, str, str, str], dict] = {}
+    for h in hosts:
+        hname = str(h.get("name") or "")
+        gpu_totals: dict[int, float] = {}
+        for g in h.get("gpus") or []:
+            gidx = g.get("index")
+            if gidx is None:
+                continue
+            if g.get("mem_total_mib") is not None:
+                gpu_totals[int(gidx)] = float(g["mem_total_mib"])
+            for p in g.get("processes") or []:
+                pname = str(p.get("name") or "")
+                tags = _ray_proc_tags(pname)
+                if tags is not None:
+                    label = ":".join(tags[1:]) if tags[0].lower() == "default" and len(tags) > 1 else ":".join(tags)
+                    engine = str(p.get("engine") or "ray")
+                else:
+                    p_models = gpu_mod._proc_models(p)
+                    if not p_models:
+                        continue
+                    label = p_models[0]
+                    engine = str(p.get("engine") or ("ray" if pname.lower().startswith("ray::") else "unknown"))
+                server = str(p.get("server") or "")
+                key = (hname, label, engine, server)
+                b = buckets.setdefault(key, {
+                    "host": hname,
+                    "model": label,
+                    "engine": engine,
+                    "server": server or None,
+                    "pids": set(),
+                    "proc_count": 0,
+                    "vram_used_mib": 0.0,
+                    "has_vram": False,
+                    "gpu_indices": set(),
+                })
+                if p.get("pid") is not None:
+                    b["pids"].add(p["pid"])
+                b["proc_count"] += 1
+                if p.get("used_memory_mib") is not None:
+                    b["vram_used_mib"] += float(p["used_memory_mib"])
+                    b["has_vram"] = True
+                b["gpu_indices"].add(int(gidx))
+        for b in buckets.values():
+            if b["host"] == hname and "gpu_total_mib" not in b:
+                totals = [gpu_totals[idx] for idx in b["gpu_indices"] if idx in gpu_totals]
+                b["gpu_total_mib"] = round(sum(totals), 1) if totals else None
+    rows: list[dict] = []
+    for b in buckets.values():
+        replicas = len(b["pids"]) if b["pids"] else b["proc_count"]
+        rows.append({
+            "host": b["host"],
+            "model": b["model"],
+            "engine": b["engine"],
+            "server": b["server"],
+            "replicas": replicas,
+            "vram_used_mib": round(b["vram_used_mib"], 1) if b["has_vram"] else None,
+            "gpu_total_mib": b.get("gpu_total_mib"),
+            "gpus": [f"GPU{idx}" for idx in sorted(b["gpu_indices"])],
+        })
+    rows.sort(key=lambda r: (r["host"], -(r["vram_used_mib"] or 0.0), r["model"]))
+    return rows
+
+
 def build_deployments(servers: list[dict], hosts: list[dict], clusters: list[dict]) -> dict:
     """Where models are deployed and whether those deployments are healthy.
 
@@ -425,7 +550,7 @@ def build_deployments(servers: list[dict], hosts: list[dict], clusters: list[dic
             "waiting": s.get("waiting"),
             "kv_cache_pct": s.get("kv_cache_pct"),
             "gen_tok_s": s.get("gen_tok_s"),
-            "ray_apps": s.get("ray_apps"),
+            "ray_apps": _enrich_ray_apps(s.get("ray_apps"), hosts, s.get("gpu_host")),
             "loaded_models": s.get("loaded_models") or [],
             "models": s.get("models") or [],
             "ray_dashboard_error": s.get("ray_dashboard_error"),
@@ -445,6 +570,7 @@ def build_deployments(servers: list[dict], hosts: list[dict], clusters: list[dic
         "containers": containers,
         "docker_errors": docker_errors,
         "clusters": [_public_cluster(c) for c in clusters],
+        "host_models": _build_host_models(hosts),
     }
 
 
@@ -610,7 +736,13 @@ async def history(
         for srv in snapshot.get("servers", []):
             s_name = srv.get("name")
             s_type = srv.get("server_type") or srv.get("kind", "unknown")
-            for mdl in srv.get("models", []):
+            srv_models = list(srv.get("models") or [])
+            srv_models += [m for m in (srv.get("model_stats") or {}) if m not in srv_models]
+            for lm in srv.get("loaded_models") or []:
+                m = lm.get("name") if isinstance(lm, dict) else lm
+                if isinstance(m, str) and m and m not in srv_models:
+                    srv_models.append(m)
+            for mdl in srv_models:
                 if (server is None or server == s_name) and (model is None or model == mdl):
                     configured_pairs.add((s_name, s_type, mdl))
 

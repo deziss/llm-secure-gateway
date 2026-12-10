@@ -28,9 +28,9 @@ def _sample_doc(idx: int) -> dict:
 
 
 def test_version_is_1_3_0():
-    assert llm_gpu_agent.__version__ == "2.1.2"
+    assert llm_gpu_agent.__version__ == "2.1.3"
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert 'version = "2.1.2"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "2.1.3"' in pyproject.read_text(encoding="utf-8")
 
 
 def test_agent_state_queues_samples_with_monotonic_seq():
@@ -77,11 +77,11 @@ def test_push_payload_format_gzip_headers_and_ack(tmp_path):
     assert headers["Content-Encoding"] == "gzip"
     assert headers["Content-Type"] == "application/json"
     assert headers["Authorization"] == "Bearer push-secret-token"
-    assert headers["X-Agent-Version"] == "2.1.2"
+    assert headers["X-Agent-Version"] == "2.1.3"
 
     payload = json.loads(gzip.decompress(raw_body).decode("utf-8"))
     assert payload["host"] == "gpu-node-1"
-    assert payload["agent_version"] == "2.1.2"
+    assert payload["agent_version"] == "2.1.3"
     assert payload["seq"] == 2
     assert isinstance(payload["sent_at"], str) and payload["sent_at"]
     assert [s["seq"] for s in payload["samples"]] == [1, 2]
@@ -285,7 +285,7 @@ def test_push_real_http_server_and_permanent_422_drop(tmp_path):
         assert len(received) == 1
         hdrs, body = received[0]
         assert hdrs.get("Authorization") == "Bearer real-push-tok"
-        assert hdrs.get("X-Agent-Version") == "2.1.2"
+        assert hdrs.get("X-Agent-Version") == "2.1.3"
         assert body["host"] == "gpu-real"
         assert body["seq"] == 1
         assert worker.interval == 7.0

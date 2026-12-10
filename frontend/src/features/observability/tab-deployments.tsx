@@ -13,7 +13,13 @@ import { Input } from "@/components/ui/input";
 import { EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status";
-import type { ObsCluster, ObsContainer, ObsEngine, ObsWorkload } from "@/features/dashboard/fleet";
+import type {
+  ObsCluster,
+  ObsContainer,
+  ObsEngine,
+  ObsHostModel,
+  ObsWorkload,
+} from "@/features/dashboard/fleet";
 import { atLeast, useUIContext } from "@/features/session/api";
 import { fmtAge } from "@/lib/format";
 import { dashOr, fmtFixed, fmtPctOr } from "./fmt";
@@ -22,6 +28,11 @@ import { containerHealth, engineHealth, workloadHealth } from "./logic";
 import type { ObsPayload } from "./types";
 
 const num = (v: number | null | undefined) => (v == null ? "—" : v.toLocaleString());
+
+const fmtMib = (v: number | null | undefined) => {
+  if (v == null) return "—";
+  return v >= 1024 ? `${(v / 1024).toFixed(1)} GiB` : `${Math.round(v)} MiB`;
+};
 
 const healthLabel = (h: string) => h.charAt(0).toUpperCase() + h.slice(1);
 
@@ -367,6 +378,84 @@ export function DeploymentsTab({
 
       <Panel>
         <PanelHeader
+          title="Models & replicas on GPU hosts"
+          description="Replica counts and GPU VRAM used by Ray Serve deployments and other models on each host."
+        />
+        {(d.host_models ?? []).length === 0 ? (
+          <EmptyState title="No GPU model processes attributed yet">
+            Model replica counts and VRAM usage appear when GPU agents report running inference processes.
+          </EmptyState>
+        ) : (
+          <DataTable<ObsHostModel>
+            compact
+            pageSize={25}
+            caption="Models and replicas on GPU hosts"
+            rows={d.host_models ?? []}
+            rowKey={(r) => `${r.host}:${r.engine}:${r.model}:${r.server ?? ""}`}
+            searchText={(r) => `${r.model} ${r.engine} ${r.host} ${r.server ?? ""} ${r.gpus.join(" ")}`}
+            searchLabel="Filter models or hosts"
+            columns={[
+              {
+                id: "model",
+                header: "Model / Deployment",
+                sortValue: (r) => r.model,
+                cell: (r) => <span className="readout font-semibold text-ink">{r.model}</span>,
+              },
+              {
+                id: "engine",
+                header: "Engine",
+                sortValue: (r) => r.engine,
+                cell: (r) => r.engine,
+              },
+              {
+                id: "host",
+                header: "Host / Server",
+                sortValue: (r) => `${r.host} ${r.server ?? ""}`,
+                cell: (r) => (
+                  <span className="text-caption">
+                    {r.host}
+                    {r.server ? ` · ${r.server}` : ""}
+                  </span>
+                ),
+              },
+              {
+                id: "replicas",
+                header: "Replicas",
+                align: "right",
+                sortValue: (r) => r.replicas,
+                cell: (r) => <span className="readout font-semibold">{num(r.replicas)}</span>,
+              },
+              {
+                id: "vram",
+                header: "VRAM used",
+                align: "right",
+                sortValue: (r) => r.vram_used_mib,
+                cell: (r) => (
+                  <span className="readout">
+                    {fmtMib(r.vram_used_mib)}
+                    {r.vram_used_mib != null && r.gpu_total_mib
+                      ? ` (${Math.round((r.vram_used_mib / r.gpu_total_mib) * 100)}%)`
+                      : ""}
+                  </span>
+                ),
+              },
+              {
+                id: "gpus",
+                header: "GPUs",
+                sortValue: (r) => r.gpus.join(", "),
+                cell: (r) => (
+                  <span className="readout text-caption">
+                    {r.gpus.length > 0 ? r.gpus.join(", ") : "—"}
+                  </span>
+                ),
+              },
+            ]}
+          />
+        )}
+      </Panel>
+
+      <Panel>
+        <PanelHeader
           title="Docker containers"
           description="Inference containers the GPU agents found on their hosts."
         />
@@ -471,7 +560,15 @@ function EngineRow({ e }: { e: ObsEngine }) {
   const apps = (e.ray_apps ?? []) as {
     name: string;
     status?: string;
-    deployments?: { name: string; status?: string }[];
+    deployments?: {
+      name: string;
+      status?: string;
+      replicas_healthy?: number | null;
+      replicas_target?: number | null;
+      gpu_replicas?: number | null;
+      vram_used_mib?: number | null;
+      gpus?: string[];
+    }[];
   }[];
   return (
     <>
@@ -506,7 +603,20 @@ function EngineRow({ e }: { e: ObsEngine }) {
           <td>{app.status ?? "—"}</td>
           <td colSpan={4}>
             {(app.deployments ?? [])
-              .map((dep) => `${dep.name}: ${dep.status ?? "unknown"}`)
+              .map((dep) => {
+                const reps = dep.replicas_healthy ?? dep.gpu_replicas;
+                const repTxt =
+                  reps != null
+                    ? dep.replicas_target != null
+                      ? ` · ${reps}/${dep.replicas_target} replicas`
+                      : ` · ${reps} ${reps === 1 ? "replica" : "replicas"}`
+                    : "";
+                const vramTxt =
+                  dep.vram_used_mib != null
+                    ? ` · ${fmtMib(dep.vram_used_mib)}${dep.gpus?.length ? ` on ${dep.gpus.join(", ")}` : ""}`
+                    : "";
+                return `${dep.name}: ${dep.status ?? "unknown"}${repTxt}${vramTxt}`;
+              })
               .join(" · ") || "No deployments"}
           </td>
         </tr>

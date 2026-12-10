@@ -1,3 +1,17 @@
+## [2.1.3] - 2026-12-10
+
+Release Notes: Ray Serve & GPU host replica/VRAM tracking in Deployments, and always-visible Observe Models list across 1s live and history ranges.
+
+### ✨ Added & Fixed
+
+- **Ray Serve & GPU host replica/VRAM tracking**:
+  - `Discovery._group` (`agent/llm_gpu_agent/engines.py`) groups `ray::ServeReplica:<app>:<deployment>` processes by deployment so they are not merged into a shared `raylet` alongside other engines.
+  - `build_deployments` (`src/llm_gateway/observability/api.py`) enriches `ray_apps` deployments with `gpu_replicas`, `vram_used_mib`, and `gpus`, and adds `deployments.host_models` summarizing per-host replica counts and VRAM usage for Ray Serve and all other models.
+  - **Observe › Infrastructure › Deployments** (`tab-deployments.tsx`) adds the **Models & replicas on GPU hosts** panel and inline replica/VRAM details on `ray_apps` rows.
+- **Observe › Models (`1s` & history)**:
+  - `ModelsPage` (`models-page.tsx`) merges `live.data.models`, `hist.data.models`, and server `models` / `loaded_models` / `model_stats` so the models list is always displayed even when idle or before live data arrives, and updates in place when data arrives.
+  - `useLiveTopic` (`use-live-topic.ts`) scopes its TanStack Query cache key per topic set, and `history?timeframe=1s` (`api.py`) zero-fills `loaded_models` and `model_stats` alongside `srv.models`.
+
 ## [2.1.2] - 2026-12-09
 
 Release Notes: Keep Dashboard FleetBoard Models/Servers tabs visible and scope dashboard live query topics.

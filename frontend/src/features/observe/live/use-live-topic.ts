@@ -1,6 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { obsLiveQuery } from "@/features/dashboard/fleet";
 import type { ObsPayload } from "@/features/observability/types";
 import { api } from "@/lib/api";
 import {
@@ -59,6 +58,10 @@ export function useLiveTopic(
   const lastRevRef = useRef<number | null>(null);
   const resyncingRef = useRef(false);
 
+  const queryKey = useMemo(
+    () => ["observability", "live", topicsParam || "all"] as const,
+    [topicsParam],
+  );
   const liveUrl = useMemo(
     () =>
       topicsParam
@@ -85,17 +88,17 @@ export function useLiveTopic(
           (snap as { revision?: number }).revision,
       );
       if (rev !== null) lastRevRef.current = rev;
-      qc.setQueryData<ObsPayload>(obsLiveQuery.queryKey, (prev) => applySnapshot(prev, snap));
+      qc.setQueryData<ObsPayload>(queryKey, (prev) => applySnapshot(prev, snap));
       setLastUpdatedAt(Date.now());
     } catch {
       /* keep last cached snapshot; next tick/event will retry */
     } finally {
       resyncingRef.current = false;
     }
-  }, [enabled, liveUrl, qc]);
+  }, [enabled, liveUrl, qc, queryKey]);
 
   const query = useQuery({
-    queryKey: obsLiveQuery.queryKey,
+    queryKey,
     queryFn: async () => {
       const snap = await api<Partial<ObsPayload>>(liveUrl);
       const rev = parseRevision(
@@ -103,7 +106,7 @@ export function useLiveTopic(
           (snap as { revision?: number }).revision,
       );
       if (rev !== null) lastRevRef.current = rev;
-      const merged = applySnapshot(qc.getQueryData<ObsPayload>(obsLiveQuery.queryKey), snap);
+      const merged = applySnapshot(qc.getQueryData<ObsPayload>(queryKey), snap);
       setLastUpdatedAt(Date.now());
       return merged;
     },
@@ -134,7 +137,7 @@ export function useLiveTopic(
       bufferRef.current = [];
 
       let needsResync = false;
-      qc.setQueryData<ObsPayload>(obsLiveQuery.queryKey, (prev) => {
+      qc.setQueryData<ObsPayload>(queryKey, (prev) => {
         let next = prev;
         for (const frame of batch) {
           if (frame.type === "snapshot") {
@@ -271,7 +274,7 @@ export function useLiveTopic(
       }
       bufferRef.current = [];
     };
-  }, [connectTimeoutMs, enabled, qc, resync, streamUrl]);
+  }, [connectTimeoutMs, enabled, qc, queryKey, resync, streamUrl]);
 
   useEffect(() => {
     if (!enabled || lastUpdatedAt === null) return;
