@@ -947,9 +947,19 @@ async def stream(
 
 @router.get("/traces")
 async def list_recent_traces(limit: int = 100, user=Depends(require_manager)):
-    """Retrieve in-memory traces for the live trace waterfall explorer."""
-    buf = get_trace_buffer()
-    return [t.model_dump() for t in buf.get_all(limit=limit)]
+    """Recent request traces for the live waterfall explorer.
+
+    Each replica keeps its own ring buffer; with Redis the other replicas'
+    buffers are merged in, so the page shows the whole cluster.
+    """
+    limit = max(1, min(int(limit), 500))
+    local = [t.model_dump() for t in get_trace_buffer().get_all(limit=limit)]
+    others = await poller.read_replica_traces()
+    if not others:
+        return local
+    from .traces import merge_traces
+
+    return merge_traces([local, *others], limit)
 
 
 class TracemallocIn(BaseModel):

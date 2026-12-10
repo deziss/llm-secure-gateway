@@ -54,9 +54,23 @@ def coerce_port(value) -> Optional[int]:
     return port if 0 < port < 65536 else None
 
 
-def ports_from_env(default: Optional[list] = None) -> list[int]:
-    """Extra ports to watch from ``$GPU_AGENT_WATCH_PORTS`` (comma or space separated).
+def _expand_chunk(chunk: str) -> Optional[list[int]]:
+    """``"8000"`` -> [8000]; ``"8000-8003"`` -> [8000..8003]; None if invalid."""
+    if "-" in chunk:
+        lo_s, _, hi_s = chunk.partition("-")
+        lo, hi = coerce_port(lo_s), coerce_port(hi_s)
+        if lo is None or hi is None or hi < lo:
+            return None
+        return list(range(lo, min(hi, lo + MAX_PORTS - 1) + 1))
+    port = coerce_port(chunk)
+    return None if port is None else [port]
 
+
+def ports_from_env(default: Optional[list] = None) -> list[int]:
+    """Extra ports to watch from ``$GPU_AGENT_WATCH_PORTS``.
+
+    Comma or space separated ports and inclusive ranges, e.g. ``13313, 8000-8003``.
+    At most ``MAX_PORTS`` in total; the rest are dropped with a warning.
     `default` (the ``--watch-ports`` flag) is parsed the same way as the env var, so a
     command line can't hand the watcher unvalidated strings.
     """
@@ -64,11 +78,17 @@ def ports_from_env(default: Optional[list] = None) -> list[int]:
     chunks = raw.replace(",", " ").split() or list(default or [])
     ports: list[int] = []
     for chunk in chunks:
-        port = coerce_port(chunk)
-        if port is None:
-            logger.warning("%s is not a port number: %r", WATCH_PORTS_ENV, chunk)
+        expanded = _expand_chunk(str(chunk))
+        if expanded is None:
+            logger.warning("%s is not a port or port range: %r", WATCH_PORTS_ENV, chunk)
             continue
-        if port not in ports:
+        for port in expanded:
+            if port in ports:
+                continue
+            if len(ports) >= MAX_PORTS:
+                logger.warning("%s lists more than %d ports; watching the first %d",
+                               WATCH_PORTS_ENV, MAX_PORTS, MAX_PORTS)
+                return ports
             ports.append(port)
     return ports
 

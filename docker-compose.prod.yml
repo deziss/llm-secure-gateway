@@ -334,7 +334,7 @@ services:
       GPU_AGENT_TOKEN: ${GPU_AGENT_TOKEN:-}
       GPU_AGENT_PORT: "9835"
       # Port Access: extra model-serving ports to watch (engine-discovered ports are
-      # always watched once this is set, even empty), e.g. 13313. Comma separated.
+      # always watched once this is set, even empty), e.g. 13313,8000-8010 (max 32).
       GPU_AGENT_WATCH_PORTS: "${GPU_AGENT_WATCH_PORTS:-}"
       # Approved callers of those ports: the gateway's egress IP and any nginx/proxy.
       # Empty = every hit counts as unapproved.

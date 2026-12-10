@@ -95,7 +95,9 @@ Set `REDIS_URL` as soon as you run two or more replicas. Redis is used for:
 | Live stats merge (`obs:live:*`) | scope `replica` | scope `cluster` |
 | Prompt cache | in process | Redis |
 
-The leader lease works without Redis too: on Postgres the advisory lock alone still allows only one leader. Redis adds the shared state above. Since 2.2.1 a follower that cannot read the leader's snapshot (no Redis, Redis down, or the leader has not published yet) scrapes on its own, so its Infrastructure and Models pages are never empty; before 2.2.1 those pages flipped between full and empty as the load balancer alternated replicas.
+The leader lease works without Redis too: on Postgres the advisory lock alone still allows only one leader. Redis adds the shared state above. Since 2.2.1 a follower that cannot read the leader's snapshot (no Redis, Redis down, or the leader has not published yet) scrapes on its own, so its Infrastructure and Models pages are never empty; before 2.2.1 those pages flipped between full and empty as the load balancer alternated replicas. With Redis, followers serve the leader's snapshot to routing, history and gauges as well.
+
+The bundled `nginx.conf` keeps each browser session on one replica (consistent hash on the CSRF cookie and client address); API-key traffic is balanced with `least_conn`. Per-replica in-memory views (live request stats without Redis, the Port Access URL ledger) therefore stay consistent while you look at them. With Redis, the Traces page merges every replica's recent traces (`obs:traces:<instance>`).
 
 ---
 

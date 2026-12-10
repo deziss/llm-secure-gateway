@@ -48,6 +48,8 @@ CONNECT_TIMEOUT_S = 2.5
 READ_TIMEOUT_S = 3.5
 LIVE_KEY_PREFIX = "obs:live:"
 LIVE_TTL_S = 10
+TRACES_KEY_PREFIX = "obs:traces:"
+TRACES_TTL_S = 120
 TARGETS_KEY = "obs:cluster:targets"
 # Pushed agent snapshots, written by whichever replica received the push
 # (observability/ingest.py) and read by every replica for the live view.
@@ -100,13 +102,50 @@ def _iso(ts: float | None = None) -> str:
 # --------------------------------------------------------------------------- #
 # Public read API
 # --------------------------------------------------------------------------- #
+_shared: dict | None = None          # leader's snapshot as last read by this follower
+_shared_at: float = 0.0
+
+
+def _fetched(d: dict) -> str:
+    return str(d.get("fetched_at") or "")
+
+
+def _fresher(local: list[dict], shared: list[dict]) -> list[dict]:
+    """Union by name; the entry with the newer fetched_at wins."""
+    by_name = {d.get("name"): d for d in shared}
+    for d in local:
+        cur = by_name.get(d.get("name"))
+        if cur is None or _fetched(d) >= _fetched(cur):
+            by_name[d.get("name")] = d
+    return list(by_name.values())
+
+
+def _shared_fresh() -> dict | None:
+    if _shared is None:
+        return None
+    from .. import leader
+
+    if leader.is_leader() or _clock() - _shared_at > max(15.0, 3 * _interval()):
+        return None
+    return _shared
+
+
 def get_snapshot() -> dict:
-    """{servers, gpu_hosts, nodes} as of the last completed tick."""
-    return {
-        "servers": [dict(s) for s in _servers.values()],
-        "gpu_hosts": [dict(h) for h in _hosts.values()],
-        "nodes": [dict(n) for n in _nodes.values()],
-    }
+    """{servers, gpu_hosts, nodes} as of the last completed tick.
+
+    On a follower this is the leader's scrape (shared through Redis), merged
+    with anything fresher this replica holds (e.g. a push it received), so
+    routing, history, gauges and the live pages agree on every replica.
+    """
+    servers = [dict(s) for s in _servers.values()]
+    hosts = [dict(h) for h in _hosts.values()]
+    nodes = [dict(n) for n in _nodes.values()]
+    shared = _shared_fresh()
+    if shared is not None:
+        servers = [dict(s) for s in shared.get("servers") or []] or servers
+        hosts = _fresher(hosts, [dict(h) for h in shared.get("gpu_hosts") or []])
+        nodes = _fresher(nodes, [dict(n) for n in shared.get("nodes") or []])
+    return {"servers": servers, "gpu_hosts": hosts, "nodes": nodes}
 
 
 def get_overrides() -> dict[str, list[str]] | None:
@@ -343,13 +382,15 @@ async def poll_once(
     global _overrides, _targets, _gpu_targets
     from .. import leader
 
+    global _shared, _shared_at, _revision
     is_ldr = await leader.try_acquire_leader()
-    if not is_ldr and await _leader_snapshot_shared():
-        # The leader's scrape reaches this replica through Redis (TARGETS_KEY).
-        return
-    # Follower with no shared snapshot (no Redis, Redis down, or the leader has
-    # not published yet): scrape locally so this replica's pages are not empty.
+    # A follower uses the leader's scrape, shared through Redis (TARGETS_KEY).
+    # With no shared snapshot (no Redis, Redis down, or the leader has not
+    # published yet) it scrapes locally so its pages and routing are not empty.
     # Only the leader records hardware samples, so GPU/node history has one writer.
+    shared = None if is_ldr else await read_cluster_targets()
+    if is_ldr:
+        _shared = None
 
     interval = interval or _interval()
     deadline = max(3.5, 0.85 * interval) if interval >= 4.0 else 0.8 * interval
@@ -368,6 +409,12 @@ async def poll_once(
     _targets = targets
     _gpu_targets = hosts
     _overrides = overrides
+
+    if isinstance(shared, dict):
+        if shared != _shared:
+            _revision += 1
+        _shared, _shared_at = shared, _clock()
+        return
 
     # Drop state for servers, hosts and nodes that were deleted.
     live_servers = {t["name"] for t in targets}
@@ -447,7 +494,6 @@ async def poll_once(
         if own:
             await client.aclose()
 
-    global _revision
     for store in (_servers, _hosts, _nodes):
         for name, data in store.items():
             if data.get("fetched_at") and data["fetched_at"] != prev_fetch.get(name):
@@ -705,6 +751,61 @@ async def publish_replica() -> None:
     )
 
 
+_traces_published_version = -1
+
+
+async def publish_traces() -> None:
+    """Share this replica's recent request traces so every replica's Traces page sees them."""
+    global _traces_published_version
+    client = await _get_redis()
+    if client is None:
+        return
+    from ..traces import get_trace_buffer
+
+    buf = get_trace_buffer()
+    key = f"{TRACES_KEY_PREFIX}{_instance()}"
+    if buf.version == _traces_published_version:
+        # Unchanged: only keep the key alive.
+        await asyncio.wait_for(client.expire(key, TRACES_TTL_S), timeout=2.0)
+        return
+    version = buf.version
+    payload = [t.model_dump() for t in buf.get_all(limit=buf.capacity)]
+    await asyncio.wait_for(
+        client.set(key, json.dumps(payload, default=str), ex=TRACES_TTL_S),
+        timeout=2.0,
+    )
+    _traces_published_version = version
+
+
+async def read_replica_traces() -> list[list[dict]] | None:
+    """Trace lists published by the other replicas, or None without Redis."""
+    client = await _get_redis()
+    if client is None:
+        return None
+    me = f"{TRACES_KEY_PREFIX}{_instance()}"
+    try:
+        async def _read() -> list[list[dict]]:
+            out: list[list[dict]] = []
+            async for key in client.scan_iter(match=f"{TRACES_KEY_PREFIX}*", count=100):
+                if key == me:
+                    continue
+                raw = await client.get(key)
+                if not raw:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(data, list):
+                    out.append(data)
+            return out
+
+        return await asyncio.wait_for(_read(), timeout=2.0)
+    except Exception as e:
+        logger.debug("observability: trace read from Redis failed: %s", e)
+        return None
+
+
 async def publish_targets() -> None:
     """Publish leader's scraped servers, gpu_hosts, and nodes snapshot to Redis."""
     client = await _get_redis()
@@ -722,20 +823,6 @@ async def publish_targets() -> None:
         client.set(TARGETS_KEY, json.dumps(payload, default=str), ex=ttl),
         timeout=2.0,
     )
-
-
-async def _leader_snapshot_shared() -> bool:
-    """True when the leader's scraped snapshot is available to this replica via Redis."""
-    client = await _get_redis()
-    if client is None:
-        return False
-    try:
-        return bool(await asyncio.wait_for(client.exists(TARGETS_KEY), timeout=1.0))
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        logger.debug("observability: shared snapshot check failed: %s", e)
-        return False
 
 
 async def read_cluster_targets() -> dict | None:
@@ -891,6 +978,12 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
         raise
     except Exception as e:
         logger.debug("observability: replica publish skipped: %s", e)
+    try:
+        await publish_traces()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: trace publish skipped: %s", e)
     try:
         await flush_telemetry_rollups()
     except asyncio.CancelledError:

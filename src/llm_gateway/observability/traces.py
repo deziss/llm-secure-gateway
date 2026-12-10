@@ -27,10 +27,12 @@ class TraceRingBuffer:
         self.capacity = capacity
         self._deque: deque = deque(maxlen=capacity)
         self._lock = threading.Lock()
+        self.version = 0  # bumped on every record; lets publishers skip unchanged buffers
 
     def record(self, trace: RequestTrace) -> None:
         with self._lock:
             self._deque.appendleft(trace)
+            self.version += 1
 
     def get_all(self, limit: int = 200) -> List[RequestTrace]:
         with self._lock:
@@ -42,3 +44,20 @@ _global_trace_buffer = TraceRingBuffer(capacity=200)
 
 def get_trace_buffer() -> TraceRingBuffer:
     return _global_trace_buffer
+
+
+def merge_traces(groups: List[List[Dict[str, Any]]], limit: int) -> List[Dict[str, Any]]:
+    """Merge trace dicts from several replicas: dedupe by request_id, newest first."""
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for group in groups:
+        for t in group:
+            if not isinstance(t, dict):
+                continue
+            rid = t.get("request_id")
+            if rid in seen:
+                continue
+            seen.add(rid)
+            out.append(t)
+    out.sort(key=lambda t: str(t.get("timestamp") or ""), reverse=True)
+    return out[:limit]

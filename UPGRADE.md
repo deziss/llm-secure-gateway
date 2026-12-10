@@ -2,7 +2,7 @@
 
 ## Upgrading to v2.2.1: migration 024 & leader lock fix
 
-Gateway and frontend are `2.2.1`; `llm-gpu-agent` stays at `2.2.0` (no agent changes).
+Gateway, frontend and `llm-gpu-agent` are `2.2.1`. The agent change is small (`GPU_AGENT_WATCH_PORTS` accepts ranges); 2.2.0 agents keep working.
 
 1. **Run the migrations.** 2.2.1 adds `024_backendtype_enum_values` (adds every server type to the Postgres `backendtype` enum where it exists) and `025_enum_columns_to_varchar` (turns `model_server.backend_type`, `owner.type` and `user.role` into VARCHAR where an old install left them as native enums). Both are idempotent and no-ops on SQLite. Same commands as below. This fixes `invalid input value for enum backendtype` when adding a Ray Serve, SGLang, TGI or other newer server. A database already stamped at `024` needs this release: older code fails `migrate` with `Can't locate revision`.
 2. **Restart every replica.** No gateway configuration changes.

@@ -437,9 +437,9 @@ async def test_poller_skips_followers_and_push_hosts(monkeypatch):
 
     # Follower that can read the leader's shared snapshot does not scrape
     async def _shared():
-        return True
+        return {"servers": [], "gpu_hosts": [], "nodes": []}
 
-    monkeypatch.setattr(poller, "_leader_snapshot_shared", _shared)
+    monkeypatch.setattr(poller, "read_cluster_targets", _shared)
     leader_mod.set_leader_override(False)
     await poller.poll_once(interval=1.0, client=client)
     assert hits == []

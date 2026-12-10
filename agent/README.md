@@ -127,7 +127,7 @@ keys (see *Port Access* in `docs/OBSERVABILITY.md`).
 
 | Env / flag | Meaning |
 |---|---|
-| `--watch-ports` / `GPU_AGENT_WATCH_PORTS` | Extra ports to watch. Engine-discovered serving ports are watched even when this is empty; the flag (or env) turns the watcher on explicitly. Caps at 32 ports. |
+| `--watch-ports` / `GPU_AGENT_WATCH_PORTS` | Extra ports to watch: comma or space separated ports and inclusive ranges, e.g. `13313,8000-8010`. Engine-discovered serving ports are watched even when this is empty; the flag (or env) turns the watcher on explicitly. Caps at 32 ports. |
 | `--trusted-ips` / `GPU_AGENT_TRUSTED_IPS` | Approved requester addresses/CIDRs — normally the gateway and any reverse proxy. Empty means every hit is counted *unapproved* (the safe default). |
 | `GPU_AGENT_WORKLOAD_METADATA` | `0` disables the per-port container/pod/host annotation (on by default when the watcher runs). |
 | `GPU_AGENT_WORKLOAD_LOGS` | `1` attaches a redacted `docker/podman logs --tail 20` excerpt per port (or a kubelet `/var/log/pods` tail for containerd/CRI-O pods on that node). Off by default; log text is untrusted operator data and is sanitized. |
