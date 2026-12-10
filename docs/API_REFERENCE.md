@@ -878,6 +878,7 @@ API key and Bearer token authenticated requests are exempt from CSRF validation.
 ## Notes added in 2.2.2
 
 - `POST /admin/servers/{name}/sync-models` lists models with `GET /v1/models` for every non-Ollama type (Ray Serve, SGLang, TGI, NIM, …). When the base URL is an endpoint with no model list (`404`/`405`, e.g. a Ray Serve app at `/tts`) it returns `200 {"synced": false, "skipped": true, "count", "models", "reason"}` and keeps the configured models. Other failures return `502` naming the URL and HTTP status.
+- Ray Serve servers with no `/v1/models` fall back to `GET <origin>/-/routes`; the application names become the model list (only the matching route's app when the base URL has a path).
 - `GET /admin/servers/{name}/health` also probes the base URL itself and, for a base URL with a path, the server root (`/-/healthz`, `/health`, `/`), all in parallel within 6 s.
 
 ## Notes added in 2.2.1

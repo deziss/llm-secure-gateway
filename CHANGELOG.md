@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### ✨ Features
+
+- **Model sync for custom Ray Serve apps**: a Ray Serve server without `/v1/models` (a Kokoro TTS, Whisper or embedding app) now gets its model names from the Serve proxy's `GET /-/routes` (`{"/tts": "kokoro"}` → model `kokoro`). When the base URL points at one route (`http://host:8002/tts`), only that route's application is added.
+
 ## [2.2.2] - 2026-12-10
 
 Release Notes: fixes the Data sources › Integrations crash, model sync for Ray Serve and other newer server types, and endpoint-style servers (a Ray Serve app at `/tts`); Docker discovery and port-watch problems now say how to fix them. Gateway, frontend and `llm-gpu-agent` are 2.2.2.

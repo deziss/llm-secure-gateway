@@ -14,3 +14,53 @@ def test_probe_urls_plain_base_unchanged():
     urls = [u for _, u in _probe_urls("http://10.0.0.1:8000")]
     assert urls == ["http://10.0.0.1:8000/api/tags", "http://10.0.0.1:8000/v1/models",
                     "http://10.0.0.1:8000/health", "http://10.0.0.1:8000/"]
+
+
+def test_ray_serve_routes_url_uses_origin():
+    from llm_gateway.routers.backends import ray_serve_routes_url
+
+    assert ray_serve_routes_url("http://10.0.0.1:8002/tts") == "http://10.0.0.1:8002/-/routes"
+    assert ray_serve_routes_url("http://10.0.0.1:8002") == "http://10.0.0.1:8002/-/routes"
+
+
+def test_ray_serve_apps_from_routes():
+    from llm_gateway.routers.backends import ray_serve_apps
+
+    routes = {"/tts": "kokoro", "/asr": "whisper", "/": "kokoro"}
+    assert ray_serve_apps(routes, "http://h:8002") == ["kokoro", "whisper"]
+    assert ray_serve_apps(routes, "http://h:8002/asr/") == ["whisper"]
+    assert ray_serve_apps(routes, "http://h:8002/other") == ["kokoro", "whisper"]
+    assert ray_serve_apps(["bad"], "http://h:8002") == []
+
+
+async def test_sync_ray_serve_falls_back_to_routes(monkeypatch):
+    import httpx
+
+    from llm_gateway.models import BackendType
+    from llm_gateway.routers import backends as b
+
+    class Svc:
+        updated = None
+
+        async def get_backend(self, session, name):
+            return type("B", (), {"base_url": "http://h:8002", "backend_type": BackendType.RAY_SERVE,
+                                  "api_key": None, "models": []})()
+
+        async def update_backend(self, session, name, data):
+            Svc.updated = data
+
+    class Sess:
+        async def commit(self):
+            pass
+
+    def handler(req: httpx.Request):
+        if req.url.path == "/v1/models":
+            return httpx.Response(404)
+        if req.url.path == "/-/routes":
+            return httpx.Response(200, json={"/tts": "kokoro"})
+        return httpx.Response(500)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler)))
+    out = await b.sync_backend_models("Kokoro159", service=Svc(), session=Sess(), user=None)
+    assert out["count"] == 1 and out["models"] == ["kokoro"] and Svc.updated == {"models": ["kokoro"]}

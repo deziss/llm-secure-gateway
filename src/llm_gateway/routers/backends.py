@@ -328,6 +328,35 @@ async def backend_health(
         "models": models,
     }
 
+def ray_serve_routes_url(base_url: str) -> str:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(base_url)
+    return f"{parts.scheme}://{parts.netloc}/-/routes"
+
+
+def ray_serve_apps(routes, base_url: str) -> list[str]:
+    """Application names from Ray Serve's ``/-/routes`` (``{"/tts": "kokoro"}``).
+
+    When the base URL points at one route (``http://host:8000/tts``), only that
+    route's application is returned.
+    """
+    from urllib.parse import urlsplit
+
+    if not isinstance(routes, dict):
+        return []
+    prefix = "/" + urlsplit(base_url).path.strip("/")
+    if prefix != "/":
+        for route, app in routes.items():
+            if str(route).rstrip("/") == prefix.rstrip("/") and isinstance(app, str) and app:
+                return [app]
+    out: list[str] = []
+    for app in routes.values():
+        if isinstance(app, str) and app and app not in out:
+            out.append(app)
+    return out
+
+
 @router.post("/{name}/sync-models")
 async def sync_backend_models(
     name: str,
@@ -366,6 +395,15 @@ async def sync_backend_models(
                 if r.status_code == 200:
                     data = r.json()
                     models_found = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+                if not models_found and btype == BackendType.RAY_SERVE:
+                    # Custom Ray Serve apps (TTS, ASR, embeddings) have no /v1/models; the
+                    # Serve proxy's GET /-/routes maps route prefixes to application names.
+                    routes_url = ray_serve_routes_url(url)
+                    rr = await client.get(routes_url, headers=headers)
+                    if rr.status_code == 200:
+                        apps = ray_serve_apps(rr.json(), url)
+                        if apps:
+                            models_found, tried, r = apps, routes_url, rr
     except Exception as e:
         logger.error("Failed to reach backend %s: %s", name, e)
         raise HTTPException(status_code=502, detail=f"Backend '{name}' unreachable at {tried or url}")
