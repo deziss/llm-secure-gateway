@@ -435,7 +435,11 @@ async def test_poller_skips_followers_and_push_hosts(monkeypatch):
     monkeypatch.setattr(poller, "_read_config", fake_read)
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    # Follower does not scrape anything
+    # Follower that can read the leader's shared snapshot does not scrape
+    async def _shared():
+        return True
+
+    monkeypatch.setattr(poller, "_leader_snapshot_shared", _shared)
     leader_mod.set_leader_override(False)
     await poller.poll_once(interval=1.0, client=client)
     assert hits == []

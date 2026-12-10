@@ -90,11 +90,12 @@ Set `REDIS_URL` as soon as you run two or more replicas. Redis is used for:
 | Concurrency caps (`max_concurrency`), spend holds | each replica | shared |
 | Cache invalidation (API keys, settings, scope rules, policy profiles) | caches expire by TTL (30 to 60 s) | pub/sub channel `gw:cache:invalidate`, applied within a second or so |
 | Observability leader lease (scraping, alerts, 1 h/1 d rollups, retention, rotation reminders) | Postgres advisory lock only | Redis lease `obs:leader`, which the holder must also hold on Postgres |
+| Scraped servers, GPU hosts, nodes (`obs:cluster:targets`) | every replica scrapes for its own pages; only the leader records GPU/node history | the leader scrapes once, followers read its snapshot |
 | Pushed GPU/node snapshots (`obs:push_host:*`, `obs:push_node:*`) | visible only on the replica that received the push | shared, 60 s TTL |
 | Live stats merge (`obs:live:*`) | scope `replica` | scope `cluster` |
 | Prompt cache | in process | Redis |
 
-The leader lease works without Redis too: on Postgres the advisory lock alone still allows only one leader. Redis adds the shared state above.
+The leader lease works without Redis too: on Postgres the advisory lock alone still allows only one leader. Redis adds the shared state above. Since 2.2.1 a follower that cannot read the leader's snapshot (no Redis, Redis down, or the leader has not published yet) scrapes on its own, so its Infrastructure and Models pages are never empty; before 2.2.1 those pages flipped between full and empty as the load balancer alternated replicas.
 
 ---
 

@@ -343,8 +343,13 @@ async def poll_once(
     global _overrides, _targets, _gpu_targets
     from .. import leader
 
-    if not await leader.try_acquire_leader():
+    is_ldr = await leader.try_acquire_leader()
+    if not is_ldr and await _leader_snapshot_shared():
+        # The leader's scrape reaches this replica through Redis (TARGETS_KEY).
         return
+    # Follower with no shared snapshot (no Redis, Redis down, or the leader has
+    # not published yet): scrape locally so this replica's pages are not empty.
+    # Only the leader records hardware samples, so GPU/node history has one writer.
 
     interval = interval or _interval()
     deadline = max(3.5, 0.85 * interval) if interval >= 4.0 else 0.8 * interval
@@ -454,7 +459,7 @@ async def poll_once(
     gpu_mod.publish_deploy_flags(targets, list(_servers.values()))
     if "server" in want:
         record_poll_metrics()
-    if "gpu" in want or "node" in want:
+    if is_ldr and ("gpu" in want or "node" in want):
         from ..store import get_hardware_stats
 
         hw = get_hardware_stats()
@@ -717,6 +722,20 @@ async def publish_targets() -> None:
         client.set(TARGETS_KEY, json.dumps(payload, default=str), ex=ttl),
         timeout=2.0,
     )
+
+
+async def _leader_snapshot_shared() -> bool:
+    """True when the leader's scraped snapshot is available to this replica via Redis."""
+    client = await _get_redis()
+    if client is None:
+        return False
+    try:
+        return bool(await asyncio.wait_for(client.exists(TARGETS_KEY), timeout=1.0))
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: shared snapshot check failed: %s", e)
+        return False
 
 
 async def read_cluster_targets() -> dict | None:
