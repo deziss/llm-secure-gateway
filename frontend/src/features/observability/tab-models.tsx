@@ -699,7 +699,9 @@ function ModelDialog({
           </div>
         )}
         <Badge>
-          {timeframe === "1s" ? "Per-second window, refreshes every 1 s" : "History refreshes every 30 s"}
+          {timeframe === "1s"
+            ? "Per-second window, refreshes every 1 s"
+            : "History refreshes every 30 s"}
         </Badge>
       </div>
     </Dialog>
@@ -708,7 +710,7 @@ function ModelDialog({
 
 /** 60-second per-second RPS sparkline (oldest → newest). Zero-series stays flat and dim. */
 function RpsTrend({ points }: { points?: number[] | null }) {
-  const pts = points && points.length ? points : null;
+  const pts = points?.length ? points : null;
   const max = pts ? Math.max(...pts, 1) : 1;
   const live = pts ? pts.some((p) => p > 0) : false;
   const w = 120;

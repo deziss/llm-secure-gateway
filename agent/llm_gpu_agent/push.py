@@ -12,6 +12,7 @@ import gzip
 import json
 import logging
 import os
+import stat
 import tempfile
 import threading
 import time
@@ -35,6 +36,27 @@ DEFAULT_PUSH_TIMEOUT = 10.0
 SenderFn = Callable[[str, bytes, dict[str, str]], tuple[int, bytes]]
 
 
+def _private_dir(directory: Path) -> Path:
+    """Create ``directory`` 0700, or fall back to a fresh private temp dir.
+
+    The spool lives under the shared temp dir by default, so another local
+    user could pre-create it (or a symlink) to read or plant batches. Only a
+    real directory owned by this user is used; it is tightened to 0700.
+    """
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(directory)
+        if not stat.S_ISDIR(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+            raise PermissionError(f"spool dir {directory} is not a directory owned by this user")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(directory, 0o700)
+        return directory
+    except OSError as exc:
+        fallback = Path(tempfile.mkdtemp(prefix="llm-gpu-agent-spool-"))
+        logger.warning("%s; spooling to %s instead", exc, fallback)
+        return fallback
+
+
 class DiskSpool:
     """Bounded FIFO on-disk spool directory for failed push batches.
 
@@ -44,9 +66,8 @@ class DiskSpool:
     """
 
     def __init__(self, directory: str | Path, max_bytes: int = DEFAULT_SPOOL_MAX_BYTES) -> None:
-        self.directory = Path(directory)
+        self.directory = _private_dir(Path(directory))
         self.max_bytes = max(0, int(max_bytes))
-        self.directory.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._counter = 0
 
@@ -100,7 +121,14 @@ class DiskSpool:
             final_name = f"{seq:020d}_{self._counter:08d}.json"
             tmp_path = self.directory / f".tmp_{os.getpid()}_{self._counter}.json"
             final_path = self.directory / final_name
-            tmp_path.write_bytes(raw)
+            # O_EXCL|O_NOFOLLOW: never write through a planted file or symlink.
+            fd = os.open(
+                tmp_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
             os.replace(tmp_path, final_path)
             return True
 
@@ -176,7 +204,10 @@ class _PushWorker(threading.Thread):
         self.backoff_max = max(self.backoff_base, float(backoff_max))
         self.clock = clock
         self._sender = sender or _default_http_sender(timeout=timeout)
-        resolved_dir = spool_dir or os.path.join(tempfile.gettempdir(), "llm-gpu-agent-spool")
+        resolved_dir = spool_dir or os.path.join(
+            tempfile.gettempdir(),
+            f"llm-gpu-agent-spool-{os.getuid()}" if hasattr(os, "getuid") else "llm-gpu-agent-spool",
+        )
         self.spool = DiskSpool(resolved_dir, max_bytes=spool_max_bytes)
 
         self._stop_evt = threading.Event()

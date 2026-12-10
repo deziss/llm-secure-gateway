@@ -4,10 +4,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import LLMBackend, SystemSetting, OwnerPermission, ModelAlias
 from ..cache import TTLCache
+from .. import cache_bus
 
 # Settings change at most a few times per day — 30s TTL avoids 2-3 DB
 # queries per proxy request while still picking up changes quickly.
 _settings_cache = TTLCache(ttl_seconds=30.0, max_size=128)
+cache_bus.register("config.settings", _settings_cache)
 
 # Backend list is read on every proxy call.  10s TTL keeps it fresh enough
 # for admin changes while eliminating the per-request full-table scan.

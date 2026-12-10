@@ -229,9 +229,12 @@ async def test_tiered_rollup_idempotency_and_open_hour_exclusion(db_sess: AsyncS
     assert res1["model_1h"] == 2  # closed_day 10:00 and closed_hour_today 14:00 (open_hour excluded!)
     assert res1["model_1d"] == 1  # closed_day 2026-12-07 only
 
-    # Re-running rollup must be completely idempotent (no doubling!)
+    # Re-running rollup must be idempotent (no doubling!). The second run only re-reads
+    # source rows from each target tier's watermark minus a lookback, so the 12-07 10:00
+    # hour (more than 3h behind the 14:00 watermark) is no longer re-aggregated: one
+    # fewer model_1h row touched, stored rollups unchanged (asserted below).
     res2 = await run_rollup_once(db_sess, now=now)
-    assert res2 == res1
+    assert res2 == {**res1, "model_1h": 1}
 
     h_rows = (await db_sess.execute(select(ModelTelemetry1h).order_by(ModelTelemetry1h.bucket_time))).scalars().all()
     assert len(h_rows) == 2
@@ -323,9 +326,9 @@ def test_retention_ordering_validation(monkeypatch):
     monkeypatch.setattr(config, "OBS_RETENTION_1D_DAYS", 400)
     validate_retention_ordering()
 
+    # 0 = keep forever: never pruned, so it cannot outrun the rollup job.
     monkeypatch.setattr(config, "OBS_RETENTION_1M_DAYS", 0)
-    with pytest.raises(ValueError):
-        validate_retention_ordering()
+    validate_retention_ordering()
 
     monkeypatch.setattr(config, "OBS_RETENTION_1M_DAYS", 7)
     monkeypatch.setattr(config, "OBS_RETENTION_1H_DAYS", 1)
@@ -632,9 +635,9 @@ async def test_agent_flush_preserves_data_on_commit_failure(monkeypatch):
 async def test_shutdown_flush_covers_all_buffers_and_survives_failures(monkeypatch):
     """main.flush_all_buffers() must attempt telemetry + hardware + agent flushes.
 
-    The poll loop flushes hardware rollups leader-only, so a follower replica
-    that received push-mode agent samples relied solely on shutdown to persist
-    them; a failing buffer must not stop the remaining ones.
+    Every replica also flushes hardware rollups from the poll loop; shutdown
+    persists whatever is still buffered, and a failing buffer must not stop the
+    remaining ones.
     """
     from llm_gateway.main import flush_all_buffers
 

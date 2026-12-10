@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
+from .. import cache_bus
 from ..cache import TTLCache
 
 logger = logging.getLogger("llm_gateway.policy_profiles")
@@ -37,6 +38,7 @@ CODE_MODEL_NOT_ALLOWED = "model_not_allowed_by_policy_profile"
 
 # owner_id -> PolicyProfile dict snapshot | None (None = negative cache entry).
 _profile_cache = TTLCache(ttl_seconds=PROFILE_CACHE_TTL_SECONDS, max_size=4096)
+cache_bus.register("policy.profile", _profile_cache)
 
 
 def _matches_pattern(entry: str, model: str) -> bool:
@@ -166,6 +168,7 @@ def invalidate_profile_cache(owner_id: Optional[str] = None) -> None:
         _profile_cache.invalidate(owner_id)
     else:
         _profile_cache.clear()
+    cache_bus.publish_invalidation("policy.profile", owner_id or None)
 
 
 def _get(profile: Any, key: str) -> Any:

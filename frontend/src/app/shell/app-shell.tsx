@@ -119,7 +119,13 @@ export function AppShell({ children }: { children: ReactNode }) {
             <X className="size-4" />
           </button>
         </div>
-        <nav aria-label="Main" className={cn("flex-1 space-y-4 overflow-y-auto", collapsed ? "lg:space-y-2 lg:p-2" : "p-3")}>
+        <nav
+          aria-label="Main"
+          className={cn(
+            "flex-1 space-y-4 overflow-y-auto",
+            collapsed ? "lg:space-y-2 lg:p-2" : "p-3",
+          )}
+        >
           {NAV.map((group) => {
             const items = group.items.filter(visible);
             if (!items.length) return null;
@@ -149,7 +155,9 @@ export function AppShell({ children }: { children: ReactNode }) {
             collapsed && "lg:truncate lg:px-2 lg:text-center",
           )}
         >
-          <span className={cn(collapsed && "lg:hidden")}>v{ctx.version} · {ctx.tier}</span>
+          <span className={cn(collapsed && "lg:hidden")}>
+            v{ctx.version} · {ctx.tier}
+          </span>
           <span className={cn("hidden", collapsed && "lg:inline")}>v{ctx.version}</span>
         </p>
       </aside>

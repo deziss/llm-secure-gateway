@@ -1,3 +1,65 @@
+## [2.2.0] - 2026-12-10
+
+Release Notes: security and correctness fixes from the v1.2.0–2.1.3 code review, observability data fixes, a GPU agent restart fix, and multi-replica operation (leader election, shared push state, cross-replica cache invalidation) plus an optional read replica, HA failover and PgBouncer hardening. Scaling guide: [docs/SCALING.md](docs/SCALING.md).
+
+### 🔒 Security & Correctness Fixes
+
+- **Unauthenticated writes on SPA paths**: `AuthMiddleware` and `PolicyMiddleware` (`src/llm_gateway/middleware.py`) skipped every HTTP method on SPA page paths, so an unauthenticated `POST /reports` reached the proxy catch-all as anonymous. Only `GET` and `HEAD` skip auth now.
+- **Project owners could lift their own limits**: `PATCH /admin/keys/{prefix}` now returns `403` for an actual change to `monthly_budget_usd`, `rate_limit_rpm`, `rate_limit_tpm` or `max_concurrency` by a non-admin/non-manager. `PATCH /admin/projects/{id}` (alias `/admin/owners/{id}`, the project record) does the same for `max_keys`, `monthly_budget_usd`, `block_endpoints` and `is_active` (`src/llm_gateway/routers/owners.py`). Resending unchanged values is allowed.
+- **Open redirect in the legacy `/app` bridge**: `/app/%5Cevil.com`, `/app//evil.com` and `/app/%09/evil.com` no longer redirect off-site (`routers/spa.py`).
+- **PDF reports with non-ASCII text**: a report title or metadata containing non-ASCII characters returned `500`; fixed in `services/report_pdf.py`.
+- **Pricing updates wiped fields**: `POST /admin/pricing` cleared `description` and `cached_input_cost_per_1m` when omitted. Omitted fields are kept now; an explicit `null` still clears them.
+- **Port-access explain key**: `POST /admin/observability/port-access/explain` takes `{"key": ...}` in the body, so the key stays out of URLs and logs. `GET` on the same path still works and is deprecated.
+- **Pushed node samples**: a pushed sample can no longer overwrite the gateway-owned `name`, `status` or `mode` fields (`observability/ingest.py`).
+- **Frontend**: Settings › Access invites call `/admin/invites` (they used the wrong path). A `sessionStorage` failure no longer breaks the fleet board.
+
+### 📊 Observability Data Fixes
+
+- **6 h history RPS was inflated about 12x**: hourly rows were summed into 5-minute bins. The tier is now chosen by bin size (`observability/api.py`, `services/telemetry_rollup.py`).
+- **The just-closed hour and rollup outages read as zero**: each tier is read up to its watermark and the finer tier fills the rest, for model and GPU/node history.
+- **Rollup job rebuilt all retained history every 5 minutes**: it now starts at the watermark minus a lookback (3 h for 1 h tiers, 2 days for 1 d tiers). This also fixes partial buckets at the retention cutoff.
+- **Ray Serve replica counts**: replicas tagged for one app were also counted for sibling deployments.
+- **Retention with `0`**: `OBS_RETENTION_*=0` crashed the retention loop. `0` now means keep forever, and an invalid ordering is logged instead of stopping the loop (`services/retention_service.py`).
+- **Live stream reconnects**: SSE event ids are `<epoch>.<rev>` (`observability/live_hub.py`). A reconnect to another replica, or after a restart, gets a full snapshot instead of a patch against the wrong base.
+
+### 🖥️ GPU Agent 2.2.0
+
+- **Restarted agents were deduplicated**: the sequence number is seeded from wall-clock milliseconds, so a restarted agent is not dropped by the gateway. Agents older than 2.2.0 restart at `0`; upgrade them (see [UPGRADE.md](UPGRADE.md)).
+- **Spool directory**: the default is per user, `llm-gpu-agent-spool-<uid>` in the temp dir, created `0700` with `0600` files. A symlinked or foreign spool directory is refused and a private directory is used instead (`agent/llm_gpu_agent/push.py`).
+- **Name collisions**: gateway deduplication is per `(kind, host)`, so a GPU host and a node with the same name no longer collide (`observability/ingest.py`).
+
+### 🔁 Multi-Replica Operation
+
+Several gateway app replicas can share one database. Details, sizing and verification are in [docs/SCALING.md](docs/SCALING.md).
+
+- **Leader election** (`observability/leader.py`): the Redis lease holder must also hold the Postgres advisory lock. On a Redis error a replica uses the Postgres lock at once, so a full Redis outage has no gap and no second leader. On SQLite a replica stands down for 2 × TTL, then assumes it is the only process. The leader lock always uses a direct `DATABASE_URL` connection, never PgBouncer.
+- **Every replica flushes its own GPU/node 1-minute aggregates** (`flush_hardware_rollups`). Pushes land on any replica and upserts merge weighted averages.
+- **Shared push state**: pushed host and node snapshots are stored in Redis under `obs:push_host:<name>` and `obs:push_node:<name>` (60 s TTL). Every replica overlays the freshest copy and advances its live stream when shared state changes. Deleting a host removes its key.
+- **Cross-replica cache invalidation** (`src/llm_gateway/cache_bus.py`): Redis pub/sub on `gw:cache:invalidate` for API keys (revoke, rotate, edit), settings, scope rules and policy profiles. Before this, a revoked key could keep working for up to 60 s on other replicas. Without Redis, caches expire by TTL (30–60 s).
+- **Key rotation**: the replacement key is claimed atomically, so two replicas rotating together do not create two replacement keys. The rotation reminder sweep and retention cleanup run on the leader only, and reminders are claimed so each owner is notified once a day.
+- **Startup warning**: `GATEWAY_REPLICAS > 1` without `REDIS_URL` logs a warning that rate limits, concurrency caps, spend holds and cache invalidation are per replica (`main.py`).
+- **Licensing**: replicas that lose the first-boot race adopt the stored hardware ID, so the stack uses one seat. With `GATEWAY_REPLICAS > 1`, shutdown no longer releases the shared seat; release it from Settings › License. Set `LICENCIA_HARDWARE_ID` explicitly for multi-replica deployments (`licensing/manager.py`).
+
+### 🗄️ Database Scaling
+
+- **Streaming read replica** (`DATABASE_READ_URL`, `src/llm_gateway/database.py`): lag-tolerant `GET` reads use the replica. That covers the dashboard (`/admin/dashboard/*`), spend summary and by-model, audit list, event types and compliance report, reports data, and observability `/history` and `/gpu-history`. Auth, keys, policy, writes and the live stream stay on the primary. Reads fall back to the primary when the replica is down or more than `DATABASE_READ_MAX_LAG_S` (default 30) behind; the check runs at most every 5 s.
+- **HA failover**: `DATABASE_URL` may list several hosts. Multi-host URLs get `target_session_attrs=read-write` (override with `DATABASE_TARGET_SESSION_ATTRS`). A `read-only transaction` error is treated as a dropped connection, so the pool reconnects to the new primary. Writes are not retried automatically.
+- **PgBouncer**: with `PGBOUNCER_URL` the asyncpg statement cache is off and prepared-statement names are unique, which fixes `prepared statement already exists` errors. Session-level locks use a direct connection.
+- **Connection pool**: `DB_POOL_SIZE` (10), `DB_MAX_OVERFLOW` (20), `DB_POOL_TIMEOUT` (5), `DB_POOL_RECYCLE` (1800).
+- **Startup schema handling** (`init_db`): no `create_all` on a migrated Postgres database (one with `alembic_version`). A never-migrated database gets `create_all` once under an advisory lock. `DB_CREATE_ALL=true` restores the old behaviour.
+- **Concurrent migrations**: `alembic/env.py` takes a Postgres advisory lock, so several replicas or pods can run `migrate` at once.
+- **Compose**: `docker-compose.prod.yml` adds the optional `replica` profile (`postgres-replica`, a `pg_basebackup` clone with a hot standby; see `deploy/postgres/replica-entrypoint.sh`). The primary creates the `replicator` role on a fresh volume (`deploy/postgres/10-replication.sh`) and keeps `wal_keep_size=512MB`. `DATABASE_READ_URL`, the `DB_POOL_*` variables, `GATEWAY_REPLICAS` and `REPLICATION_PASSWORD` are passed through. `docker-compose.yml` passes `DATABASE_READ_URL`, `DB_POOL_SIZE` and `DB_MAX_OVERFLOW`.
+
+### ⚠️ Known Limitations
+
+- The project quota check is not atomic: two concurrent creates can both pass the last slot.
+- The ingest rate limiter and sequence dedupe are per replica (in memory).
+- The TTFT histogram can lose an update when two replicas flush the same minute (sums stay exact). A flush taking more than 5 minutes can double count.
+- A pushed host that stops pushing stays `ok` on the replica that last received it.
+- Migration `023` (shipped in 2.1.0) deletes duplicate firing incidents and builds its indexes non-concurrently.
+
+See [UPGRADE.md](UPGRADE.md#upgrading-to-v220-scaling-replicas--security-fixes) for upgrade steps and behaviour changes.
+
 ## [2.1.3] - 2026-12-10
 
 Release Notes: Ray Serve & GPU host replica/VRAM tracking in Deployments, and always-visible Observe Models list across 1s live and history ranges.

@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { createElement } from "react";
-import { FleetBoard } from "@/features/dashboard/fleet-board";
 import { modelRows, modelStatus, type ObsModel, serverRows } from "@/features/dashboard/fleet";
+import { FleetBoard } from "@/features/dashboard/fleet-board";
 
 const base: ObsModel = {
   server: "gpu-1",

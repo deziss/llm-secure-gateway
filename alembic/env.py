@@ -67,7 +67,24 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        do_run_migrations(connection)
+        # Several gateway replicas (or k8s pods) may run migrations at once.
+        # A session-level advisory lock makes them take turns: the first one
+        # upgrades, the rest find the schema already at head.
+        is_pg = connection.dialect.name == "postgresql"
+        if is_pg:
+            from sqlalchemy import text
+
+            connection.execute(text("SELECT pg_advisory_lock(hashtext('llm_gateway_migrate'))"))
+            connection.commit()
+        try:
+            do_run_migrations(connection)
+        finally:
+            if is_pg:
+                from sqlalchemy import text
+
+                connection.rollback()
+                connection.execute(text("SELECT pg_advisory_unlock(hashtext('llm_gateway_migrate'))"))
+                connection.commit()
 
     connectable.dispose()
 

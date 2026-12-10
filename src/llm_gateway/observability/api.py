@@ -29,7 +29,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from ..database import get_session
+from ..database import get_session, get_read_session
 from ..licensing.gate import capability, require_gate
 from ..models import GpuHost, K8sCluster, ModelServer, ModelTelemetryRollup, NodeHost, SystemSetting, _utcnow
 from ..routers.admin import require_admin, require_manager
@@ -360,6 +360,32 @@ async def _cluster_view(local_models: list[dict], instance: str) -> tuple[str, l
     return "cluster", sorted({instance, *payloads}), merge_models(rows)
 
 
+def _fetched_at(state: dict) -> datetime:
+    raw = str(state.get("fetched_at") or "")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _merge_fresher(current: list[dict], pushed: dict[str, dict]) -> list[dict]:
+    """Overlay pushed snapshots (from any replica) where they are newer.
+
+    A pushed agent reaches only the replica its request landed on; Redis
+    carries the snapshot to the others. Pull hosts and anything this replica
+    saw more recently keep the local copy.
+    """
+    if not pushed:
+        return current
+    by_name = {h.get("name"): h for h in current}
+    for name, state in pushed.items():
+        mine = by_name.get(name)
+        if mine is None or _fetched_at(state) > _fetched_at(mine):
+            by_name[name] = state
+    return list(by_name.values())
+
+
 async def build_payload(overrides: dict[str, list[str]]) -> dict:
     from . import leader
 
@@ -379,6 +405,10 @@ async def build_payload(overrides: dict[str, list[str]]) -> dict:
                 for n in nodes:
                     by_node[n.get("name")] = n
                 nodes = list(by_node.values())
+    pushed = await poller.read_push_states()
+    if pushed is not None:
+        hosts = _merge_fresher(hosts, pushed[0])
+        nodes = _merge_fresher(nodes, pushed[1])
     instance = _instance()
     local_models = _local_models()
     process = _local_process()
@@ -447,7 +477,10 @@ def _enrich_ray_apps(ray_apps: list[dict] | None, hosts: list[dict], gpu_host: s
                         not app_name and tag_dep == dep_name.lower()
                     ):
                         matched.append((hname, gidx, p))
-                        continue
+                    # A tagged replica belongs to exactly the app/deployment in
+                    # its tag; the engine-wide model list must not re-attach it
+                    # to sibling deployments.
+                    continue
                 if p.get("engine") == "ray" or pname.lower().startswith("ray::"):
                     p_models = gpu_mod._proc_models(p)
                     if any(gpu_mod._same_model(pm, cand) for pm in p_models for cand in candidates):
@@ -717,7 +750,7 @@ async def history(
     timeframe: Literal["1s", "1m", "1h", "6h", "12h", "24h", "7d", "30d"] = "1s",
     server: Optional[str] = None,
     model: Optional[str] = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ) -> dict:
     from .store import get_live_stats
@@ -855,7 +888,7 @@ async def gpu_history(
     timeframe: Literal["1m", "1h", "6h", "12h", "24h", "7d", "30d"] = "1h",
     host: Optional[str] = None,
     gpu_index: Optional[int] = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ) -> dict:
     from ..services.telemetry_rollup import query_gpu_history
@@ -950,6 +983,14 @@ async def _save_setting(session: AsyncSession, key: str, value: str) -> None:
         session.add(row)
     await session.commit()
     _settings_cache.invalidate(key)
+    from .. import cache_bus
+
+    cache_bus.publish_invalidation("config.settings", key)
+    if key == "SCOPE_RULES":
+        from ..policy import _rules_cache
+
+        _rules_cache.clear()
+        cache_bus.publish_invalidation("policy.rules", None)
 
 
 @router.get("/groups")
@@ -1135,6 +1176,8 @@ async def delete_gpu_host(name: str, session: AsyncSession = Depends(get_session
     await session.delete(row)
     await session.commit()
     _backends_cache.clear()
+    poller._hosts.pop(name, None)
+    await poller.forget_push_state(name, "host")
     return {"deleted": name}
 
 
@@ -1309,6 +1352,7 @@ async def delete_node_host(name: str, session: AsyncSession = Depends(get_sessio
     await session.commit()
     poller._nodes.pop(name, None)
     poller._backoff.pop(f"node:{name}", None)
+    await poller.forget_push_state(name, "node")
     return {"deleted": name}
 
 
@@ -1812,9 +1856,23 @@ async def port_access(refresh: bool = False, user=Depends(require_manager)) -> d
     return await port_access_service.get_report(use_cache=not refresh)
 
 
-@router.get("/port-access/explain")
+class _ExplainKeyRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=512)
+
+
+@router.post("/port-access/explain")
+async def port_access_explain_post(
+    body: _ExplainKeyRequest, user=Depends(require_manager)
+) -> dict:
+    """Map a raw API key to its token hash. POST keeps the key out of URLs and access logs."""
+    from ..services import port_access_service
+
+    return {"key_hash": port_access_service.explain_key_hash(body.key)}
+
+
+@router.get("/port-access/explain", deprecated=True)
 async def port_access_explain(key: str, user=Depends(require_manager)) -> dict:
-    """Map a raw API key to the token details shown in the port-access panel."""
+    """Deprecated: the key lands in access logs. Use POST with ``{"key": ...}``."""
     from ..services import port_access_service
 
     return {"key_hash": port_access_service.explain_key_hash(key)}

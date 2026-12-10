@@ -485,6 +485,29 @@ def _aggregate_node_rows(rows: list[Any], bucket_fn) -> list[dict]:
     return out
 
 
+# Late data (agent spool replay, slow flushes) can land in buckets the job
+# already built; rebuilding this far behind the watermark picks it up.
+_HOUR_LOOKBACK = timedelta(hours=3)
+_DAY_LOOKBACK = timedelta(days=2)
+
+
+async def _rebuild_select(
+    sess: AsyncSession, src_cls: Any, dst_cls: Any, closed_until: datetime, lookback: timedelta,
+) -> Any:
+    """Source rows for the closed buckets that need (re)building.
+
+    Starts at the target tier's watermark minus ``lookback`` rather than the
+    whole retained history: re-aggregating every run is O(retention) work, and
+    a bucket whose early children were already pruned would be overwritten
+    with a partial total.
+    """
+    stmt = select(src_cls).where(src_cls.bucket_time < closed_until)
+    wm = await _tier_watermark(sess, dst_cls)
+    if wm is not None:
+        stmt = stmt.where(src_cls.bucket_time >= wm - lookback)
+    return stmt
+
+
 async def run_rollup_once(
     session: Optional[AsyncSession] = None,
     now: Optional[datetime] = None,
@@ -499,9 +522,8 @@ async def run_rollup_once(
 
         # 1. Model 1m -> 1h
         m1_rows = (
-            await sess.execute(
-                select(ModelTelemetryRollup).where(ModelTelemetryRollup.bucket_time < cur_hour)
-            )
+            await sess.execute(await _rebuild_select(
+                sess, ModelTelemetryRollup, ModelTelemetry1h, cur_hour, _HOUR_LOOKBACK))
         ).scalars().all()
         if m1_rows:
             agg_1h = _aggregate_model_rows(m1_rows, lambda dt: dt.replace(minute=0, second=0, microsecond=0))
@@ -509,9 +531,8 @@ async def run_rollup_once(
 
         # 2. Model 1h -> 1d
         h1_rows = (
-            await sess.execute(
-                select(ModelTelemetry1h).where(ModelTelemetry1h.bucket_time < cur_day)
-            )
+            await sess.execute(await _rebuild_select(
+                sess, ModelTelemetry1h, ModelTelemetry1d, cur_day, _DAY_LOOKBACK))
         ).scalars().all()
         if h1_rows:
             agg_1d = _aggregate_model_rows(h1_rows, lambda dt: dt.replace(hour=0, minute=0, second=0, microsecond=0))
@@ -519,9 +540,8 @@ async def run_rollup_once(
 
         # 3. GPU 1m -> 1h
         g1_rows = (
-            await sess.execute(
-                select(GpuMetrics1m).where(GpuMetrics1m.bucket_time < cur_hour)
-            )
+            await sess.execute(await _rebuild_select(
+                sess, GpuMetrics1m, GpuMetrics1h, cur_hour, _HOUR_LOOKBACK))
         ).scalars().all()
         if g1_rows:
             g_agg = _aggregate_gpu_rows(g1_rows, lambda dt: dt.replace(minute=0, second=0, microsecond=0))
@@ -536,9 +556,8 @@ async def run_rollup_once(
 
         # 4. Node 1m -> 1h
         n1_rows = (
-            await sess.execute(
-                select(NodeMetrics1m).where(NodeMetrics1m.bucket_time < cur_hour)
-            )
+            await sess.execute(await _rebuild_select(
+                sess, NodeMetrics1m, NodeMetrics1h, cur_hour, _HOUR_LOOKBACK))
         ).scalars().all()
         if n1_rows:
             n_agg = _aggregate_node_rows(n1_rows, lambda dt: dt.replace(minute=0, second=0, microsecond=0))
@@ -629,6 +648,67 @@ async def _fetch_model_tier(
     return list((await session.execute(stmt)).scalars().all())
 
 
+_TIER_SLACK_S = 3600  # "6h"/"7d" windows end at now+1min; don't let that bump the tier
+
+
+def _pick_tier(span_s: float, bin_seconds: Optional[int]) -> str:
+    """Coarsest tier whose resolution still fits the requested bins.
+
+    A 1h row cannot be split into 5-minute bins (it would land whole in one
+    bin and inflate the rate), so the bin size caps the tier as well as the span.
+    """
+    if span_s <= 6 * 3600 + _TIER_SLACK_S or (bin_seconds is not None and bin_seconds < 3600):
+        return "1m"
+    if span_s <= 7 * 86400 + _TIER_SLACK_S or (bin_seconds is not None and bin_seconds < 86400):
+        return "1h"
+    return "1d"
+
+
+async def _tier_watermark(session: AsyncSession, cls: Any) -> Optional[datetime]:
+    """Latest bucket the rollup job has built for ``cls`` (None = never built)."""
+    return (await session.execute(select(func.max(cls.bucket_time)))).scalar()
+
+
+async def _tier_segments(
+    session: AsyncSession,
+    tier: str,
+    since: datetime,
+    until: Optional[datetime],
+    cur_hour: datetime,
+    cur_day: datetime,
+    m1_cls: Any,
+    h1_cls: Any,
+    d1_cls: Optional[Any],
+) -> list[tuple[Any, datetime, Optional[datetime]]]:
+    """Split [since, until) into (tier, start, end) reads, coarse first.
+
+    Each coarse tier is read only up to its watermark (the last bucket the
+    rollup job built), and the finer tier fills the rest. That way a closed
+    hour the job has not rolled up yet (or a rollup outage) still shows its
+    1m data instead of reading as zero.
+    """
+    segments: list[tuple[Any, datetime, Optional[datetime]]] = []
+    cursor = since
+    plan: list[tuple[Any, timedelta, datetime]] = []
+    if tier == "1d" and d1_cls is not None:
+        plan.append((d1_cls, timedelta(days=1), cur_day))
+    if tier in ("1d", "1h"):
+        plan.append((h1_cls, timedelta(hours=1), cur_hour))
+    for cls, step, closed_until in plan:
+        wm = await _tier_watermark(session, cls)
+        if wm is None:
+            continue
+        end = min(closed_until, wm + step)
+        if until is not None:
+            end = min(end, until)
+        if cursor < end:
+            segments.append((cls, cursor, end))
+            cursor = end
+    if until is None or cursor < until:
+        segments.append((m1_cls, cursor, until))
+    return segments
+
+
 async def query_model_rows_for_range(
     session: AsyncSession,
     since: datetime,
@@ -645,73 +725,16 @@ async def query_model_rows_for_range(
     cur_day = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
     span_s = max(0.0, ((until or now_dt) - since).total_seconds())
 
+    tier = _pick_tier(span_s, bin_seconds)
     rows: list[Any] = []
-    if span_s <= 6 * 3600:
-        rows = await _fetch_model_tier(
-            session, ModelTelemetryRollup, since, until, server, model,
+    for cls, seg_start, seg_end in await _tier_segments(
+        session, tier, since, until, cur_hour, cur_day,
+        ModelTelemetryRollup, ModelTelemetry1h, ModelTelemetry1d,
+    ):
+        rows.extend(await _fetch_model_tier(
+            session, cls, seg_start, seg_end, server, model,
             bin_seconds=bin_seconds, origin=origin,
-        )
-    elif span_s <= 7 * 86400:
-        h_until = min(until, cur_hour) if until is not None else cur_hour
-        if since < h_until:
-            rows = await _fetch_model_tier(
-                session, ModelTelemetry1h, since, h_until, server, model,
-                bin_seconds=bin_seconds, origin=origin,
-            )
-        if rows:
-            # Merge unrolled current open hour from 1m tier
-            tail_start = max(since, cur_hour)
-            if until is None or tail_start < until:
-                rows.extend(await _fetch_model_tier(
-                    session, ModelTelemetryRollup, tail_start, until, server, model,
-                    bin_seconds=bin_seconds, origin=origin,
-                ))
-        else:
-            # 1h rollup hasn't run yet: fall back seamlessly to 1m rows
-            rows = await _fetch_model_tier(
-                session, ModelTelemetryRollup, since, until, server, model,
-                bin_seconds=bin_seconds, origin=origin,
-            )
-    else:
-        d_until = min(until, cur_day) if until is not None else cur_day
-        if since < d_until:
-            rows = await _fetch_model_tier(
-                session, ModelTelemetry1d, since, d_until, server, model,
-                bin_seconds=bin_seconds, origin=origin,
-            )
-        if rows:
-            h_start = max(since, cur_day)
-            h_until = min(until, cur_hour) if until is not None else cur_hour
-            if h_start < h_until:
-                rows.extend(await _fetch_model_tier(
-                    session, ModelTelemetry1h, h_start, h_until, server, model,
-                    bin_seconds=bin_seconds, origin=origin,
-                ))
-            m_start = max(since, cur_hour)
-            if until is None or m_start < until:
-                rows.extend(await _fetch_model_tier(
-                    session, ModelTelemetryRollup, m_start, until, server, model,
-                    bin_seconds=bin_seconds, origin=origin,
-                ))
-        else:
-            h_until = min(until, cur_hour) if until is not None else cur_hour
-            if since < h_until:
-                rows = await _fetch_model_tier(
-                    session, ModelTelemetry1h, since, h_until, server, model,
-                    bin_seconds=bin_seconds, origin=origin,
-                )
-            if rows:
-                m_start = max(since, cur_hour)
-                if until is None or m_start < until:
-                    rows.extend(await _fetch_model_tier(
-                        session, ModelTelemetryRollup, m_start, until, server, model,
-                        bin_seconds=bin_seconds, origin=origin,
-                    ))
-            else:
-                rows = await _fetch_model_tier(
-                    session, ModelTelemetryRollup, since, until, server, model,
-                    bin_seconds=bin_seconds, origin=origin,
-                )
+        ))
 
     # Merge un-flushed in-memory open minutes without touching DB
     open_mins = get_live_stats().snapshot_open_minutes(server=server, model=model, since=since)
@@ -993,17 +1016,20 @@ async def query_gpu_history(
         node_rows = await _fetch_node(NodeMetrics1m, start_time, end_time + timedelta(minutes=1))
         used_tier = "1m"
     else:
-        gpu_rows = await _fetch_gpu(GpuMetrics1h, start_time, cur_hour)
-        if gpu_rows:
-            gpu_rows.extend(await _fetch_gpu(GpuMetrics1m, max(start_time, cur_hour), end_time + timedelta(minutes=1)))
-        else:
-            gpu_rows = await _fetch_gpu(GpuMetrics1m, start_time, end_time + timedelta(minutes=1))
-
-        node_rows = await _fetch_node(NodeMetrics1h, start_time, cur_hour)
-        if node_rows:
-            node_rows.extend(await _fetch_node(NodeMetrics1m, max(start_time, cur_hour), end_time + timedelta(minutes=1)))
-        else:
-            node_rows = await _fetch_node(NodeMetrics1m, start_time, end_time + timedelta(minutes=1))
+        tail_end = end_time + timedelta(minutes=1)
+        cur_day = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        gpu_rows = []
+        for cls, a, b in await _tier_segments(
+            session, "1h", start_time, tail_end, cur_hour, cur_day,
+            GpuMetrics1m, GpuMetrics1h, None,
+        ):
+            gpu_rows.extend(await _fetch_gpu(cls, a, b))
+        node_rows = []
+        for cls, a, b in await _tier_segments(
+            session, "1h", start_time, tail_end, cur_hour, cur_day,
+            NodeMetrics1m, NodeMetrics1h, None,
+        ):
+            node_rows.extend(await _fetch_node(cls, a, b))
         used_tier = "1h"
 
     open_gpus, open_nodes = get_hardware_stats().snapshot_open_hw(host=host, gpu_index=gpu_index, since=start_time)

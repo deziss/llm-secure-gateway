@@ -38,7 +38,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..database import get_session
+from ..database import get_session, get_read_session
 from ..models import (
     GpuMetrics1h,
     GpuMetrics1m,
@@ -562,7 +562,7 @@ async def report_data(
     end: Optional[str] = None,
     request: Request = None,
     response: Response = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ):
     """Report data for ``range`` (1h/24h/7d/30d, default 24h; unknown -> 24h).

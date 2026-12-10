@@ -4,7 +4,12 @@
 #
 #   docker compose -f docker-compose.prod.yml up -d                  # core only
 #   docker compose -f docker-compose.prod.yml --profile redis up -d  # + Redis
-#   docker compose -f docker-compose.prod.yml --profile cache --profile pgbouncer up -d  # all
+#   docker compose -f docker-compose.prod.yml --profile redis --profile pgbouncer --profile replica up -d  # all
+#
+# Two gateway replicas share state through Redis (rate limits, spend holds,
+# cache invalidation, observability leader lease, pushed GPU hosts). Without
+# Redis each replica enforces limits on its own; enable the redis profile and
+# set REDIS_URL=redis://redis:6379/0 in .env. Scaling guide: docs/SCALING.md.
 #
 # Zero-downtime rolling deploy of a new image (nginx only sends traffic to
 # containers whose /health passes, so each instance is verified before it
@@ -71,7 +76,9 @@ services:
     container_name: llm-gateway-migrate
     command: ["python", "scripts/migrate.py"]
     environment:
-      DATABASE_URL: postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db
+      # Migrations always run against the primary. Safe to run from several
+      # hosts at once: alembic takes a Postgres advisory lock.
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db}
     depends_on:
       postgres:
         condition: service_healthy
@@ -123,9 +130,23 @@ services:
     # Loop left unset on purpose: uvicorn's default "auto" selects uvloop
     # (installed via uvicorn[standard]). Setting UVICORN_LOOP here would now really
     # take effect, and UPGRADE.md's high-throughput path assumes uvloop.
-    - DATABASE_URL=postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db
+    # Database (docs/SCALING.md). DATABASE_URL may list several hosts for HA:
+    #   postgresql+asyncpg://gateway:pw@/gateway_db?host=pg-a:5432&host=pg-b:5432
+    - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db}
     - PGBOUNCER_URL=${PGBOUNCER_URL:-}
+    # Read replica for dashboards/history/lists (profile "replica"):
+    #   DATABASE_READ_URL=postgresql+asyncpg://gateway:pw@postgres-replica:5432/gateway_db
+    - DATABASE_READ_URL=${DATABASE_READ_URL:-}
+    - DATABASE_READ_MAX_LAG_S=${DATABASE_READ_MAX_LAG_S:-30}
+    # Per-replica pool: keep replicas x (DB_POOL_SIZE + DB_MAX_OVERFLOW) below
+    # Postgres max_connections (default 100) minus headroom for migrate/admin.
+    - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
+    - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-20}
+    - DB_POOL_RECYCLE=${DB_POOL_RECYCLE:-1800}
     - REDIS_URL=${REDIS_URL:-}
+    # Number of gateway replicas in this stack; with >1 and no REDIS_URL the
+    # gateway logs a warning that limits are enforced per replica.
+    - GATEWAY_REPLICAS=${GATEWAY_REPLICAS:-2}
     - AUTH_SECRET=${AUTH_SECRET}
     - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     - BASE_URL=${BASE_URL:-}
@@ -190,13 +211,50 @@ services:
       POSTGRES_USER: gateway
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
       POSTGRES_DB: gateway_db
+      # Used by deploy/postgres/10-replication.sh on a fresh volume to create
+      # the `replicator` role for the optional read replica.
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+    # Keep enough WAL for a replica that restarts or falls behind briefly.
+    command: ["postgres", "-c", "wal_keep_size=512MB"]
     volumes:
     - postgres18_data:/var/lib/postgresql
+    - ./deploy/postgres/10-replication.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway -d gateway_db"]
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Optional: streaming read replica (enable with --profile replica)
+  # Set DATABASE_READ_URL=postgresql+asyncpg://gateway:${POSTGRES_PASSWORD}@postgres-replica:5432/gateway_db
+  # in .env. The gateway sends only lag-tolerant reads here and falls back to
+  # the primary when the replica is down or more than DATABASE_READ_MAX_LAG_S
+  # behind. Existing primary volume: create the replicator role first
+  # (docs/SCALING.md "Read replica").
+  # ==========================================================================
+  postgres-replica:
+    image: postgres:18-alpine
+    container_name: llm-gateway-postgres-replica
+    profiles: ["replica"]
+    entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
+    environment:
+      PRIMARY_HOST: postgres
+      PRIMARY_PORT: "5432"
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+    volumes:
+    - postgres18_replica_data:/var/lib/postgresql
+    - ./deploy/postgres/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
     restart: unless-stopped
 
   # ==========================================================================
@@ -225,6 +283,8 @@ services:
     profiles: ["pgbouncer"]
     environment:
       DATABASE_URL: postgres://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db
+      # Transaction pooling: the gateway disables asyncpg statement caching
+      # and keeps session-level locks on a direct DATABASE_URL connection.
       POOL_MODE: transaction
       MAX_CLIENT_CONN: 200
       DEFAULT_POOL_SIZE: 20
@@ -285,6 +345,7 @@ services:
 
 volumes:
   postgres18_data:
+  postgres18_replica_data:
 networks:
   default:
     name: llm_secure_gateway_prod_default_net

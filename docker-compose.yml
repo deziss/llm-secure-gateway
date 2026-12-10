@@ -79,6 +79,10 @@ services:
     # Loop unset: uvicorn's default "auto" picks uvloop (from uvicorn[standard]),
     # matching production and UPGRADE.md's "the event loop is now uvloop".
     - DATABASE_URL=postgresql+asyncpg://gateway:password@postgres:5432/gateway_db
+    # Optional DB scaling knobs (docs/SCALING.md); defaults suit one replica.
+    - DATABASE_READ_URL=${DATABASE_READ_URL:-}
+    - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
+    - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-20}
     - AUTH_SECRET=${AUTH_SECRET}
     - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     - BASE_URL=${BASE_URL}

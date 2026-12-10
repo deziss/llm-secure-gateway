@@ -65,12 +65,12 @@ function InvitesPanel({ enabled }: { enabled: boolean }) {
       }),
     [invites.data, statusFilter],
   );
-  const mint = useApiMutation(() => api<Invite>("/invites", { method: "POST" }), {
+  const mint = useApiMutation(() => api<Invite>("/admin/invites", { method: "POST" }), {
     success: "Invite token created",
     invalidate: [settingsKeys.invites],
   });
   const revoke = useApiMutation(
-    (code: string) => api(`/invites/${encodeURIComponent(code)}`, { method: "DELETE" }),
+    (code: string) => api(`/admin/invites/${encodeURIComponent(code)}`, { method: "DELETE" }),
     {
       success: "Invite revoked",
       invalidate: [settingsKeys.invites],

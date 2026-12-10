@@ -42,8 +42,9 @@ MAX_DECOMPRESSED_BYTES = 1024 * 1024     # 1 MB post-gunzip limit (gzip bomb pro
 MAX_SAMPLES_PER_BATCH = 30
 RATE_LIMIT_PER_MIN = 60
 MAX_TRACKED_HOSTS = 4096
-PUSH_HOST_KEY_PREFIX = "obs:push_host:"
-PUSH_HOST_TTL_S = 60
+PUSH_HOST_KEY_PREFIX = poller.PUSH_HOST_KEY_PREFIX
+PUSH_NODE_KEY_PREFIX = poller.PUSH_NODE_KEY_PREFIX
+PUSH_HOST_TTL_S = poller.PUSH_HOST_TTL_S
 
 
 def _recommended_interval() -> int:
@@ -324,7 +325,7 @@ def _record_node_sample(host_name: str, sample: dict[str, Any]) -> None:
         logger.debug("record_node_sample call failed", exc_info=True)
 
 
-async def _publish_push_host(host_name: str, host_state: dict[str, Any]) -> None:
+async def _publish_push_host(host_name: str, host_state: dict[str, Any], *, kind: str = "host") -> None:
     """Publish pushed host snapshot to Redis so other gateway replicas observe it."""
     try:
         client = await poller._get_redis()
@@ -335,7 +336,7 @@ async def _publish_push_host(host_name: str, host_state: dict[str, Any]) -> None
     try:
         await asyncio.wait_for(
             client.set(
-                f"{PUSH_HOST_KEY_PREFIX}{host_name}",
+                f"{PUSH_NODE_KEY_PREFIX if kind == 'node' else PUSH_HOST_KEY_PREFIX}{host_name}",
                 json.dumps(host_state, default=str),
                 ex=PUSH_HOST_TTL_S,
             ),
@@ -396,9 +397,11 @@ async def ingest_agent_push(
 
     recommended_interval = _recommended_interval()
     with _ack_lock:
-        prev_seq = _last_ack_seq.get(host_name)
+        # Keyed by kind too: a GPU host and a node host may share a name.
+        ack_key = f"{host_record['kind']}:{host_name}"
+        prev_seq = _last_ack_seq.get(ack_key)
         if prev_seq is not None and payload.seq <= prev_seq:
-            _last_ack_seq.move_to_end(host_name)
+            _last_ack_seq.move_to_end(ack_key)
             return {
                 "ack_seq": prev_seq,
                 "next_interval_s": recommended_interval,
@@ -414,7 +417,10 @@ async def ingest_agent_push(
     fetched_at = _iso_now()
 
     if host_record["kind"] == "node":
+        # Sample fields first: the gateway-owned identity/status keys below must
+        # win, so a pushed sample cannot rename itself or fake its status.
         node_state = {
+            **{k: v for k, v in latest_sample.items() if k not in ("seq", "ts")},
             "name": host_name,
             "source": host_record.get("source") or "linux_agent",
             "url": host_record.get("url") or "",
@@ -424,12 +430,11 @@ async def ingest_agent_push(
             "mode": "push",
             "agent_version": payload.agent_version,
             "fetched_at": fetched_at,
-            **{k: v for k, v in latest_sample.items() if k not in ("seq", "ts")},
         }
         poller._nodes[host_name] = node_state
         poller._revision += 1
         _record_node_sample(host_name, latest_sample)
-        await _publish_push_host(host_name, node_state)
+        await _publish_push_host(host_name, node_state, kind="node")
     else:
         host_state = {
             "name": host_name,
@@ -457,8 +462,8 @@ async def ingest_agent_push(
         await _publish_push_host(host_name, host_state)
 
     with _ack_lock:
-        _last_ack_seq[host_name] = payload.seq
-        _last_ack_seq.move_to_end(host_name)
+        _last_ack_seq[ack_key] = payload.seq
+        _last_ack_seq.move_to_end(ack_key)
         while len(_last_ack_seq) > MAX_TRACKED_HOSTS:
             _last_ack_seq.popitem(last=False)
 

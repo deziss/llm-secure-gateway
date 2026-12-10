@@ -19,7 +19,6 @@ import {
   com0Query,
   incidentsQuery,
   portAccessQuery,
-  qs,
 } from "./api";
 import { Com0Panel, InboxPanel } from "./com0-admin";
 import { severityHealth, sortIncidents } from "./logic";
@@ -490,7 +489,10 @@ function ExplainKey() {
   const [hash, setHash] = useState<string>();
   const explain = useApiMutation(
     (k: string) =>
-      api<{ key_hash: string | null }>(`/admin/observability/port-access/explain${qs({ key: k })}`),
+      api<{ key_hash: string | null }>("/admin/observability/port-access/explain", {
+        method: "POST",
+        body: { key: k },
+      }),
     { onSuccess: (r) => setHash(r.key_hash ?? "No token matches this key") },
   );
   return (
@@ -579,12 +581,14 @@ function DeployedServersPortPanel({
                 Models: {s.models.length > 0 ? s.models.join(", ") : "none reported"}
                 {s.docker_match &&
                   ` · Docker: ${s.docker_match.container} (${s.docker_match.host}${
-                    s.docker_match.ports.length > 0
-                      ? ` :${s.docker_match.ports.join(", :")}`
-                      : ""
+                    s.docker_match.ports.length > 0 ? ` :${s.docker_match.ports.join(", :")}` : ""
                   })`}
                 {s.k8s_match &&
-                  ` · K8s: ${[s.k8s_match.cluster, s.k8s_match.namespace, s.k8s_match.service || s.k8s_match.pod]
+                  ` · K8s: ${[
+                    s.k8s_match.cluster,
+                    s.k8s_match.namespace,
+                    s.k8s_match.service || s.k8s_match.pod,
+                  ]
                     .filter(Boolean)
                     .join("/")}`}
                 {s.port_watched &&

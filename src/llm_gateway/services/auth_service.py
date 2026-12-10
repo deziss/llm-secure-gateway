@@ -4,10 +4,12 @@ import logging
 from typing import Optional
 from datetime import datetime, timezone, timedelta
 from sqlmodel import select
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import APIKey, APIKeyCreate
 from ..cache import TTLCache
+from .. import cache_bus
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 # Trade-off: a revoked key stays valid for up to 60s.  Acceptable for most
 # deployments; set TTL lower if instant revocation matters.
 _key_cache = TTLCache(ttl_seconds=60.0, max_size=2048)
+cache_bus.register("auth.key", _key_cache)
 
 
 class AuthService:
@@ -124,47 +127,70 @@ class AuthService:
 
         grace = grace_days if grace_days is not None and grace_days >= 0 else max(1, int(old.rotation_grace_days or 7))
         now = datetime.now(timezone.utc).replace(tzinfo=None)
+        rotate_interval = old.rotate_interval_days
+        old_key_hash = old.key_hash
+        old_prefix = old.prefix
+        old_owner = old.owner_id
 
-        data = APIKeyCreate(
-            owner=old.owner_id,
-            scopes=list(old.scopes or []),
-            rate_limit_rpm=old.rate_limit_rpm,
-            rate_limit_tpm=old.rate_limit_tpm,
-            max_concurrency=old.max_concurrency,
-            monthly_budget_usd=old.monthly_budget_usd,
-            rotate_interval_days=old.rotate_interval_days,
-            rotation_grace_days=grace,
-        )
-        raw_new, new = await self.create_api_key(session, data)
-        new.rotated_from = old.prefix
-        # A rotated key keeps the rotation policy, not the KEY_EXPIRY_DAYS default,
-        # unless no policy exists (then create_api_key's default stands).
-        if old.rotate_interval_days:
-            new.expires_at = now + timedelta(days=int(old.rotate_interval_days))
-        elif old.expires_at is None:
-            new.expires_at = None
-
-        # Old key: grace-window expiry (max of remaining life and grace), mark rotated, disable auto-rotation.
+        # Old key: grace-window expiry (max of remaining life and grace).
         old_grace_until = now + timedelta(days=grace)
-        if old.expires_at is None or old.expires_at > old_grace_until:
-            old.expires_at = old_grace_until
-        old.rotated_at = now
-        old.rotate_interval_days = None
+        old_expires_at = old.expires_at
+        if old_expires_at is None or old_expires_at > old_grace_until:
+            old_expires_at = old_grace_until
 
-        session.add(old)
-        session.add(new)
-        await session.commit()
+        # Claim the old key first, atomically. Only the caller whose conditional
+        # UPDATE flips rotated_at from NULL wins (rowcount == 1); a concurrent
+        # rotation on another replica sees rowcount 0 and creates nothing. The
+        # claim and the replacement key share one transaction, so a failure
+        # rolls the claim back and the old key stays rotatable.
+        claim = await session.execute(
+            update(APIKey)
+            .where(APIKey.key_hash == old_key_hash)
+            .where(APIKey.rotated_at.is_(None))
+            .where(APIKey.is_active == True)  # noqa: E712
+            .values(rotated_at=now, rotate_interval_days=None, expires_at=old_expires_at)
+            .execution_options(synchronize_session=False)
+        )
+        if claim.rowcount != 1:
+            await session.rollback()
+            raise ValueError("Key was already rotated; rotate the current key instead")
+
+        try:
+            data = APIKeyCreate(
+                owner=old_owner,
+                scopes=list(old.scopes or []),
+                rate_limit_rpm=old.rate_limit_rpm,
+                rate_limit_tpm=old.rate_limit_tpm,
+                max_concurrency=old.max_concurrency,
+                monthly_budget_usd=old.monthly_budget_usd,
+                rotate_interval_days=rotate_interval,
+                rotation_grace_days=grace,
+            )
+            raw_new, new = await self.create_api_key(session, data)
+            new.rotated_from = old_prefix
+            # A rotated key keeps the rotation policy, not the KEY_EXPIRY_DAYS default,
+            # unless no policy exists (then create_api_key's default stands).
+            if rotate_interval:
+                new.expires_at = now + timedelta(days=int(rotate_interval))
+            elif old.expires_at is None:
+                new.expires_at = None
+            session.add(new)
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
         await session.refresh(old)
         await session.refresh(new)
 
         # Invalidate the old key's cached validation so the new expiry applies at once.
-        _key_cache.invalidate(old.key_hash)
+        _key_cache.invalidate(old_key_hash)
+        cache_bus.publish_invalidation("auth.key", old_key_hash)
 
         try:
             import asyncio
             from ..webhooks import notify_key_rotated
             asyncio.get_running_loop().create_task(
-                notify_key_rotated(old.prefix, new.prefix, old.owner_id, grace, auto=False)
+                notify_key_rotated(old_prefix, new.prefix, old_owner, grace, auto=False)
             )
         except (RuntimeError, Exception):
             pass
@@ -181,6 +207,7 @@ class AuthService:
             await session.commit()
             # Invalidate cache immediately on revoke
             _key_cache.invalidate(key.key_hash)
+            cache_bus.publish_invalidation("auth.key", key.key_hash)
             return True
         return False
 

@@ -1,5 +1,67 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.0: scaling, replicas & security fixes
+
+Gateway, frontend and `llm-gpu-agent` are all `2.2.0`. Scaling options are described in **[docs/SCALING.md](docs/SCALING.md)**; the new variables are in `.env.example`.
+
+### Upgrade steps
+
+1. **Run the migrations.** 2.2.0 adds no schema changes, but run `migrate` as usual so the database is at head.
+   - Compose (standard): `docker compose -f docker-compose.prod.yml run --rm migrate`, or a full `up -d`, which runs `migrate` first.
+   - Dev stack: `docker exec -w /app llm-gateway python scripts/migrate.py && docker restart llm-gateway`.
+   - Several replicas or pods may run `migrate` at the same time; alembic takes an advisory lock.
+2. **Upgrade the GPU agents on every host** to `llm-gpu-agent` 2.2.0. Agents older than 2.2.0 start their sequence number at `0` on every restart. The gateway acknowledges any batch whose `seq` is at or below the last one it accepted and drops it, so a restarted old agent sends data that is silently ignored until its counter passes the old value. The 2.2.0 agent seeds `seq` from wall-clock milliseconds. Agents that never restart keep working, but restart them after upgrading.
+   - The default spool directory is now `llm-gpu-agent-spool-<uid>` under the temp dir (mode `0700`). A pre-existing spool in the old shared path is not read; batches in it stay there.
+3. **Roll the gateway** if you run several replicas (section *Rolling deploy* in [docs/SCALING.md](docs/SCALING.md#7-startup-migrations-and-rolling-deploys)): migrate, then `gateway-1`, then `gateway-2`, each with `--wait`.
+4. **Add Redis** if you run more than one replica: `REDIS_URL=redis://redis:6379/0` and `--profile redis`. Without it each replica enforces rate limits and spend holds on its own, and a revoked key can keep working on other replicas for up to its cache TTL. The gateway logs a warning at startup in that case.
+5. **Optional: read replica, PgBouncer, HA primary.** See [docs/SCALING.md](docs/SCALING.md#5-read-replica). On an existing database volume the `replicator` role and `pg_hba.conf` line must be created by hand (section 5.4 of that guide). No migration is needed for any of them.
+6. **Licensing with replicas:** set `LICENCIA_HARDWARE_ID` explicitly (see [docs/LICENSING.md](docs/LICENSING.md)). Replicas share one seat.
+
+### Behaviour changes
+
+- **Owners can no longer change key or project guard-rails.** A project owner who is not an admin or manager gets `403` when an update changes:
+  - on `PATCH /admin/keys/{prefix}`: `monthly_budget_usd`, `rate_limit_rpm`, `rate_limit_tpm`, `max_concurrency`;
+  - on `PATCH /admin/projects/{id}` (alias `/admin/owners/{id}`, the project record): `max_keys`, `monthly_budget_usd`, `block_endpoints`, `is_active`.
+
+  Resending the current value is still accepted, so an edit form that sends every field keeps working. Admins and managers are unaffected.
+- **Unauthenticated writes on SPA paths are rejected.** Only `GET` and `HEAD` skip auth on SPA page paths (for example `/reports`). Other methods now go through authentication as the API does.
+- **Port-access explain takes a POST body.** Call `POST /admin/observability/port-access/explain` with `{"key": "..."}`. The `GET` form still works but is deprecated, and it puts the key in the URL and in access logs.
+- **Pricing updates keep omitted fields.** `POST /admin/pricing` no longer clears `description` or `cached_input_cost_per_1m` when they are left out. Send an explicit `null` to clear them.
+- **`OBS_RETENTION_*=0` means keep forever.** Before 2.2.0 a `0` crashed the retention loop. Misordered windows are now logged as an error, not fatal. Check your values if you rely on pruning (see the table below).
+- **Live stream event ids changed.** SSE `id:` values are now `<epoch>.<rev>` (for example `4f2a9c1b7d3e.812`), not a plain number. Clients that parse `Last-Event-ID` as an integer must treat it as an opaque string; a value minted by another process (restart, another replica) gets a full snapshot. The bundled UI handles this.
+- **`init_db` no longer runs `create_all` on a migrated Postgres database** (one with `alembic_version`). Tables must come from migrations. To restore the old behaviour set `DB_CREATE_ALL=true`. A database that was never migrated still gets `create_all` once, under an advisory lock.
+- **Licence seat is kept on shutdown when `GATEWAY_REPLICAS > 1`.** A rolling restart no longer deactivates the seat that all replicas share. Release it from **Settings › License** when you decommission the deployment. With `GATEWAY_REPLICAS=1` (the code default) shutdown still deactivates the seat as before. The production compose file sets `GATEWAY_REPLICAS=2` by default.
+- **GPU host and node names may now match.** Gateway deduplication is per `(kind, host)`, so a GPU host and a node with the same name are tracked separately.
+- **Pushed node samples cannot set `name`, `status` or `mode`.** These gateway-owned fields always win over the sample.
+- **Redis carries new keys**: `gw:cache:invalidate` (pub/sub channel, no key), `obs:push_host:<name>` and `obs:push_node:<name>` (60 s TTL).
+
+### New and changed environment variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `DATABASE_READ_URL` | empty | Streaming replica for lag-tolerant reads. Empty = primary only. |
+| `DATABASE_READ_MAX_LAG_S` | `30` | Replay lag above which reads go back to the primary. |
+| `DATABASE_TARGET_SESSION_ATTRS` | `read-write` for multi-host `DATABASE_URL` | libpq `target_session_attrs` override. |
+| `DB_POOL_SIZE` | `10` | Pooled connections per engine per replica. |
+| `DB_MAX_OVERFLOW` | `20` | Burst connections per engine per replica. Keep `replicas × (pool + overflow)` below Postgres `max_connections` minus headroom. |
+| `DB_POOL_TIMEOUT` | `5` | Seconds to wait for a pooled connection. |
+| `DB_POOL_RECYCLE` | `1800` | Seconds before a pooled connection is recycled. |
+| `DB_CREATE_ALL` | `false` | `true` runs `create_all` on startup even for a migrated database. |
+| `GATEWAY_REPLICAS` | `1` (code); `2` (`docker-compose.prod.yml`) | Replica count. Above 1 without `REDIS_URL`, a startup warning is logged; above 1 the licence seat is kept on shutdown. |
+| `REPLICATION_PASSWORD` | `replicator` | Password for the `replicator` role used by the compose replica. Set your own. |
+| `LICENCIA_HARDWARE_ID` | unset (existing) | Pins the licence seat. Recommended for multi-replica deployments. |
+
+The existing `REDIS_URL` and `PGBOUNCER_URL` variables now have additional effects (cache invalidation, leader lease, shared push state; statement-cache handling). Their values do not change.
+
+### Retention values
+
+| Variable | 2.1.x | 2.2.0 |
+| :--- | :--- | :--- |
+| `OBS_RETENTION_1M_DAYS`, `OBS_RETENTION_1H_DAYS`, `OBS_RETENTION_1D_DAYS`, `OBS_RETENTION_GPU_1M_DAYS`, `OBS_RETENTION_INCIDENTS_DAYS` | `0` crashed the retention loop | `0` = keep forever |
+| `RETENTION_DAYS_*` (audit, traces, spend) | `0` = keep forever | unchanged |
+
+Defaults are unchanged (`OBS_RETENTION_1M_DAYS=7`, `OBS_RETENTION_1H_DAYS=90`, `OBS_RETENTION_1D_DAYS=400`, `OBS_RETENTION_GPU_1M_DAYS=3`, `OBS_RETENTION_INCIDENTS_DAYS=90`).
+
 ## Upgrading to v2.1.1: Engine model tracking, port access & live stream fixes
 
 - **No database migration** is required when upgrading from `v2.1.0`.

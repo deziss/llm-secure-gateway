@@ -189,7 +189,7 @@ class AuthMiddleware:
         if (
             path in ["/", "/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"]
             or path.startswith(("/admin", "/auth", "/static", "/api/v1/bots", "/api/client-snippets", "/api/v1/agents/ingest"))
-            or is_spa_path(path)
+            or (request.method in ("GET", "HEAD") and is_spa_path(path))
         ):
             await self.app(scope, receive, send)
             return
@@ -326,7 +326,7 @@ class PolicyMiddleware:
         if (
             path in ["/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"]
             or path.startswith(("/admin", "/auth", "/static", "/api/v1/bots", "/api/v1/agents/ingest"))
-            or is_spa_path(path)
+            or (request.method in ("GET", "HEAD") and is_spa_path(path))
         ):
             await self.app(scope, receive, send)
             return

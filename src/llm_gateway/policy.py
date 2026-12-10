@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
 
+from . import cache_bus
 from .cache import TTLCache
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ _LEGACY_ALIASES: dict[str, str] = {
 
 # Cache for the merged rule set (DB + defaults).
 _rules_cache = TTLCache(ttl_seconds=30.0, max_size=1)
+cache_bus.register("policy.rules", _rules_cache)
 
 
 # ── Hierarchical scope matching ──────────────────────────────────────────

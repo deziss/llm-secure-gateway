@@ -139,7 +139,9 @@ By default the agent serves pull endpoints (`/v1/gpu`, `/metrics`, `/healthz`, `
 Setting both `GPU_AGENT_PUSH_URL` (`--push-url`) and `GPU_AGENT_PUSH_TOKEN` (`--push-token`)
 additionally enables a background push worker that batches samples, gzip-compresses payloads,
 and POSTs them to the gateway ingest endpoint while buffering failed batches in a bounded
-on-disk spool during outages:
+on-disk spool during outages. Each sample carries a `seq` that starts from
+wall-clock milliseconds (2.2.0+), so a restarted agent keeps counting up and the gateway,
+which drops batches at or below the last `seq` it acknowledged, does not discard its data:
 
 | Env / flag | Default | Purpose |
 |---|---|---|
@@ -147,7 +149,7 @@ on-disk spool during outages:
 | `GPU_AGENT_PUSH_TOKEN` / `--push-token` | unset | Per-host Bearer token verified by gateway ingest |
 | `GPU_AGENT_PUSH_INTERVAL` / `--push-interval` | `5.0` | Seconds between push batches (server `next_interval_s` overrides) |
 | `GPU_AGENT_PUSH_BATCH_MAX` / `--push-batch-max` | `30` | Max samples per POST |
-| `GPU_AGENT_SPOOL_DIR` / `--spool-dir` | system temp dir | Bounded FIFO directory for failed batches |
+| `GPU_AGENT_SPOOL_DIR` / `--spool-dir` | `<temp dir>/llm-gpu-agent-spool-<uid>` | Bounded FIFO directory for failed batches. Created `0700`, files `0600`; a directory that is a symlink or owned by another user is refused (the agent falls back to a fresh private temp dir) |
 | `GPU_AGENT_SPOOL_MAX_BYTES` / `--spool-max-bytes` | `10485760` (10 MB) | Hard size cap for on-disk spool |
 
 Each port row also carries *workload provenance*: what serves the port —

@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..database import get_session
+from ..database import get_read_session
 from ..models import APIKey, AuditLog, CachedResponse, LLMBackend, ModelTelemetryRollup, Owner, SpendRecord
 from ..services import ConfigService, get_config_service
 from .admin import require_manager
@@ -437,7 +437,7 @@ async def dashboard_traffic_24h(
     range: Optional[str] = None,
     server: Optional[str] = None,
     model: Optional[str] = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ):
     """Bucketed traffic series. ``range`` is 1h/24h/7d/30d (default 24h);
@@ -475,7 +475,7 @@ async def dashboard_overview(
     request: Request = None,
     response: Response = None,
     range: Optional[str] = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     service: ConfigService = Depends(get_config_service),
     user=Depends(require_manager),
 ):
@@ -491,7 +491,7 @@ async def dashboard_overview(
 async def dashboard_spend(
     request: Request = None,
     response: Response = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ):
     """14-day spend trajectory. Daily-bucketed data, so the client refreshes
@@ -505,7 +505,7 @@ async def dashboard_spend(
 async def dashboard_top_models(
     request: Request = None,
     response: Response = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ):
     """Top-5 models by request count this month."""
@@ -521,7 +521,7 @@ async def dashboard_summary(
     request: Request = None,
     response: Response = None,
     range: Optional[str] = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     service: ConfigService = Depends(get_config_service),
     user=Depends(require_manager),
 ):

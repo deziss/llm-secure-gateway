@@ -274,9 +274,18 @@ async def test_owner_and_apikey_budgets_and_patch(db_sess: AsyncSession):
         r_forbid = await u2c.patch(f"/admin/keys/{prefix}", json={"monthly_budget_usd": 10.0})
         assert r_forbid.status_code == 403
 
-    # Owner user (u-1) can PATCH their own key and clear monthly_budget_usd
+    # The key's owner (u-1) may not change budgets / rate limits on their own key
+    # (guard-rails are admin/manager-only) but may resend the unchanged values.
     async with _client(user1_app) as u1c:
-        r_upd = await u1c.patch(f"/admin/keys/{prefix}", json={
+        r_own_change = await u1c.patch(f"/admin/keys/{prefix}", json={"monthly_budget_usd": 99.0})
+        assert r_own_change.status_code == 403
+        r_own_same = await u1c.patch(f"/admin/keys/{prefix}", json={"monthly_budget_usd": 45.0, "rate_limit_rpm": 100})
+        assert r_own_same.status_code == 200
+
+    # An admin can PATCH the key and clear monthly_budget_usd
+    _key_cache.set(key_row.key_hash, key_row)
+    async with _client(admin_app) as ac:
+        r_upd = await ac.patch(f"/admin/keys/{prefix}", json={
             "monthly_budget_usd": 99.0,
             "rate_limit_rpm": 250,
             "rate_limit_tpm": 50000,
@@ -293,6 +302,6 @@ async def test_owner_and_apikey_budgets_and_patch(db_sess: AsyncSession):
         hit, _ = _key_cache.get(key_row.key_hash)
         assert hit is False
 
-        r_clr_key = await u1c.patch(f"/admin/keys/{prefix}", json={"monthly_budget_usd": None})
+        r_clr_key = await ac.patch(f"/admin/keys/{prefix}", json={"monthly_budget_usd": None})
         assert r_clr_key.status_code == 200
         assert r_clr_key.json()["monthly_budget_usd"] is None

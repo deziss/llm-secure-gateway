@@ -247,6 +247,10 @@ export function trackChanges(rows: BoardRow[], now = Date.now()): Map<string, nu
     else if (prev.word !== r.word) seen[r.key] = { word: r.word, at: now };
     out.set(r.key, seen[r.key]?.at ?? null);
   }
-  sessionStorage.setItem(KEY, JSON.stringify(seen));
+  try {
+    sessionStorage.setItem(KEY, JSON.stringify(seen));
+  } catch {
+    /* storage full or blocked: ages still work for this render */
+  }
   return out;
 }

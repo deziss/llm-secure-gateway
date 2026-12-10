@@ -23,7 +23,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 
 from ..models import APIKey
 from ..webhooks import notify_key_rotation_due
@@ -60,10 +60,21 @@ async def run_rotation_sweep(session) -> int:
                 continue
             if (now - key.created_at) < timedelta(days=interval):
                 continue
-            if key.rotation_notified_at and (now - key.rotation_notified_at) < timedelta(days=1):
+            # Claim the daily reminder atomically so a second replica running
+            # the sweep at the same moment cannot notify the owner twice.
+            claim = await session.execute(
+                update(APIKey)
+                .where(APIKey.key_hash == key.key_hash)
+                .where(or_(
+                    APIKey.rotation_notified_at.is_(None),
+                    APIKey.rotation_notified_at < now - timedelta(days=1),
+                ))
+                .values(rotation_notified_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            if claim.rowcount != 1:
                 continue
             await notify_key_rotation_due(key.prefix, key.owner_id, interval)
-            key.rotation_notified_at = now
             due += 1
         except Exception:
             logger.exception("rotation sweep: failed for key %s", key.prefix[:12])
@@ -76,17 +87,30 @@ async def run_rotation_sweep(session) -> int:
     return due
 
 
+async def _is_sweep_leader() -> bool:
+    """Only the cluster leader runs the sweep (see observability/leader.py)."""
+    from ..observability import leader
+
+    return bool(await leader.try_acquire_leader())
+
+
 async def rotation_loop() -> None:
-    """Periodic API key rotation-due sweep (started from the app lifespan)."""
+    """Periodic API key rotation-due sweep (started from the app lifespan).
+
+    Runs on the leader replica only; followers keep the loop alive and skip.
+    """
     logger.info("key rotation sweep started (interval=%ss)", _SWEEP_INTERVAL_SECONDS)
     # Small startup delay so migrations/connection pools settle first.
     await asyncio.sleep(30)
     while True:
         try:
-            from ..database import get_session_context
+            if await _is_sweep_leader():
+                from ..database import get_session_context
 
-            async with get_session_context() as session:
-                await run_rotation_sweep(session)
+                async with get_session_context() as session:
+                    await run_rotation_sweep(session)
+            else:
+                logger.debug("rotation: not leader, skipping sweep")
         except asyncio.CancelledError:
             raise
         except Exception:

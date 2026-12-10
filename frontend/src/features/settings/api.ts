@@ -66,7 +66,7 @@ export const licenseQuery = queryOptions({
 
 export const invitesQuery = queryOptions({
   queryKey: settingsKeys.invites,
-  queryFn: () => api<Invite[]>("/invites?limit=200"),
+  queryFn: () => api<Invite[]>("/admin/invites?limit=200"),
 });
 
 export const botsQuery = queryOptions({

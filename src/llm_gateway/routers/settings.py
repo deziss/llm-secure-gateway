@@ -91,6 +91,17 @@ async def update_setting(
         session.add(setting)
     await session.commit()
     await session.refresh(setting)
+    # Other replicas hold their own copies of these caches; tell them too.
+    from .. import cache_bus
+    from ..services.config_service import _settings_cache
+
+    _settings_cache.invalidate(key)
+    cache_bus.publish_invalidation("config.settings", key)
+    if key == "SCOPE_RULES":
+        from ..policy import _rules_cache
+
+        _rules_cache.clear()
+        cache_bus.publish_invalidation("policy.rules", None)
     return setting
 
 @router.get("/license/status")

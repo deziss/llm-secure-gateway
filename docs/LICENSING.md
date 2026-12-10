@@ -93,7 +93,16 @@ Activate from **Settings > License & Subscription > Upgrade plan**: the key is v
 strictly (no lease fallback) and, on success, saved to `SystemSettings` so it survives restarts;
 what a failure does to the live tier is covered in *Upgrade failures and replace-seat*. The seat is
 pinned to the fingerprint described in the next section, shown in the dialog as *Hardware
-fingerprint for activation*. On shutdown the gateway calls `deactivate` to release the seat.
+fingerprint for activation*. On shutdown a single-replica gateway (`GATEWAY_REPLICAS=1`, the default in the code) calls `deactivate` to release the seat.
+
+### Several gateway replicas (2.2.0)
+
+All replicas of one deployment present the same hardware ID, so they share one seat:
+
+- A replica that loses the first-boot race to persist `LICENCIA_HARDWARE_ID` in `SystemSettings` adopts the stored value instead of failing.
+- With `GATEWAY_REPLICAS > 1`, shutdown does **not** call `deactivate`. Otherwise a rolling restart of one replica would release the seat for all of them. The log line `Licencia seat kept on shutdown` confirms this. Release the seat from **Settings › License** when you decommission the deployment, or replace it with a reactivation.
+- Set `LICENCIA_HARDWARE_ID` explicitly in the environment for multi-replica deployments, so the seat identity does not depend on which database row was written first.
+- The production compose file sets `GATEWAY_REPLICAS=2` by default.
 
 ## Hardware fingerprint
 

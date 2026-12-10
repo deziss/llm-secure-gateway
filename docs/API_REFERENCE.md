@@ -468,9 +468,10 @@ Create or manually override token pricing for a model.
   "description": "Standard production tier"
 }
 ```
+When a row for the same model and provider exists, `cached_input_cost_per_1m` and `description` keep their stored values if left out of the body; send `null` to clear them.
 
 ### `PUT /admin/pricing/{id}`
-Update token rates for an existing model pricing entry.
+Update token rates for an existing model pricing entry. Only the fields sent are changed; `null` clears `cached_input_cost_per_1m` or `description`.
 
 ### `DELETE /admin/pricing/{id}`
 Delete a custom model pricing rule.
@@ -867,3 +868,9 @@ X-CSRF-Token: <value of csrf_token cookie>
 ```
 
 API key and Bearer token authenticated requests are exempt from CSRF validation.
+
+## Notes added in 2.2.0
+
+- `PATCH /admin/keys/{prefix}`: changing `monthly_budget_usd`, `rate_limit_rpm`, `rate_limit_tpm` or `max_concurrency` requires an admin or manager; a key's owner gets `403`. Resending unchanged values is allowed.
+- `PATCH /admin/projects/{id}` (alias `/admin/owners/{id}`): the same rule applies to `max_keys`, `monthly_budget_usd`, `block_endpoints` and `is_active`.
+- `POST /admin/observability/port-access/explain` with `{"key": "<api key>"}` returns `{"key_hash": ...}` (manager+). The `GET ...?key=` form still works but is deprecated, because the key ends up in URLs and access logs.

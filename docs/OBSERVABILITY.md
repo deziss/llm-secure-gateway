@@ -123,9 +123,9 @@ engine's own counters (vLLM and vLLM routers; llama.cpp/Ollama explain they publ
 | `OBS_PROMETHEUS` | `true` | Serves `/metrics`. `false` makes it return 404. Independent of `ENABLE_TELEMETRY`. |
 | `OBS_METRICS_INTERVAL_S` | `60` | How often OTLP sinks export metrics (minimum 1 s). |
 | `OBS_FORCE_STREAM_USAGE` | `false` | For vLLM and llama.cpp streams, adds `stream_options.include_usage` so exact token counts arrive. It adds one extra `choices: []` chunk the client did not ask for, which is why it is opt-in. |
-| `REDIS_URL` | empty | With several gateway replicas, the admin page merges live stats from all of them (scope `cluster`), and `obs:leader` elects a single scraper/alert/rollup leader. Without it the scope is `replica`. |
+| `REDIS_URL` | empty | With several gateway replicas, the admin page merges live stats from all of them (scope `cluster`), and `obs:leader` elects a single scraper/alert/rollup leader (the holder must also hold the Postgres advisory lock). Pushed GPU/node snapshots are shared through `obs:push_host:<name>` / `obs:push_node:<name>` (60 s TTL). Without it the scope is `replica`. See [SCALING.md](SCALING.md). |
 | `GPU_AGENT_TOKEN` | empty | Legacy shared bearer token the gateway sends to pull-mode GPU agents (set the same value on the agent host). Push hosts use per-host tokens generated in **System › Data sources**. |
-| `OBS_RETENTION_1M_DAYS` | `7` | Retention in days for 1-minute model rollups (`model_telemetry_rollups`). Must exceed 1h rollup lag (`>= 1`). |
+| `OBS_RETENTION_1M_DAYS` | `7` | Retention in days for 1-minute model rollups (`model_telemetry_rollups`). Must exceed 1h rollup lag (`>= 1`). `0` keeps the data forever (2.2.0; before, `0` crashed the retention loop). The same applies to every `OBS_RETENTION_*` value below. |
 | `OBS_RETENTION_1H_DAYS` | `90` | Retention in days for 1-hour model/GPU/node rollups (`model_telemetry_1h`, `gpu_metrics_1h`, `node_metrics_1h`). Must exceed 1d rollup lag (`>= 2`). |
 | `OBS_RETENTION_1D_DAYS` | `400` | Retention in days for 1-day model rollups (`model_telemetry_1d`). |
 | `OBS_RETENTION_GPU_1M_DAYS` | `3` | Retention in days for 1-minute hardware rollups (`gpu_metrics_1m`, `node_metrics_1m`). |
@@ -135,7 +135,7 @@ engine's own counters (vLLM and vLLM routers; llama.cpp/Ollama explain they publ
 | `GPU_AGENT_PUSH_TOKEN` | empty | *(Agent 2.1.0+)* Per-host Bearer token minted in **System › Data sources** for push authentication. |
 | `GPU_AGENT_PUSH_INTERVAL` | `5.0` | *(Agent 2.1.0+)* Seconds between gzipped batch pushes. |
 | `GPU_AGENT_PUSH_BATCH_MAX` | `30` | *(Agent 2.1.0+)* Maximum samples included per push POST (payload limit 256 KB compressed). |
-| `GPU_AGENT_SPOOL_DIR` | system temp | *(Agent 2.1.0+)* On-disk FIFO spool directory used during gateway outages. |
+| `GPU_AGENT_SPOOL_DIR` | `llm-gpu-agent-spool-<uid>` in the system temp dir | *(Agent 2.1.0+; per-user default and `0700` / `0600` modes since 2.2.0)* On-disk FIFO spool directory used during gateway outages. A symlinked or foreign directory is refused and a private one is used instead. |
 | `GPU_AGENT_SPOOL_MAX_BYTES` | `10485760` | *(Agent 2.1.0+)* Maximum on-disk spool size (10 MB) before oldest batches are evicted. |
 
 Sink variables are listed per tool below. Each preset reads only its own variables, and a
@@ -217,9 +217,9 @@ Observability is split into the **Observe** group (manager+; Alerts requires adm
 
 Every percentage appears with its absolute value. A missing value is shown as `—`.
 
-The scope badge says `replica` or `cluster`. With `REDIS_URL` set, `cluster` means the numbers are merged across replicas and a single elected leader handles target scraping, alert evaluation, and rollup aggregation.
+The scope badge says `replica` or `cluster`. With `REDIS_URL` set, `cluster` means the numbers are merged across replicas and a single elected leader handles target scraping, alert evaluation, and the 1 h / 1 d rollups. Since 2.2.0 every replica does its own work on data it received: it flushes its own GPU and node 1-minute aggregates (the upserts merge weighted averages), flushes its own model counters, and overlays pushed GPU/node snapshots read from Redis (`obs:push_host:*`, `obs:push_node:*`, 60 s TTL). A replica that sees shared Redis state change advances its live stream. Without Redis the leader is elected by the Postgres advisory lock alone. Multi-replica layout and verification: [SCALING.md](SCALING.md).
 
-Live updates use `LiveHub` topic-filtered SSE streams (`/admin/observability/stream?topics=...`) emitting incremental `patch` frames plus periodic 30 s `snapshot` frames and `Last-Event-ID` resync (15 s heartbeats). The frontend buffers updates via `requestAnimationFrame` with structural sharing and falls back to 5 s polling if SSE disconnects. Each page displays `"Updated Ns ago"`, turning amber when stale (`> 3×` interval).
+Live updates use `LiveHub` topic-filtered SSE streams (`/admin/observability/stream?topics=...`) emitting incremental `patch` frames plus periodic 30 s `snapshot` frames and `Last-Event-ID` resync (15 s heartbeats). Since 2.2.0 each SSE event `id:` is `<epoch>.<rev>`, where `epoch` is random per process. A `Last-Event-ID` from another process (after a restart or a reconnect to another replica) does not match and gets a full snapshot, not a patch against the wrong base. The frontend buffers updates via `requestAnimationFrame` with structural sharing and falls back to 5 s polling if SSE disconnects. Each page displays `"Updated Ns ago"`, turning amber when stale (`> 3×` interval).
 
 **Observe › Models** and the model drill-down also carry a `1s` range (v2.1.0): it hits `history?timeframe=1s`, redraws the 60 per-second buckets, and re-polls every second while it is selected. It is the only range that polls; the others refetch on navigation. The dashboard's **Refresh** selector minuses the same idea one level up — `Off / 10s / 30s / 1m / 5m / 15m` with `10s` as the default, and every non-off cadence held to the 10 s server-side floor documented in [API_REFERENCE.md](API_REFERENCE.md#dashboard-data-endpoints).
 

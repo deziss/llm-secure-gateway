@@ -28,13 +28,13 @@ def _sample_doc(idx: int) -> dict:
 
 
 def test_version_is_1_3_0():
-    assert llm_gpu_agent.__version__ == "2.1.3"
+    assert llm_gpu_agent.__version__ == "2.2.0"
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert 'version = "2.1.3"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "2.2.0"' in pyproject.read_text(encoding="utf-8")
 
 
 def test_agent_state_queues_samples_with_monotonic_seq():
-    state = app.AgentState("pull-tok", "gpu-node-1")
+    state = app.AgentState("pull-tok", "gpu-node-1", seq_start=0)
     for i in range(1, 5):
         state.set(_sample_doc(i))
 
@@ -49,7 +49,7 @@ def test_agent_state_queues_samples_with_monotonic_seq():
 
 
 def test_push_payload_format_gzip_headers_and_ack(tmp_path):
-    state = app.AgentState("pull-tok", "gpu-node-1")
+    state = app.AgentState("pull-tok", "gpu-node-1", seq_start=0)
     state.set(_sample_doc(1))
     state.set(_sample_doc(2))
 
@@ -77,11 +77,11 @@ def test_push_payload_format_gzip_headers_and_ack(tmp_path):
     assert headers["Content-Encoding"] == "gzip"
     assert headers["Content-Type"] == "application/json"
     assert headers["Authorization"] == "Bearer push-secret-token"
-    assert headers["X-Agent-Version"] == "2.1.3"
+    assert headers["X-Agent-Version"] == "2.2.0"
 
     payload = json.loads(gzip.decompress(raw_body).decode("utf-8"))
     assert payload["host"] == "gpu-node-1"
-    assert payload["agent_version"] == "2.1.3"
+    assert payload["agent_version"] == "2.2.0"
     assert payload["seq"] == 2
     assert isinstance(payload["sent_at"], str) and payload["sent_at"]
     assert [s["seq"] for s in payload["samples"]] == [1, 2]
@@ -91,7 +91,7 @@ def test_push_payload_format_gzip_headers_and_ack(tmp_path):
 
 
 def test_push_batches_max_30_samples(tmp_path):
-    state = app.AgentState("pull-tok", "gpu-node-1", max_queue=200)
+    state = app.AgentState("pull-tok", "gpu-node-1", max_queue=200, seq_start=0)
     for i in range(1, 66):
         state.set(_sample_doc(i))
 
@@ -119,7 +119,7 @@ def test_push_batches_max_30_samples(tmp_path):
 
 def test_exponential_backoff_capped_at_60s(tmp_path):
     now = [100.0]
-    state = app.AgentState("pull-tok", "gpu-node-1")
+    state = app.AgentState("pull-tok", "gpu-node-1", seq_start=0)
 
     def failing_sender(url: str, body: bytes, headers: dict[str, str]):
         return 503, b"service unavailable"
@@ -191,7 +191,7 @@ def test_disk_spool_fifo_eviction_never_exceeds_cap(tmp_path):
 
 def test_disk_spool_recovery_drains_oldest_first(tmp_path):
     now = [0.0]
-    state = app.AgentState("pull-tok", "gpu-node-1")
+    state = app.AgentState("pull-tok", "gpu-node-1", seq_start=0)
     mode = {"fail": True}
     received_seqs = []
 
@@ -257,7 +257,7 @@ def test_push_real_http_server_and_permanent_422_drop(tmp_path):
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        state = app.AgentState("pull-tok", "gpu-real")
+        state = app.AgentState("pull-tok", "gpu-real", seq_start=0)
         state.set(_sample_doc(10))
         worker = _PushWorker(
             state,
@@ -285,7 +285,7 @@ def test_push_real_http_server_and_permanent_422_drop(tmp_path):
         assert len(received) == 1
         hdrs, body = received[0]
         assert hdrs.get("Authorization") == "Bearer real-push-tok"
-        assert hdrs.get("X-Agent-Version") == "2.1.3"
+        assert hdrs.get("X-Agent-Version") == "2.2.0"
         assert body["host"] == "gpu-real"
         assert body["seq"] == 1
         assert worker.interval == 7.0
@@ -335,3 +335,42 @@ def test_main_starts_and_stops_push_worker_cleanly(monkeypatch, tmp_path):
     assert rc == 0
     assert started == [("http://127.0.0.1:9999/api/v1/agents/ingest", "push-tok", 3.5, 15)]
     assert stopped == [True]
+
+
+def test_seq_keeps_rising_across_agent_restart(monkeypatch):
+    """A restarted agent must not reuse seqs the gateway already acked (it dedupes seq <= last ack)."""
+    clock = [1_765_000_000_000]
+    monkeypatch.setattr(app, "_seq_seed", lambda: clock[0])
+    first = app.AgentState("pull-tok", "gpu-node-1")
+    for i in range(5):
+        first.set(_sample_doc(i))
+    last_acked = first.drain_samples(10)[-1]["seq"]
+
+    clock[0] += 3_000  # process restart a few seconds later
+    restarted = app.AgentState("pull-tok", "gpu-node-1")
+    restarted.set(_sample_doc(0))
+    assert restarted.drain_samples(1)[0]["seq"] > last_acked
+
+
+def test_spool_dir_and_files_are_private(tmp_path):
+    import os
+    import stat
+    shared = tmp_path / "spool"
+    shared.mkdir(mode=0o777)
+    os.chmod(shared, 0o777)
+    spool = DiskSpool(shared)
+    assert stat.S_IMODE(os.stat(spool.directory).st_mode) == 0o700
+    assert spool.enqueue({"host": "h", "seq": 1, "samples": [{"seq": 1}]})
+    path, _ = spool.peek_oldest()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+def test_spool_refuses_symlinked_dir(tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = tmp_path / "spool"
+    link.symlink_to(target)
+    spool = DiskSpool(link)
+    assert spool.directory != link
+    assert spool.enqueue({"host": "h", "seq": 1, "samples": [{"seq": 1}]})
+    assert list(target.iterdir()) == []

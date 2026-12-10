@@ -1,6 +1,6 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-2.2.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
@@ -278,8 +278,14 @@ curl -X POST http://localhost:6130/v1/chat/completions \
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `REDIS_URL` | — | Redis URL for distributed rate limiting and prompt caching (e.g. `redis://redis:6379/0`) |
+| `REDIS_URL` | — | Redis URL for distributed rate limiting, prompt caching, cross-replica cache invalidation and the leader lease (e.g. `redis://redis:6379/0`). Required for more than one gateway replica |
+| `GATEWAY_REPLICAS` | `1` | Gateway processes sharing one database. Above 1 without `REDIS_URL` logs a warning |
 | `PGBOUNCER_URL` | — | PgBouncer URL for high-concurrency database connection pooling |
+| `DATABASE_READ_URL` | — | Streaming read replica for dashboards, history and lists. Falls back to the primary when the replica is down or lagging |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `10` / `20` | Connections per engine per replica. Keep `replicas × (pool + overflow)` below Postgres `max_connections` |
+| `DATABASE_URL` (multi-host) | — | `?host=a:5432&host=b:5432` for HA failover; the gateway connects to the writable host |
+
+All scaling variables and topologies: **[docs/SCALING.md](docs/SCALING.md)**.
 | `ENABLE_MODEL_FEDERATION`| `true` | Periodically discovers and registers models across all active backends |
 | `FEDERATION_POLL_INTERVAL`| `300` | Model discovery polling interval in seconds |
 | `ENABLE_TELEMETRY` | `false` | Master on/off switch for all OpenTelemetry / Phoenix **export**. Off by default — no exporter is created, so an unreachable collector cannot produce retry spam |
@@ -362,6 +368,12 @@ warning is expected and only goes away with HTTPS.
 
 ---
 
+## Scaling
+
+One gateway with one Postgres database needs no extra configuration. To run two or more gateway replicas, add Redis (`REDIS_URL`, `--profile redis`); for read-heavy dashboards add the optional streaming replica (`--profile replica`, `DATABASE_READ_URL`); for database failover list several hosts in `DATABASE_URL`. The guide covers topologies, pool sizing, the replica setup on an existing volume, failover limits and how to verify each piece: **[docs/SCALING.md](docs/SCALING.md)**.
+
+---
+
 ## Observability
 
 The gateway measures each model's traffic (RPS, queue, tok/s, time to first token), the model servers and GPUs behind it, and its own process health. The numbers show on the **Observability** page in the admin UI (admins and managers), at `/metrics` for Prometheus, and over OTLP to the tool you choose.
@@ -404,6 +416,7 @@ The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUI
 | [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Complete reference for all REST endpoints, request bodies, and responses |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | In-depth architectural designs, sequence diagrams, and security models |
 | [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) | Observability: admin page, `/metrics`, GPU agent, export presets and metric reference |
+| [docs/SCALING.md](docs/SCALING.md) | Scaling: gateway replicas + Redis, PgBouncer, streaming read replica, HA failover, pool sizing, verification |
 | [docs/WINDOWS.md](docs/WINDOWS.md) | Windows Server & Windows 11: install the agent as a service, run the gateway natively, what works and what degrades |
 | [docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md) | Request size limits: `413` handling, nginx `client_max_body_size`, opt-in context recovery |
 | [docs/LICENSING.md](docs/LICENSING.md) | Licencia feature gating: gated capabilities, what is never gated, keys, offline lease |

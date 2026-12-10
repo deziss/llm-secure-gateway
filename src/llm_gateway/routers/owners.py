@@ -134,6 +134,14 @@ async def update_api_key(
             raise HTTPException(status_code=403, detail="Not authorized")
 
     updates = update.model_dump(exclude_unset=True)
+    changed = {f for f, v in updates.items() if v != getattr(key, f, None)}
+    if changed and not is_admin_or_manager(user):
+        # Budgets and rate limits are guard-rails set by admins/managers;
+        # a key's owner must not be able to lift them on their own key.
+        raise HTTPException(
+            status_code=403,
+            detail="Only admins or managers can change key budgets and rate limits",
+        )
     for field in ("monthly_budget_usd", "rate_limit_rpm", "rate_limit_tpm", "max_concurrency"):
         if field in updates:
             setattr(key, field, updates[field])
@@ -142,6 +150,8 @@ async def update_api_key(
     await session.commit()
     await session.refresh(key)
     _key_cache.invalidate(key.key_hash)
+    from .. import cache_bus
+    cache_bus.publish_invalidation("auth.key", key.key_hash)
     return key
 
 
@@ -253,6 +263,10 @@ class ProviderKeyRequest(BaseModel):
     provider: str
     key: str
 
+# Quota/guard-rail fields a project owner may not change on their own project.
+_ADMIN_ONLY_OWNER_FIELDS = frozenset({"max_keys", "monthly_budget_usd", "block_endpoints", "is_active"})
+
+
 class OwnerUpdate(BaseModel):
     name: Optional[str] = None
     email: Optional[str] = None
@@ -323,13 +337,23 @@ async def update_owner(
     session: AsyncSession = Depends(get_session),
     user = Depends(require_writer)
 ) -> Owner:
+    updates = update.model_dump(exclude_unset=True)
     if not is_admin_or_manager(user):
         from sqlalchemy import select
         res = await session.execute(select(Owner).where(Owner.id == owner_id))
         owner_obj = res.scalars().first()
         if not owner_obj or owner_obj.user_id != str(user.id):
             raise HTTPException(status_code=403, detail="Not authorized")
-    updates = update.model_dump(exclude_unset=True)
+        # The edit form resends every field; only an actual change is refused.
+        restricted = sorted(
+            f for f in set(updates) & _ADMIN_ONLY_OWNER_FIELDS
+            if updates[f] != getattr(owner_obj, f, None)
+        )
+        if restricted:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Only admins or managers can change: {', '.join(restricted)}",
+            )
     owner = await service.update_owner(session, owner_id, updates)
     if not owner:
         raise HTTPException(status_code=404, detail="Owner not found")

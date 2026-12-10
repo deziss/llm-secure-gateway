@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..database import get_session
+from ..database import get_read_session
 from ..models import AuditLog
 from .admin import require_manager
 
@@ -25,7 +25,7 @@ async def list_audit_events(
     ),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ) -> dict:
     conds = []
@@ -68,7 +68,7 @@ async def list_audit_events(
 
 
 @router.get("/event-types")
-async def audit_event_types(session: AsyncSession = Depends(get_session), user=Depends(require_manager)) -> list[str]:
+async def audit_event_types(session: AsyncSession = Depends(get_read_session), user=Depends(require_manager)) -> list[str]:
     """Distinct event types present, for the filter dropdown."""
     res = await session.execute(select(AuditLog.event_type).distinct().order_by(AuditLog.event_type))
     return [r for (r,) in res.all()]
@@ -77,7 +77,7 @@ async def audit_event_types(session: AsyncSession = Depends(get_session), user=D
 @router.get("/compliance-report")
 async def compliance_report(
     days: int = Query(30, ge=1, le=365, description="Reporting window in days"),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ) -> dict:
     """Tenant compliance summary: denials, governance events and spend per owner.

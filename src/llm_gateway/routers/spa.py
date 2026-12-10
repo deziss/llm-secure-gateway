@@ -232,7 +232,10 @@ async def legacy_app_root(request: Request):
 @router.get("/app/{path:path}", include_in_schema=False)
 async def legacy_app_subpath(path: str, request: Request):
     query = request.url.query
-    clean = path.lstrip("/")
+    # Strip leading "/", "\\" and whitespace/control chars (browsers drop tabs and
+    # newlines in URLs) so "/app//evil.com", "/app/%5Cevil.com" or "/app/%09/evil.com"
+    # cannot become a protocol-relative off-site redirect.
+    clean = path.lstrip("/\\" + "".join(map(chr, range(33))))
     target = f"/{clean}" if clean else "/"
     return RedirectResponse(f"{target}?{query}" if query else target, status_code=302)
 

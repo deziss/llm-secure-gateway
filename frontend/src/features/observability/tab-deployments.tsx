@@ -383,7 +383,8 @@ export function DeploymentsTab({
         />
         {(d.host_models ?? []).length === 0 ? (
           <EmptyState title="No GPU model processes attributed yet">
-            Model replica counts and VRAM usage appear when GPU agents report running inference processes.
+            Model replica counts and VRAM usage appear when GPU agents report running inference
+            processes.
           </EmptyState>
         ) : (
           <DataTable<ObsHostModel>
@@ -392,7 +393,9 @@ export function DeploymentsTab({
             caption="Models and replicas on GPU hosts"
             rows={d.host_models ?? []}
             rowKey={(r) => `${r.host}:${r.engine}:${r.model}:${r.server ?? ""}`}
-            searchText={(r) => `${r.model} ${r.engine} ${r.host} ${r.server ?? ""} ${r.gpus.join(" ")}`}
+            searchText={(r) =>
+              `${r.model} ${r.engine} ${r.host} ${r.server ?? ""} ${r.gpus.join(" ")}`
+            }
             searchLabel="Filter models or hosts"
             columns={[
               {

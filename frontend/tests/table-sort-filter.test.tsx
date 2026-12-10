@@ -378,7 +378,10 @@ describe("Table sorting and filtering", () => {
 
       expect(screen.getByRole("heading", { name: "Models by status" })).toBeInTheDocument();
       expect(screen.getByRole("tab", { name: "Models" })).toHaveAttribute("aria-selected", "true");
-      expect(screen.getByRole("tab", { name: "Servers" })).toHaveAttribute("aria-selected", "false");
+      expect(screen.getByRole("tab", { name: "Servers" })).toHaveAttribute(
+        "aria-selected",
+        "false",
+      );
     });
 
     it("keeps the Models and Servers tabs and falls back to Servers by status when only server rows exist", () => {

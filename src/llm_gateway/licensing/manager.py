@@ -31,7 +31,19 @@ async def _ensure_persisted_hardware_id() -> None:
                 return
             hw_id = generate_hardware_id()
             session.add(SystemSetting(key="LICENCIA_HARDWARE_ID", value=hw_id))
-            await session.commit()
+            try:
+                await session.commit()
+            except Exception:
+                # Another replica persisted its ID first (key is the PK):
+                # adopt that one, so every replica presents a single seat.
+                await session.rollback()
+                result = await session.execute(
+                    select(SystemSetting).where(SystemSetting.key == "LICENCIA_HARDWARE_ID")
+                )
+                setting = result.scalar_one_or_none()
+                if setting is None or not setting.value.strip():
+                    raise
+                hw_id = setting.value.strip()
             set_persisted_hardware_id(hw_id)
             client = get_licencia_client()
             client.state.hardware_id = hw_id
@@ -81,7 +93,19 @@ async def start_licensing() -> None:
         logger.warning("Licencia initial validation error: %s", exc)
 
 async def stop_licensing() -> None:
-    """Deactivate license seat on gateway shutdown."""
+    """Deactivate license seat on gateway shutdown (single-replica deployments only).
+
+    All replicas share one hardware ID, i.e. one seat. Releasing it when one
+    replica stops (a rolling restart) would deactivate the others, so with
+    GATEWAY_REPLICAS > 1 the seat is kept; release it from Settings > License.
+    """
+    try:
+        replicas = int(os.getenv("GATEWAY_REPLICAS", "1").strip() or "1")
+    except ValueError:
+        replicas = 1
+    if replicas > 1:
+        logger.info("Licencia seat kept on shutdown (GATEWAY_REPLICAS=%d share it)", replicas)
+        return
     client = get_licencia_client()
     try:
         await client.deactivate()

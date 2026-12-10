@@ -460,5 +460,8 @@ def _invalidate_settings_cache() -> None:
         from .config_service import _settings_cache
 
         _settings_cache.clear()
+        from .. import cache_bus
+
+        cache_bus.publish_invalidation("config.settings", None)
     except Exception:
         pass  # cache TTL (30 s) is the fallback

@@ -310,6 +310,11 @@ def metrics_text(doc: dict) -> str:
 READY_FACTOR = 5.0  # /readyz goes 503 once the last sample is 5 poll intervals old
 
 
+def _seq_seed() -> int:
+    """Wall-clock milliseconds: a restarted agent starts above any seq it sent before."""
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
 class AgentState:
     """Latest snapshot plus the bookkeeping /readyz needs.
 
@@ -318,13 +323,16 @@ class AgentState:
     interval, which is what the gateway and the container HEALTHCHECK actually care about.
     """
 
-    def __init__(self, token: str, host: str, poll_interval: float = 2.0, max_queue: int = 300) -> None:
+    def __init__(self, token: str, host: str, poll_interval: float = 2.0, max_queue: int = 300,
+                 seq_start: Optional[int] = None) -> None:
         self.token = token
         self.host = host
         self.poll_interval = max(0.1, float(poll_interval))
         self.samples = 0
         self._lock = threading.Lock()
-        self._seq = 0
+        # Seed from wall-clock ms so seq keeps rising across agent restarts:
+        # the gateway drops any batch whose seq is <= the last one it acked.
+        self._seq = _seq_seed() if seq_start is None else int(seq_start)
         self._queue: deque[dict] = deque(maxlen=max(1, int(max_queue)))
         self._doc: dict = {"host": host, "agent_version": __version__, "generated_at": None,
                            "engines": [], "engines_error": None, "gpus": [],

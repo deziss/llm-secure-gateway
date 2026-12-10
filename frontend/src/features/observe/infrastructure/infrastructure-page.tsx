@@ -166,8 +166,8 @@ export function InfrastructurePage() {
               <InfrastructureTab live={data} showAdmin={false} />
               {nodeHistoryHosts.length > 0 && (
                 <div className="grid gap-4 lg:grid-cols-2">
-                  {nodeHistoryHosts.map((h, i) => (
-                    <NodeHistoryPanel key={`${hostLabel(h)}-${i}`} host={h} timeframe={range} />
+                  {nodeHistoryHosts.map((h) => (
+                    <NodeHistoryPanel key={hostLabel(h)} host={h} timeframe={range} />
                   ))}
                 </div>
               )}

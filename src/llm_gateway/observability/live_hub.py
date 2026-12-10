@@ -11,6 +11,7 @@ import asyncio
 import json
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional
 
@@ -185,6 +186,12 @@ class LiveHub:
         heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        # Revisions restart at 0 in every process and differ per replica, so
+        # event ids carry this epoch: a Last-Event-ID minted by another
+        # process (restart, or a reconnect routed to another replica) is not
+        # mistaken for one of ours and gets a full snapshot instead of a
+        # patch against the wrong base.
+        self.epoch = uuid.uuid4().hex[:12]
         self._payload_builder = payload_builder or _default_payload_builder
         self._rev_fn = rev_fn or poller.revision
         self._overrides_fn = overrides_fn or poller.get_overrides
@@ -293,15 +300,20 @@ class LiveHub:
         current = self._overrides_fn()
         return initial if current is None else current
 
-    @staticmethod
-    def _parse_last_event_id(request: Any, last_event_id: Optional[str]) -> Optional[int]:
+    def event_id(self, rev: int) -> str:
+        return f"{self.epoch}.{rev}"
+
+    def _parse_last_event_id(self, request: Any, last_event_id: Optional[str]) -> Optional[int]:
         raw = last_event_id
         if raw is None and hasattr(request, "headers"):
             raw = request.headers.get("last-event-id")
         if raw is None:
             return None
+        epoch, sep, rev = str(raw).strip().rpartition(".")
+        if not sep or epoch != self.epoch:
+            return None
         try:
-            return int(str(raw).strip())
+            return int(rev)
         except (TypeError, ValueError):
             return None
 
@@ -357,9 +369,9 @@ class LiveHub:
                         "generated_at": curr_full.get("generated_at"),
                         "patches": patches,
                     }
-                    yield f"event: patch\nid: {rev}\ndata: {json.dumps(patch_obj, default=str)}\n\n"
+                    yield f"event: patch\nid: {self.event_id(rev)}\ndata: {json.dumps(patch_obj, default=str)}\n\n"
         else:
-            yield f"event: snapshot\nid: {sent_rev}\ndata: {curr_json}\n\n"
+            yield f"event: snapshot\nid: {self.event_id(sent_rev)}\ndata: {curr_json}\n\n"
 
         last_sent_rev = sent_rev
         prev_full: dict[str, Any] = curr_full
@@ -380,7 +392,7 @@ class LiveHub:
 
             if now >= next_snapshot_at:
                 curr_full, _, curr_json = await self._get_full_and_slice(rev, eff_ov, active_topics)
-                yield f"event: snapshot\nid: {rev}\ndata: {curr_json}\n\n"
+                yield f"event: snapshot\nid: {self.event_id(rev)}\ndata: {curr_json}\n\n"
                 last_sent_rev = rev
                 prev_full = curr_full
                 next_snapshot_at = now + self.full_snapshot_interval_s
@@ -394,7 +406,7 @@ class LiveHub:
                         "generated_at": curr_full.get("generated_at"),
                         "patches": patches,
                     }
-                    yield f"event: patch\nid: {rev}\ndata: {json.dumps(patch_obj, default=str)}\n\n"
+                    yield f"event: patch\nid: {self.event_id(rev)}\ndata: {json.dumps(patch_obj, default=str)}\n\n"
                     next_ping_at = now + self.heartbeat_interval_s
                 last_sent_rev = rev
                 prev_full = curr_full

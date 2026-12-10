@@ -3,6 +3,11 @@
 #   docker compose pull && docker compose up -d --wait --wait-timeout 300
 # Pin a release with GATEWAY_TAG=1.2.0 (default: latest).
 #
+# Single gateway. Database scaling settings (DATABASE_READ_URL, DB_POOL_SIZE,
+# multi-host DATABASE_URL, PGBOUNCER_URL) are read from .env; for several
+# gateway replicas, a read replica or PgBouncer see docs/SCALING.md and
+# docker-compose.prod.yml.
+#
 # `--wait` blocks until every long-running service reports healthy, so a bad
 # release is caught by the deploy command instead of by users. `up` alone would
 # return as soon as containers started.

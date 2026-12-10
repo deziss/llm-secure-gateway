@@ -491,7 +491,7 @@ async def test_stream_events_retry_snapshot_patch_heartbeat_and_periodic_snapsho
     # 2. initial snapshot
     f1 = _parse_sse_frame(await anext(gen))
     assert f1["event"] == "snapshot"
-    assert f1["id"] == "1"
+    assert f1["id"] == hub.event_id(1)
     snap_data = json.loads(f1["data"])
     assert "gpus" in snap_data and "models" not in snap_data
 
@@ -500,7 +500,7 @@ async def test_stream_events_retry_snapshot_patch_heartbeat_and_periodic_snapsho
     now_box[0] = 1.0
     f2 = _parse_sse_frame(await anext(gen))
     assert f2["event"] == "patch"
-    assert f2["id"] == "2"
+    assert f2["id"] == hub.event_id(2)
     patch_data = json.loads(f2["data"])
     assert patch_data["rev"] == 2
     assert patch_data["patches"]["gpus"]["upsert"][0]["gpus"][0]["util_pct"] == 40.0
@@ -514,7 +514,7 @@ async def test_stream_events_retry_snapshot_patch_heartbeat_and_periodic_snapsho
     now_box[0] = 31.0
     f4 = _parse_sse_frame(await anext(gen))
     assert f4["event"] == "snapshot"
-    assert f4["id"] == "2"
+    assert f4["id"] == hub.event_id(2)
 
     await gen.aclose()
 
@@ -540,12 +540,12 @@ async def test_stream_events_last_event_id_recovery_and_eviction_gap():
         await hub.get_payload(r, {})
 
     # Reconnect with Last-Event-ID=3 (still in history ring) -> receives patch, not full snapshot
-    req_recent = FakeStreamRequest(disconnect_after=1, headers={"last-event-id": "3"})
+    req_recent = FakeStreamRequest(disconnect_after=1, headers={"last-event-id": hub.event_id(3)})
     frames_recent = [f async for f in hub.stream_events(req_recent, overrides={}, topics=("gpus",))]
     assert frames_recent[0].startswith("retry: 2000\n")
     parsed_recent = _parse_sse_frame(frames_recent[1])
     assert parsed_recent["event"] == "patch"
-    assert parsed_recent["id"] == "5"
+    assert parsed_recent["id"] == hub.event_id(5)
     assert json.loads(parsed_recent["data"])["patches"]["gpus"]["upsert"][0]["gpus"][0]["util_pct"] == 5.0
 
     # Push 35 more revisions so rev=3 is evicted from the 32-item history ring
@@ -557,11 +557,11 @@ async def test_stream_events_last_event_id_recovery_and_eviction_gap():
     assert len(hub._history) == 32
 
     # Reconnect with evicted Last-Event-ID=3 -> falls back to full snapshot!
-    req_gap = FakeStreamRequest(disconnect_after=1, headers={"last-event-id": "3"})
+    req_gap = FakeStreamRequest(disconnect_after=1, headers={"last-event-id": hub.event_id(3)})
     frames_gap = [f async for f in hub.stream_events(req_gap, overrides={}, topics=("gpus",))]
     parsed_gap = _parse_sse_frame(frames_gap[1])
     assert parsed_gap["event"] == "snapshot"
-    assert parsed_gap["id"] == "40"
+    assert parsed_gap["id"] == hub.event_id(40)
 
 
 def test_get_live_hub_singleton():
@@ -600,6 +600,16 @@ async def test_stream_events_serves_cached_snapshot_immediately():
     assert ": connected\n" in f0
     f1 = _parse_sse_frame(await anext(gen))
     assert f1["event"] == "snapshot"
-    assert f1["id"] == "1"
+    assert f1["id"] == hub.event_id(1)
     assert build_calls == 1
     await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_last_event_id_from_another_process_gets_snapshot():
+    """A rev minted by another replica/process must never be patched against our history."""
+    hub = live_hub.LiveHub(payload_builder=lambda *_a, **_k: {"gpus": []}, rev_fn=lambda: 3)
+    other = live_hub.LiveHub(payload_builder=lambda *_a, **_k: {"gpus": []}, rev_fn=lambda: 3)
+    assert hub._parse_last_event_id(None, hub.event_id(3)) == 3
+    assert hub._parse_last_event_id(None, other.event_id(3)) is None
+    assert hub._parse_last_event_id(None, "3") is None

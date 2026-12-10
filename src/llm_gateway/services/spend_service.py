@@ -7,7 +7,7 @@ enforces monthly budget caps per Owner and per API key.
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import func, select, extract
@@ -386,16 +386,23 @@ async def list_model_pricing(session: AsyncSession) -> list[ModelPricing]:
     return rows
 
 
+_UNSET: Any = object()
+
+
 async def upsert_model_pricing(
     session: AsyncSession,
     model: str,
     provider: str,
     input_cost_per_1m: float,
     output_cost_per_1m: float,
-    cached_input_cost_per_1m: Optional[float] = None,
-    description: Optional[str] = None,
+    cached_input_cost_per_1m: Optional[float] = _UNSET,
+    description: Optional[str] = _UNSET,
 ) -> ModelPricing:
-    """Create or manually override pricing for a model."""
+    """Create or manually override pricing for a model.
+
+    ``cached_input_cost_per_1m`` and ``description`` left as ``_UNSET`` keep the
+    existing row's value; an explicit ``None`` clears it.
+    """
     m_clean = model.strip()
     p_clean = (provider or "*").strip().lower()
 
@@ -411,8 +418,10 @@ async def upsert_model_pricing(
     if existing:
         existing.input_cost_per_1m = float(input_cost_per_1m)
         existing.output_cost_per_1m = float(output_cost_per_1m)
-        existing.cached_input_cost_per_1m = float(cached_input_cost_per_1m) if cached_input_cost_per_1m is not None else None
-        existing.description = description
+        if cached_input_cost_per_1m is not _UNSET:
+            existing.cached_input_cost_per_1m = float(cached_input_cost_per_1m) if cached_input_cost_per_1m is not None else None
+        if description is not _UNSET:
+            existing.description = description
         existing.source = "manual"
         existing.updated_at = now
         session.add(existing)
@@ -420,6 +429,10 @@ async def upsert_model_pricing(
         await session.refresh(existing)
         return existing
 
+    if cached_input_cost_per_1m is _UNSET:
+        cached_input_cost_per_1m = None
+    if description is _UNSET:
+        description = None
     new_rule = ModelPricing(
         model=m_clean,
         provider=p_clean,

@@ -131,6 +131,7 @@ class _Pdf:
 
     # -- primitives --------------------------------------------------------
     def _text(self, x: float, y: float, s: str, font: str, size: float) -> None:
+        s = sanitize(s)
         if not s:
             return
         self._ops += (

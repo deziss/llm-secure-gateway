@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from ..database import get_session
+from ..database import get_session, get_read_session
 from ..models import ModelPricing
 from ..services.spend_service import (
     get_spend_summary,
@@ -43,7 +43,7 @@ class SyncCatalogRequest(BaseModel):
 
 @router.get("/spend/summary")
 async def spend_summary(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ) -> list:
     """Monthly spend summary grouped by owner."""
@@ -52,7 +52,7 @@ async def spend_summary(
 
 @router.get("/spend/by-model")
 async def spend_by_model(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_read_session),
     user=Depends(require_manager),
 ) -> list:
     """Monthly spend summary grouped by model."""
@@ -78,14 +78,19 @@ async def create_or_override_pricing(
     user=Depends(require_manager),
 ) -> ModelPricing:
     """Add or manually override token rate (USD per 1,000,000 tokens) for a model."""
+    # Optional fields the client omitted keep an existing row's value.
+    optional = {
+        f: getattr(req, f)
+        for f in ("cached_input_cost_per_1m", "description")
+        if f in req.model_fields_set
+    }
     rule = await upsert_model_pricing(
         session=session,
         model=req.model,
         provider=req.provider,
         input_cost_per_1m=req.input_cost_per_1m,
         output_cost_per_1m=req.output_cost_per_1m,
-        cached_input_cost_per_1m=req.cached_input_cost_per_1m,
-        description=req.description,
+        **optional,
     )
     return rule
 

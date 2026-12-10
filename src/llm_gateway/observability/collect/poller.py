@@ -49,6 +49,11 @@ READ_TIMEOUT_S = 3.5
 LIVE_KEY_PREFIX = "obs:live:"
 LIVE_TTL_S = 10
 TARGETS_KEY = "obs:cluster:targets"
+# Pushed agent snapshots, written by whichever replica received the push
+# (observability/ingest.py) and read by every replica for the live view.
+PUSH_HOST_KEY_PREFIX = "obs:push_host:"
+PUSH_NODE_KEY_PREFIX = "obs:push_node:"
+PUSH_HOST_TTL_S = 60
 ROLLUP_INTERVAL_S = 300.0
 
 # Module-level state. Tests may monkeypatch _clock and the _read_config / _publish hooks.
@@ -62,6 +67,7 @@ _overrides: dict[str, list[str]] | None = None   # None until the first config r
 _redis: Any = None
 _gpu_targets: list[dict] = []           # GPU host rows used by the fast GPU tick
 _revision = 0                           # bumped whenever live data actually changed
+_remote_sig: int | None = None          # fingerprint of shared Redis state last seen
 
 
 def _interval() -> float:
@@ -596,7 +602,7 @@ async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
 
 
 async def flush_hardware_rollups(session: AsyncSession | None = None) -> int:
-    """Flush pending 1-minute GPU and node metric rollups (leader-only)."""
+    """Flush this replica's pending 1-minute GPU and node metric rollups."""
     from ..store import get_hardware_stats
     from ...services.telemetry_rollup import flush_gpu_1m_batch, flush_node_1m_batch
 
@@ -754,6 +760,90 @@ async def read_replica_payloads() -> dict[str, dict] | None:
         return None
 
 
+async def _read_push_raw(client: Any) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {"host": {}, "node": {}}
+    for kind, prefix in (("host", PUSH_HOST_KEY_PREFIX), ("node", PUSH_NODE_KEY_PREFIX)):
+        keys = [k async for k in client.scan_iter(match=f"{prefix}*", count=200)]
+        if not keys:
+            continue
+        values = await client.mget(keys)
+        for key, raw in zip(keys, values):
+            if raw:
+                out[kind][key[len(prefix):]] = raw
+    return out
+
+
+async def read_push_states() -> tuple[dict[str, dict], dict[str, dict]] | None:
+    """({gpu host: state}, {node: state}) pushed to any replica, or None without Redis."""
+    client = await _get_redis()
+    if client is None:
+        return None
+    try:
+        raw = await asyncio.wait_for(_read_push_raw(client), timeout=2.0)
+    except Exception as e:
+        logger.debug("observability: push state read from Redis failed: %s", e)
+        return None
+    parsed: list[dict[str, dict]] = []
+    for kind in ("host", "node"):
+        states: dict[str, dict] = {}
+        for name, value in raw[kind].items():
+            try:
+                data = json.loads(value)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                states[name] = data
+        parsed.append(states)
+    return parsed[0], parsed[1]
+
+
+async def forget_push_state(name: str, kind: str = "host") -> None:
+    """Drop a deleted host's pushed snapshot so no replica re-adds it from Redis."""
+    client = await _get_redis()
+    if client is None:
+        return
+    prefix = PUSH_NODE_KEY_PREFIX if kind == "node" else PUSH_HOST_KEY_PREFIX
+    try:
+        await asyncio.wait_for(client.delete(f"{prefix}{name}"), timeout=2.0)
+    except Exception as e:
+        logger.debug("observability: could not drop pushed state for %s: %s", name, e)
+
+
+async def sync_remote_revision() -> bool:
+    """Bump ``_revision`` when shared Redis state changed (leader targets, pushes).
+
+    The SSE stream only rebuilds when the revision moves. Without this, a
+    replica's browsers would see the leader's scrapes and pushes received by
+    other replicas only at the periodic full snapshot.
+    """
+    global _remote_sig, _revision
+    client = await _get_redis()
+    if client is None:
+        return False
+    try:
+        async def _read() -> tuple[Any, dict[str, dict[str, str]]]:
+            return await client.get(TARGETS_KEY), await _read_push_raw(client)
+
+        targets_raw, push_raw = await asyncio.wait_for(_read(), timeout=2.0)
+    except Exception as e:
+        logger.debug("observability: remote revision sync skipped: %s", e)
+        return False
+    from .. import leader
+
+    sig = hash((
+        # The leader wrote TARGETS_KEY itself (and already bumped the revision
+        # when it scraped); counting its own publish would rebuild every tick.
+        None if leader.is_leader() else targets_raw,
+        tuple(sorted(push_raw["host"].items())),
+        tuple(sorted(push_raw["node"].items())),
+    ))
+    if sig == _remote_sig:
+        return False
+    _remote_sig = sig
+    _revision += 1
+    return True
+
+
 # --------------------------------------------------------------------------- #
 # Loop
 # --------------------------------------------------------------------------- #
@@ -767,8 +857,10 @@ def _advance(prev_due: float, step: float, now: float) -> float:
 async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     """Heavy bookkeeping that only needs to run once per model-server tick.
 
-    All replicas publish their local LiveStats, flush 1m request counters, and
-    flush agent records. Only the cluster leader flushes hardware rollups,
+    All replicas publish their local LiveStats, flush 1m request counters,
+    agent records and hardware rollups (pushes land on any replica; the 1m
+    GPU/node upserts merge weighted averages, so concurrent writers are safe),
+    and watch shared Redis state for changes. Only the cluster leader
     publishes scraped target snapshots, evaluates alerts, and runs 1h/1d rollups.
     """
     global _last_rollup, _last_rollup_flush_warn
@@ -803,16 +895,24 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     except Exception as e:
         logger.warning("observability: agent flush skipped: %s", e)
 
-    is_ldr = await leader.try_acquire_leader()
-    if not is_ldr:
-        return
-
     try:
         await flush_hardware_rollups()
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        logger.debug("observability: hardware rollup flush skipped: %s", e)
+        # Retried next tick (at-least-once), but a persistent failure leaves
+        # GPU/node history empty: surface it like the telemetry flush does.
+        logger.warning("observability: hardware rollup flush failed (retried next tick): %s", e)
+    try:
+        await sync_remote_revision()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("observability: remote revision sync failed: %s", e)
+
+    is_ldr = await leader.try_acquire_leader()
+    if not is_ldr:
+        return
 
     try:
         await publish_targets()

@@ -100,6 +100,41 @@ async def flush_all_buffers() -> None:
             log.warning("%s shutdown flush skipped: %s", name, exc)
 
 
+def gateway_replica_count() -> int:
+    """Deployed replica count from GATEWAY_REPLICAS (default 1, minimum 1)."""
+    raw = os.getenv("GATEWAY_REPLICAS", "1").strip() or "1"
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "GATEWAY_REPLICAS=%r is not an integer; assuming 1 replica", raw
+        )
+        return 1
+
+
+def check_replica_topology() -> str | None:
+    """Warn when several replicas run without Redis. Returns the warning text, or None.
+
+    Without Redis, rate limits, concurrency caps, spend holds and cross-replica
+    cache invalidation are per process. The observability/retention/rotation
+    leader lease uses a Postgres advisory lock, which is cluster-wide, so it
+    still allows only one leader.
+    """
+    replicas = gateway_replica_count()
+    if replicas <= 1 or os.getenv("REDIS_URL", "").strip():
+        return None
+    msg = (
+        f"GATEWAY_REPLICAS={replicas} but REDIS_URL is not set: rate limits, concurrency "
+        "caps, spend holds and cache invalidation are PER REPLICA. A key revoked or "
+        "rotated on one replica keeps working on the others until its cache TTL (up to "
+        "60s), and each replica enforces the full limit. The leader lease (observability, "
+        "retention, rotation sweep) still elects one leader via Postgres advisory lock. "
+        "Set REDIS_URL to share limits, holds and invalidations across replicas."
+    )
+    logging.getLogger(__name__).warning(msg)
+    return msg
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from .config import ALLOW_INSECURE_HTTP
@@ -112,6 +147,11 @@ async def lifespan(app: FastAPI):
         )
     await init_db()
     await create_default_admin()
+    check_replica_topology()
+
+    # Cross-replica cache invalidation (no-op without REDIS_URL).
+    from . import cache_bus
+    cache_bus_task = cache_bus.start_subscriber()
 
     # Start the background model federation polling loop
     import asyncio
@@ -177,7 +217,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         fed_task.cancel()
-        for t in (poll_task, k8s_task, integ_task, ret_task, rot_task, pv_task):
+        for t in (poll_task, k8s_task, integ_task, ret_task, rot_task, pv_task, cache_bus_task):
             if t is not None:
                 t.cancel()
         await flush_all_buffers()

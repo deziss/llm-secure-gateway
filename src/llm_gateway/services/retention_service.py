@@ -63,19 +63,20 @@ def validate_retention_ordering() -> None:
 
     1h rollups aggregate closed hours (up to 1h lag, require >= 1 day of 1m).
     1d rollups aggregate closed days (up to 1d lag, require >= 2 days of 1h).
+    0 means keep forever (never pruned), so it always satisfies the lag rule.
     """
     d_1m = _days("OBS_RETENTION_1M_DAYS")
     d_1h = _days("OBS_RETENTION_1H_DAYS")
     d_1d = _days("OBS_RETENTION_1D_DAYS")
-    if d_1m < 1:
+    if 0 < d_1m < 1:
         raise ValueError(
             f"OBS_RETENTION_1M_DAYS={d_1m} must be >= 1 so 1h rollups can build before 1m rows are pruned"
         )
-    if d_1h < 2:
+    if 0 < d_1h < 2:
         raise ValueError(
             f"OBS_RETENTION_1H_DAYS={d_1h} must be >= 2 so 1d rollups can build before 1h rows are pruned"
         )
-    if d_1d > 0 and d_1d < d_1h:
+    if d_1d > 0 and d_1h > 0 and d_1d < d_1h:
         raise ValueError(
             f"OBS_RETENTION_1D_DAYS={d_1d} must be >= OBS_RETENTION_1H_DAYS={d_1h}"
         )
@@ -228,7 +229,13 @@ def _emit_audit(counts: dict[str, int]) -> None:
 
 async def retention_loop() -> None:
     """Periodic retention cleanup task (started from the app lifespan)."""
-    validate_retention_ordering()
+    try:
+        validate_retention_ordering()
+    except ValueError as exc:
+        # Misordered windows would prune a tier before the next one is built
+        # from it. Log loudly but keep running: dying here would stop every
+        # other table (audit, traces, spend) from ever being pruned again.
+        logger.error("retention: %s; tiered pruning may drop data before it is rolled up", exc)
     interval = max(3600, int(getattr(config, "RETENTION_INTERVAL_SECONDS", 21600)))
     logger.info(
         "retention loop started (interval=%ss, audit=%sd, traces=%sd, spend=%sd, "
@@ -245,9 +252,24 @@ async def retention_loop() -> None:
     )
     while True:
         try:
-            await run_retention_cleanup()
+            await retention_tick()
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("retention: cleanup run failed")
         await asyncio.sleep(interval)
+
+
+async def retention_tick() -> bool:
+    """One retention iteration. Runs cleanup only on the cluster leader.
+
+    Followers return False without touching the database, so N replicas do not
+    run the same deletes concurrently. Returns True when cleanup ran.
+    """
+    from ..observability import leader
+
+    if not await leader.try_acquire_leader():
+        logger.debug("retention: not leader, skipping cleanup")
+        return False
+    await run_retention_cleanup()
+    return True
