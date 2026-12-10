@@ -875,6 +875,11 @@ API key and Bearer token authenticated requests are exempt from CSRF validation.
 - `PATCH /admin/projects/{id}` (alias `/admin/owners/{id}`): the same rule applies to `max_keys`, `monthly_budget_usd`, `block_endpoints` and `is_active`.
 - `POST /admin/observability/port-access/explain` with `{"key": "<api key>"}` returns `{"key_hash": ...}` (manager+). The `GET ...?key=` form still works but is deprecated, because the key ends up in URLs and access logs.
 
+## Notes added in 2.2.2
+
+- `POST /admin/servers/{name}/sync-models` lists models with `GET /v1/models` for every non-Ollama type (Ray Serve, SGLang, TGI, NIM, …). When the base URL is an endpoint with no model list (`404`/`405`, e.g. a Ray Serve app at `/tts`) it returns `200 {"synced": false, "skipped": true, "count", "models", "reason"}` and keeps the configured models. Other failures return `502` naming the URL and HTTP status.
+- `GET /admin/servers/{name}/health` also probes the base URL itself and, for a base URL with a path, the server root (`/-/healthz`, `/health`, `/`), all in parallel within 6 s.
+
 ## Notes added in 2.2.1
 
 ### Client-agent profiles

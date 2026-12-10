@@ -29,9 +29,9 @@ def _sample_doc(idx: int) -> dict:
 
 
 def test_version_is_1_3_0():
-    assert llm_gpu_agent.__version__ == "2.2.1"
+    assert llm_gpu_agent.__version__ == "2.2.2"
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert 'version = "2.2.1"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "2.2.2"' in pyproject.read_text(encoding="utf-8")
 
 
 def test_agent_state_queues_samples_with_monotonic_seq():

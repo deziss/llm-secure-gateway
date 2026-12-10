@@ -88,7 +88,9 @@ OpenAI-style model list reports no models. Triton model names are not read yet.
 read-only query of the Docker Engine API over the socket (`/var/run/docker.sock`, or
 `DOCKER_HOST=unix://...`; TCP only for a loopback address). Only `GET` requests are sent. The
 agent lists containers, inspects at most 64 inference containers per refresh, and caches the
-result (about 20 s). `auto` stays silent when no socket exists. `on` reports `socket_absent`.
+result (about 20 s). `auto` stays silent when no socket exists. `on` reports `socket_absent`. The agent runs as
+uid 10001 and reaches the socket through `group_add: ${DOCKER_GID:-999}`; when the socket's
+group differs, the error says which `DOCKER_GID` to set (`stat -c %g /var/run/docker.sock`).
 The snapshot's `containers` block carries one record per container:
 `id` (12 chars), `name`, `engine`, `image`, `image_tag`, `model`, `state`, `health`,
 `restart_count`, `oom_killed`, `exit_code`, `started_at`, `ports`, `gpus`, `compose_project`,

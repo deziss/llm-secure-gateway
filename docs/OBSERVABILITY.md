@@ -406,6 +406,21 @@ opt-in: mount the socket read-only into the agent container and leave `GPU_AGENT
     group_add: ["<gid of the docker group on the host>"]
 ```
 
+The agent runs as a non-root user (uid 10001), so it reads the socket only through the group in
+`group_add`. The compose files set it from `DOCKER_GID` (default `999`). When the host's socket
+belongs to another group, Data sources shows `Docker discovery: <host>: PermissionError on
+/var/run/docker.sock: socket group is 998, agent is not in it; set DOCKER_GID=998 and recreate the
+agent`. Fix it on that host:
+
+```bash
+stat -c %g /var/run/docker.sock        # the socket's group id
+echo "DOCKER_GID=<that id>" >> .env
+docker compose --profile gpu up -d --force-recreate llm-gpu-agent
+```
+
+If the group already matches, the message points at SELinux/AppArmor instead
+(`security_opt: ["label=disable"]` on the agent service).
+
 > **Security:** the Docker socket is root-equivalent on the host even when mounted read-only. Only
 > enable this on hosts where the agent is trusted. The agent never copies container environment
 > variables (they hold HF tokens and API keys); the model name comes from the command line.
@@ -532,6 +547,12 @@ as evidence but never clears a hit on its own.
 | `PORT_ACCESS_CACHE_TTL` | `10` | Seconds a built report is reused; `0` disables caching. |
 | `PORT_ACCESS_WINDOW_SECONDS` | `300` | How far back the ledger explains hits. |
 | `PORT_ACCESS_TRUSTED_PROXY_CIDRS` | — | Extra CIDRs treated as legitimate front-ends (adds to `TRUSTED_PROXY_CIDRS`). |
+
+A host card that says **"agent is not watching ports"** means that host's agent runs without
+`GPU_AGENT_WATCH_PORTS`, so it sends no port data (its card then also shows "trusted none
+configured"). Set `GPU_AGENT_WATCH_PORTS` (single ports or ranges, e.g. `13313,8000-8010`, at most
+32) and `GPU_AGENT_TRUSTED_IPS` in that host's agent environment, recreate the container, and check
+with `docker exec llm-gpu-agent env | grep GPU_AGENT_`.
 
 Honest limits, also stated in the UI: the ledger is per-process, so it is empty
 right after a restart and multi-replica deployments only share what Redis

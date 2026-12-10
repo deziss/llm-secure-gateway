@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.2: fixes only
+
+Gateway, frontend and `llm-gpu-agent` are `2.2.2`. No migrations beyond 2.2.1's (`024`–`026`) and no new settings.
+
+1. Run `migrate` as usual if you skipped 2.2.1, then restart every replica.
+2. Optional: upgrade the agents to 2.2.2 for the clearer Docker discovery error. 2.2.1 agents keep working.
+3. If Data sources shows `Docker discovery: <host>: PermissionError`, set `DOCKER_GID` to the group of `/var/run/docker.sock` on that host (`stat -c %g /var/run/docker.sock`) and recreate the agent. If a host card says the agent is not watching ports, set `GPU_AGENT_WATCH_PORTS` and `GPU_AGENT_TRUSTED_IPS` for that agent.
+
 ## Upgrading to v2.2.1: migrations 024–026, leader lock fix, media bridges
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.1`. The agent change is small (`GPU_AGENT_WATCH_PORTS` accepts ranges); 2.2.0 agents keep working.

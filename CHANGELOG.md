@@ -1,4 +1,6 @@
-## [Unreleased]
+## [2.2.2] - 2026-12-10
+
+Release Notes: fixes the Data sources › Integrations crash, model sync for Ray Serve and other newer server types, and endpoint-style servers (a Ray Serve app at `/tts`); Docker discovery and port-watch problems now say how to fix them. Gateway, frontend and `llm-gpu-agent` are 2.2.2.
 
 ### 🐛 Fixes
 

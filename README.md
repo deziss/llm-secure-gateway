@@ -1,6 +1,6 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-2.2.1-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-2.2.2-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
@@ -69,6 +69,8 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 - **Queue-Aware & Least-Busy Dynamic Routing**: Real-time traffic balancing across model replicas factoring in in-flight request counts from `LiveStats`, capacity weights, and rolling latency.
 - **Native Anthropic Protocol**: Direct `/v1/messages` and `/messages` endpoint supporting Claude Code, Cursor, Cline, and Anthropic SDKs with bidirectional translation to OpenAI/vLLM backends.
 - **Protocol Translation**: Bidirectionally converts between OpenAI and Anthropic formats, including automatic `<think>` reasoning tag filtering.
+- **Images & Audio for Text-Only Models**: a vision model describes screenshots, a speech model transcribes `input_audio` and a TTS model speaks the answer (`message.audio`), so a text-only coding model works with agents that attach images or voice. If a text-only model rejects images, the gateway drops them and retries once instead of failing. Settings › Routing › Media bridges.
+- **Client-Agent Profiles**: per-agent output shaping (Claude Code, Codex, Copilot, Gemini CLI, Antigravity, Cursor, Cline, OpenCode, OpenClaw, …): reasoning handling, stream usage, parameter dropping, concise answers, token caps. Global and per project.
 - **Model Federation**: Aggregates distributed backend models into unified `/v1/models` and `/api/tags` endpoints.
 - **Native Ollama Protocol**: Full `/api/chat`, `/api/generate`, `/api/tags`, and `/api/version` compatibility for drop-in use with OpenWebUI and the Ollama CLI.
 
@@ -403,6 +405,7 @@ The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUI
 
 - **`502 Bad Gateway` / `500 Upstream Err` in 20ms–50ms** (`httpx.ReadError`): the upstream aborted the socket. The gateway already ASCII-escapes typography, strips replayed reasoning fields and drops hop-by-hop headers; verify upstream health with `docker exec -it llm-gateway curl -v http://<backend-host>:<port>/health`.
 - **`413 Request Entity Too Large` / `502 … 413 <html>` from an agent**: the body exceeds a size limit. nginx and the gateway each have one and they must be raised together; oversized requests now return JSON, not an nginx HTML page. See **[docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md)**.
+- **Data sources › Port access: "agent is not watching ports" / Docker discovery `PermissionError`**: set `GPU_AGENT_WATCH_PORTS` and `GPU_AGENT_TRUSTED_IPS` for that host's agent, and `DOCKER_GID` to the socket's group (`stat -c %g /var/run/docker.sock`), then recreate the agent. See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 - **Admin tables render without rows**: stale cached scripts — hard refresh (`Ctrl+Shift+R` / `Cmd+Shift+R`).
 
 ---
