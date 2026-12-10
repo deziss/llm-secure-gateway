@@ -313,25 +313,33 @@ async def sync_backend_models(
 
     url = backend.base_url.rstrip('/')
     models_found = []
+    tried = ""
+
+    btype = backend.backend_type if isinstance(backend.backend_type, BackendType) else BackendType(backend.backend_type)
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            btype = backend.backend_type.value
-            if btype == "ollama":
-                r = await client.get(f"{url}/api/tags")
+            if btype == BackendType.OLLAMA:
+                tried = f"{url}/api/tags"
+                r = await client.get(tried)
                 if r.status_code == 200:
                     data = r.json()
                     models_found = [m["name"] for m in data.get("models", [])]
-            elif btype in ("openai", "vllm", "llamacpp", "groq", "anthropic", "google", "custom"):
+            else:
+                # Every other type is listed through the OpenAI-compatible GET /v1/models
+                # (Ray Serve, SGLang, TGI, NIM, ... included, not only vLLM/OpenAI).
                 headers = {}
-                if backend.api_key:
-                    headers["Authorization"] = f"Bearer {backend.api_key}"
-                r = await client.get(openai_models_url(url), headers=headers)
+                key = backend.api_key
+                if key:
+                    key = key.get_secret_value() if hasattr(key, "get_secret_value") else key
+                    headers["Authorization"] = f"Bearer {key}"
+                tried = openai_models_url(url)
+                r = await client.get(tried, headers=headers)
                 if r.status_code == 200:
                     data = r.json()
-                    models_found = [m["id"] for m in data.get("data", [])]
+                    models_found = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
     except Exception as e:
         logger.error("Failed to reach backend %s: %s", name, e)
-        raise HTTPException(status_code=502, detail="Backend unreachable")
+        raise HTTPException(status_code=502, detail=f"Backend '{name}' unreachable at {tried or url}")
 
     if models_found:
         await service.update_backend(session, name, {"models": models_found})
@@ -341,7 +349,9 @@ async def sync_backend_models(
     # UI says so, instead of a 200 the admin page rendered as "Success".
     raise HTTPException(
         status_code=502,
-        detail=f"Backend '{name}' responded but returned no models. Check its base URL and API key.",
+        detail=(f"Backend '{name}' returned no model list (GET {tried} -> HTTP {r.status_code}). "
+                "Check its base URL and API key; a server without /v1/models (e.g. a TTS-only "
+                "endpoint) needs its model names entered by hand."),
     )
 
 class ModelNameRequest(BaseModel):
