@@ -853,6 +853,9 @@ class PolicyProfile(SQLModel, table=True):
     pii_masking: Optional[bool] = None  # None=global, else overrides ENABLE_PII_MASKING
     max_concurrent_requests: Optional[int] = None
     description: Optional[str] = None
+    # Per-client-agent output profile overrides ({client_id: partial profile});
+    # None = inherit the global CLIENT_PROFILES setting. See services/client_profiles.
+    client_profiles: Optional[dict] = Field(default=None, sa_column=Column(JSON))
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
 

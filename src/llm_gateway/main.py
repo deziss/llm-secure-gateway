@@ -327,6 +327,8 @@ app.include_router(servers_router)
 app.include_router(owners_router)
 app.include_router(users_router)
 app.include_router(settings_router)
+from .routers.client_profiles import router as client_profiles_router
+app.include_router(client_profiles_router)
 app.include_router(audit_router)
 app.include_router(dashboard_router)
 from .routers.reports import router as reports_router

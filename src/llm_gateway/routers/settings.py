@@ -1,3 +1,4 @@
+import json
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -72,6 +73,10 @@ async def get_settings(
             settings.append(SystemSetting(key=key, value=default))
     return settings
 
+_BRIDGE_MODE_KEYS = frozenset({"VISION_BRIDGE_MODE", "STT_BRIDGE_MODE", "TTS_BRIDGE_MODE"})
+_BRIDGE_BOOL_KEYS = frozenset({"VISION_BRIDGE_ENABLED", "STT_BRIDGE_ENABLED", "TTS_BRIDGE_ENABLED"})
+
+
 @router.patch("/settings/{key}")
 async def update_setting(
     key: str, 
@@ -80,6 +85,17 @@ async def update_setting(
     user = Depends(require_admin)
 ) -> SystemSetting:
     from sqlmodel import select
+    from ..services import client_profiles as _cp
+
+    if key == _cp.SETTING_KEY:
+        try:
+            _cp.validate(json.loads(update.value or "{}"), partial=True)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=f"{key}: {exc}") from exc
+    if key in _BRIDGE_MODE_KEYS and (update.value or "") not in ("text_only", "always"):
+        raise HTTPException(status_code=422, detail=f"{key} must be 'text_only' or 'always'")
+    if key in _BRIDGE_BOOL_KEYS and (update.value or "").lower() not in ("true", "false"):
+        raise HTTPException(status_code=422, detail=f"{key} must be 'true' or 'false'")
     result = await session.execute(select(SystemSetting).where(SystemSetting.key == key))
     setting = result.scalar_one_or_none()
     if not setting:

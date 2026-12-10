@@ -152,11 +152,8 @@ async def direct_proxy(
         if model:
             span.set_attribute("llm.model_name", model)
         span.set_attribute("http.method", request.method)
-        from ..services.agent_detector import detect_coding_agent
-        agent_name, agent_version = detect_coding_agent(
-            request.headers.get("user-agent"),
-            request.headers.get("x-client-name") or request.headers.get("x-source")
-        )
+        from ..services.agent_detector import detect_client
+        agent_name, agent_version = detect_client(request.headers)
         span.set_attribute("agent.client", agent_name)
         span.set_attribute("agent.version", agent_version)
         span.set_attribute("owner.id", owner_id)
@@ -197,6 +194,22 @@ async def direct_proxy(
             normalize_thinking = True
 
         body = inject_stream_usage(body, backend_type_name(backend))
+        from ..services import client_profiles
+        client_profile = await client_profiles.resolve(session, config_service, agent_name, owner_id)
+        body, _profile_applied = client_profiles.apply_request(body, client_profile, style="openai")
+        if _profile_applied:
+            span.set_attribute("client.profile", ",".join(_profile_applied))
+        normalize_thinking, _strip_thinking = client_profiles.stream_flags(client_profile, normalize_thinking)
+        from ..services import multimodal_recovery
+        _image_ctx = {"request": request, "session": session, "config_service": config_service,
+                      "owner_id": owner_id}
+        body, _ = await multimodal_recovery.prepare(body, server=backend.name, model=model, ctx=_image_ctx)
+        from ..services import audio_bridge
+        _tts_plan = None
+        if isinstance(body, dict) and audio_bridge.wants_audio(body):
+            _acfg = await audio_bridge.load_config(session, config_service)
+            if audio_bridge.should_synthesize(_acfg, body, target_model=model, path=path):
+                body, _tts_plan = audio_bridge.plan_tts(body, _acfg)
         set_llm_attributes(
             span, model=model or "unknown", provider=provider, operation="chat",
             server_name=backend.name, server_type=backend_type_name(backend), user_id=owner_id,
@@ -212,6 +225,13 @@ async def direct_proxy(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
                 fallback_chain_id=fallback_chain_id, enable_retry=enable_retry
             )
+            if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
+                img_retry = await multimodal_recovery.retry_without_images(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers, ctx=_image_ctx,
+                )
+                if img_retry is not None:
+                    r, used_url, client = img_retry.response, img_retry.used_url, img_retry.client
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)
@@ -244,7 +264,7 @@ async def direct_proxy(
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 
-                if not cancelled and not is_streaming and (cache_key or str(enable_semantic_cache).lower() == "true"):
+                if not cancelled and not is_streaming and _tts_plan is None and (cache_key or str(enable_semantic_cache).lower() == "true"):
                     try:
                         from ..services.cache_service import store_cached, extract_prompt, compute_cache_key
                         full_body_str = b"".join(chunks).decode("utf-8", errors="ignore")
@@ -270,17 +290,23 @@ async def direct_proxy(
                         logger.debug("Failed to store cache: %s", e)
 
             from ..proxy_helpers import output_guardrail_kwargs, output_pii_kwargs
+            _gen = stream_with_telemetry(
+                r, start_time, used_url, served_model, path, owner_id, span, client,
+                translation_mode=translation_mode, normalize_thinking=normalize_thinking,
+                strip_thinking=_strip_thinking,
+                on_complete=on_stream_complete,
+                server_name=backend.name, server_type=backend_type_name(backend), tracker=tracker,
+                **{**(await output_guardrail_kwargs(session, model=served_model)),
+                   **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
+            )
+            _resp_headers = passthrough_response_headers(r.headers)
+            if _tts_plan is not None and translation_mode == "none":
+                _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
+                _resp_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]
             return StreamingResponse(
-                stream_with_telemetry(
-                    r, start_time, used_url, served_model, path, owner_id, span, client,
-                    translation_mode=translation_mode, normalize_thinking=normalize_thinking,
-                    on_complete=on_stream_complete,
-                    server_name=backend.name, server_type=backend_type_name(backend), tracker=tracker,
-                    **{**(await output_guardrail_kwargs(session, model=served_model)),
-                       **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
-                ),
+                _gen,
                 status_code=r.status_code,
-                headers=passthrough_response_headers(r.headers),
+                headers=_resp_headers,
                 background=BackgroundTask(finish_open_tracker, tracker),
             )
 
@@ -555,11 +581,8 @@ async def dynamic_proxy(
         if model:
             span.set_attribute("llm.model_name", model)
         span.set_attribute("http.method", request.method)
-        from ..services.agent_detector import detect_coding_agent
-        agent_name, agent_version = detect_coding_agent(
-            request.headers.get("user-agent"),
-            request.headers.get("x-client-name") or request.headers.get("x-source")
-        )
+        from ..services.agent_detector import detect_client
+        agent_name, agent_version = detect_client(request.headers)
         span.set_attribute("agent.client", agent_name)
         span.set_attribute("agent.version", agent_version)
         span.set_attribute("http.url", str(request.url))
@@ -607,6 +630,22 @@ async def dynamic_proxy(
             normalize_thinking = True
 
         body = inject_stream_usage(body, backend_type_name(backend))
+        from ..services import client_profiles
+        client_profile = await client_profiles.resolve(session, config_service, agent_name, owner_id)
+        body, _profile_applied = client_profiles.apply_request(body, client_profile, style="openai")
+        if _profile_applied:
+            span.set_attribute("client.profile", ",".join(_profile_applied))
+        normalize_thinking, _strip_thinking = client_profiles.stream_flags(client_profile, normalize_thinking)
+        from ..services import multimodal_recovery
+        _image_ctx = {"request": request, "session": session, "config_service": config_service,
+                      "owner_id": owner_id}
+        body, _ = await multimodal_recovery.prepare(body, server=backend.name, model=model, ctx=_image_ctx)
+        from ..services import audio_bridge
+        _tts_plan = None
+        if isinstance(body, dict) and audio_bridge.wants_audio(body):
+            _acfg = await audio_bridge.load_config(session, config_service)
+            if audio_bridge.should_synthesize(_acfg, body, target_model=model, path=path):
+                body, _tts_plan = audio_bridge.plan_tts(body, _acfg)
         set_llm_attributes(
             span, model=model or "unknown", provider=provider, operation="chat",
             server_name=backend.name, server_type=backend_type_name(backend), user_id=owner_id,
@@ -622,6 +661,13 @@ async def dynamic_proxy(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
                 fallback_chain_id=fallback_chain_id, enable_retry=enable_retry
             )
+            if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
+                img_retry = await multimodal_recovery.retry_without_images(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers, ctx=_image_ctx,
+                )
+                if img_retry is not None:
+                    r, used_url, client = img_retry.response, img_retry.used_url, img_retry.client
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)
@@ -654,7 +700,7 @@ async def dynamic_proxy(
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 
-                if not cancelled and not is_streaming and (cache_key or str(enable_semantic_cache).lower() == "true"):
+                if not cancelled and not is_streaming and _tts_plan is None and (cache_key or str(enable_semantic_cache).lower() == "true"):
                     try:
                         from ..services.cache_service import store_cached, extract_prompt, compute_cache_key
                         full_body_str = b"".join(chunks).decode("utf-8", errors="ignore")
@@ -680,17 +726,23 @@ async def dynamic_proxy(
                         logger.debug("Failed to store cache: %s", e)
 
             from ..proxy_helpers import output_guardrail_kwargs, output_pii_kwargs
+            _gen = stream_with_telemetry(
+                r, start_time, used_url, served_model, path, owner_id, span, client,
+                translation_mode=translation_mode, normalize_thinking=normalize_thinking,
+                strip_thinking=_strip_thinking,
+                on_complete=on_stream_complete,
+                server_name=backend.name, server_type=backend_type_name(backend), tracker=tracker,
+                **{**(await output_guardrail_kwargs(session, model=served_model)),
+                   **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
+            )
+            _resp_headers = passthrough_response_headers(r.headers)
+            if _tts_plan is not None and translation_mode == "none":
+                _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
+                _resp_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]
             return StreamingResponse(
-                stream_with_telemetry(
-                    r, start_time, used_url, served_model, path, owner_id, span, client,
-                    translation_mode=translation_mode, normalize_thinking=normalize_thinking,
-                    on_complete=on_stream_complete,
-                    server_name=backend.name, server_type=backend_type_name(backend), tracker=tracker,
-                    **{**(await output_guardrail_kwargs(session, model=served_model)),
-                       **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
-                ),
+                _gen,
                 status_code=r.status_code,
-                headers=passthrough_response_headers(r.headers),
+                headers=_resp_headers,
                 background=BackgroundTask(finish_open_tracker, tracker),
             )
 

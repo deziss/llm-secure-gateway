@@ -159,6 +159,7 @@ async def stream_with_telemetry(
     normalize_thinking: bool = False,
     on_complete=None,
     *,
+    strip_thinking: bool = False,
     server_name: Optional[str] = None,
     server_type: Optional[str] = None,
     tracker=None,
@@ -763,11 +764,28 @@ async def stream_with_telemetry(
                                 if 'delta' in choice:
                                     delta = choice['delta']
                                     content = delta.get('content', '')
-                                    reasoning = delta.get('reasoning_content', '')
+                                    reasoning = delta.get('reasoning_content', '') or delta.get('reasoning', '')
 
                                     # If reasoning is already structured by upstream
                                     if reasoning:
                                         scan.thinking_parts.append(reasoning)
+                                        if strip_thinking:
+                                            # Client profile asked for no reasoning in the output.
+                                            delta.pop('reasoning_content', None)
+                                            delta.pop('reasoning', None)
+                                            if content:
+                                                _t, text_only_delta = parser.feed(content)
+                                                if _t:
+                                                    scan.thinking_parts.append(_t)
+                                                if text_only_delta:
+                                                    scan.content_parts.append(text_only_delta)
+                                                delta['content'] = text_only_delta
+                                                if not text_only_delta:
+                                                    delta.pop('content', None)
+                                            if not delta and not choice.get('finish_reason'):
+                                                continue
+                                            parsed_chunks.append(f"data: {json.dumps(chunk_data)}\n".encode('utf-8'))
+                                            continue
                                         parsed_chunks.append(line.encode('utf-8') + b'\n')
                                         continue
 
@@ -780,7 +798,7 @@ async def stream_with_telemetry(
 
                                         # Yield rewritten chunk with separate fields
                                         delta_rewritten = {}
-                                        if think_delta:
+                                        if think_delta and not strip_thinking:
                                             delta_rewritten["reasoning_content"] = think_delta
                                         if text_delta:
                                             delta_rewritten["content"] = text_delta

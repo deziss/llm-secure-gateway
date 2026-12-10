@@ -6,8 +6,10 @@ import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { hasCap, type UIContext } from "@/features/session/api";
+import { ClientProfilesPanel } from "./client-profiles-panel";
 import { SettingSwitch, type SettingValues, useSaveSetting } from "./controls";
 import { clampExpiryDays, validateWebhookUrl } from "./logic";
+import { MediaBridgesPanel } from "./media-bridges-panel";
 import { Divider } from "./parts";
 
 const ROUTING = [
@@ -71,6 +73,8 @@ export function RoutingTab({ values }: { values: SettingValues }) {
           />
         </div>
       </Panel>
+      <MediaBridgesPanel values={values} />
+      <ClientProfilesPanel />
     </div>
   );
 }

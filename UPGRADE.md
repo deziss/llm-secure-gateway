@@ -1,11 +1,15 @@
 # Upgrade Guide
 
-## Upgrading to v2.2.1: migration 024 & leader lock fix
+## Upgrading to v2.2.1: migrations 024–026, leader lock fix, media bridges
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.1`. The agent change is small (`GPU_AGENT_WATCH_PORTS` accepts ranges); 2.2.0 agents keep working.
 
 1. **Run the migrations.** 2.2.1 adds `024_backendtype_enum_values` (adds every server type to the Postgres `backendtype` enum where it exists) and `025_enum_columns_to_varchar` (turns `model_server.backend_type`, `owner.type` and `user.role` into VARCHAR where an old install left them as native enums). Both are idempotent and no-ops on SQLite. Same commands as below. This fixes `invalid input value for enum backendtype` when adding a Ray Serve, SGLang, TGI or other newer server. A database already stamped at `024` needs this release: older code fails `migrate` with `Can't locate revision`.
-2. **Restart every replica.** No gateway configuration changes.
+   2.2.1 also adds `026_policy_client_profiles` (a nullable JSON column for per-project client-agent profiles).
+2. **Restart every replica.** No required configuration changes. New, all optional:
+   - `STRIP_IMAGES_FOR_TEXT_MODELS` (env, default `true`): drop images and audio a text-only model rejects and replay once.
+   - Settings › Routing › Media bridges (stored settings, off by default): `VISION_BRIDGE_ENABLED/MODEL/MODE/PROMPT`, `STT_BRIDGE_ENABLED/MODEL/MODE/LANGUAGE`, `TTS_BRIDGE_ENABLED/MODEL/MODE/VOICE`. Modes are `text_only` or `always`. The helper models must be registered on a model server like any other model.
+   - Settings › Routing › Client agents (`CLIENT_PROFILES`): every profile starts off, so requests are unchanged until you switch one on.
 3. **Optional, Port Access:** on each GPU host set `GPU_AGENT_WATCH_PORTS` (for example `13313`) and `GPU_AGENT_TRUSTED_IPS` (gateway egress and proxy IPs) for the agent; see `agent/.env.example`. The bundled compose files now pass them through.
 
 ## Upgrading to v2.2.0: scaling, replicas & security fixes

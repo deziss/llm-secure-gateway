@@ -874,3 +874,29 @@ API key and Bearer token authenticated requests are exempt from CSRF validation.
 - `PATCH /admin/keys/{prefix}`: changing `monthly_budget_usd`, `rate_limit_rpm`, `rate_limit_tpm` or `max_concurrency` requires an admin or manager; a key's owner gets `403`. Resending unchanged values is allowed.
 - `PATCH /admin/projects/{id}` (alias `/admin/owners/{id}`): the same rule applies to `max_keys`, `monthly_budget_usd`, `block_endpoints` and `is_active`.
 - `POST /admin/observability/port-access/explain` with `{"key": "<api key>"}` returns `{"key_hash": ...}` (manager+). The `GET ...?key=` form still works but is deprecated, because the key ends up in URLs and access logs.
+
+## Notes added in 2.2.1
+
+### Client-agent profiles
+
+- `GET /admin/client-profiles` (manager+): `{clients: [{id, label, recommended}], thinking_modes, concise_instruction, profiles: {<client>: profile}}`.
+- `PUT /admin/client-profiles` (admin): body `{profiles: {<client>: profile}}`; returns the effective profiles. Stored as the `CLIENT_PROFILES` setting.
+- `GET /admin/projects/{id}/client-profiles` (manager+): `{overrides, global, effective}`.
+- `PUT /admin/projects/{id}/client-profiles` (admin, projects feature): body `{profiles: {<client>: profile}}` with only the overridden clients; `{}` clears them.
+- A profile: `{enabled, thinking: passthrough|reasoning_field|strip, stream_usage, drop_params: [..], concise, max_output_tokens|null}`. `model`, `messages`, `stream`, `prompt`, `input` and `system` cannot be dropped (`422`).
+- Clients are detected from the User-Agent; a client can name itself with the `x-llm-gateway-client` header (e.g. `codex`).
+
+### Media bridges and text-only recovery
+
+Stored settings (`PATCH /admin/settings/{key}`), all off by default:
+
+| Key | Values |
+|---|---|
+| `VISION_BRIDGE_ENABLED`, `STT_BRIDGE_ENABLED`, `TTS_BRIDGE_ENABLED` | `true` / `false` |
+| `VISION_BRIDGE_MODEL`, `STT_BRIDGE_MODEL`, `TTS_BRIDGE_MODEL` | a routed model name |
+| `VISION_BRIDGE_MODE`, `STT_BRIDGE_MODE`, `TTS_BRIDGE_MODE` | `text_only` (default) / `always` (other values: `422`) |
+| `VISION_BRIDGE_PROMPT` | extra instruction for the vision model |
+| `STT_BRIDGE_LANGUAGE` | ISO-639-1 hint, empty = detect |
+| `TTS_BRIDGE_VOICE` | default voice (`alloy`) |
+
+Response headers on bridged or recovered requests: `X-Gateway-Images-Described`, `X-Gateway-Images-Removed`, `X-Gateway-Audio-Transcribed`, `X-Gateway-Audio-Removed`, `X-Gateway-Audio-Synthesized` (value: the speech model). TTS output follows OpenAI's audio shape: `choices[0].message.audio = {id, data, transcript, expires_at}`; for `stream: true`, one chunk with `delta.audio` before `[DONE]`.

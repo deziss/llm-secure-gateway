@@ -240,6 +240,12 @@ async def anthropic_messages_endpoint(
         forward_body["model"] = model
         target_path = "/v1/chat/completions"
 
+    from ..services import multimodal_recovery
+    _image_ctx = {"request": request, "session": session, "config_service": config_service,
+                  "owner_id": owner_id}
+    forward_body, _image_headers = await multimodal_recovery.prepare(
+        forward_body, server=backend.name, model=model, ctx=_image_ctx)
+
     provider_id = provider if provider else (backend.backend_type.value if hasattr(backend.backend_type, "value") else str(backend.backend_type))
 
     # Tenant root span decoupled from ambient parent context
@@ -261,11 +267,15 @@ async def anthropic_messages_endpoint(
         span.set_attribute("backend.url", backend.base_url)
         span.set_attribute("backend.type", str(getattr(backend.backend_type, "value", backend.backend_type)))
 
-        from ..services.agent_detector import detect_coding_agent
-        agent_name, agent_version = detect_coding_agent(
-            request.headers.get("user-agent"),
-            request.headers.get("x-client-name") or request.headers.get("x-source")
-        )
+        from ..services.agent_detector import detect_client
+        agent_name, agent_version = detect_client(request.headers)
+        from ..services import client_profiles
+        client_profile = await client_profiles.resolve(session, config_service, agent_name, owner_id)
+        forward_body, _profile_applied = client_profiles.apply_request(
+            forward_body, client_profile, style="anthropic" if is_native_anthropic else "openai")
+        if _profile_applied:
+            span.set_attribute("client.profile", ",".join(_profile_applied))
+        _norm_thinking, _strip_thinking = client_profiles.stream_flags(client_profile, False)
         span.set_attribute("agent.client", agent_name)
         span.set_attribute("agent.version", agent_version)
 
@@ -378,7 +388,23 @@ async def anthropic_messages_endpoint(
                     if raw_resp.status_code >= 400:
                         err_text = await raw_resp.aread()
                         await raw_resp.aclose()
-                        raise HTTPException(status_code=raw_resp.status_code, detail=err_text.decode("utf-8", errors="ignore"))
+                        err_str = err_text.decode("utf-8", errors="ignore")
+                        if multimodal_recovery.note_rejection(raw_resp.status_code, err_str, forward_body,
+                                                              backend.name, model):
+                            # Text-only model refused images: replay once without them.
+                            forward_body, _image_headers = await multimodal_recovery._replace_images(
+                                forward_body, model, _image_ctx)
+                            forward_bytes = serialize_json_body(forward_body)
+                            headers["content-length"] = str(len(forward_bytes))
+                            req_obj = client.build_request("POST", dest_url, content=forward_bytes, headers=headers)
+                            raw_resp = await client.send(req_obj, stream=True)
+                            if raw_resp.status_code >= 400:
+                                err_text = await raw_resp.aread()
+                                await raw_resp.aclose()
+                                raise HTTPException(status_code=raw_resp.status_code,
+                                                    detail=err_text.decode("utf-8", errors="ignore"))
+                        else:
+                            raise HTTPException(status_code=raw_resp.status_code, detail=err_str)
 
                     translation_mode = "none" if is_native_anthropic else "anthropic_to_openai"
                     async def _finish_anthropic(trk, req):
@@ -398,6 +424,8 @@ async def anthropic_messages_endpoint(
                             span,
                             client=None,
                             translation_mode=translation_mode,
+                            normalize_thinking=_norm_thinking,
+                            strip_thinking=_strip_thinking,
                             on_complete=on_stream_complete,
                             server_name=backend.name,
                             server_type=backend_type_name(backend),
@@ -416,6 +444,16 @@ async def anthropic_messages_endpoint(
                         content=serialize_json_body(forward_body),
                         headers=headers,
                     )
+                    if resp.status_code >= 400 and multimodal_recovery.note_rejection(
+                            resp.status_code, resp.text, forward_body, backend.name, model):
+                        # Text-only model refused images: replay once without them.
+                        forward_body, _image_headers = await multimodal_recovery._replace_images(
+                            forward_body, model, _image_ctx)
+                        resp = await client.post(
+                            dest_url,
+                            content=serialize_json_body(forward_body),
+                            headers=headers,
+                        )
                     if resp.status_code >= 400:
                         raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
@@ -845,6 +883,20 @@ async def _proxy_request_core(
             # computed from.
             body_compressed = True
 
+    # Text-only model already seen rejecting images: drop them before sending.
+    from ..services import multimodal_recovery
+    _image_ctx = {"request": request, "session": session, "config_service": config_service,
+                  "owner_id": owner_id}
+    body, _image_headers = await multimodal_recovery.prepare(body, server=backend.name, model=model,
+                                                            ctx=_image_ctx)
+    recovery_headers.update(_image_headers)
+    from ..services import audio_bridge
+    _tts_plan = None
+    if isinstance(body, dict) and audio_bridge.wants_audio(body):
+        _acfg = await audio_bridge.load_config(session, config_service)
+        if audio_bridge.should_synthesize(_acfg, body, target_model=model, path=path):
+            body, _tts_plan = audio_bridge.plan_tts(body, _acfg)
+
     is_native_anthropic = (
         str(getattr(backend.backend_type, "value", backend.backend_type)).lower() == "anthropic"
     )
@@ -874,11 +926,8 @@ async def _proxy_request_core(
         
         # Standard attributes
         span.set_attribute("http.method", request.method)
-        from ..services.agent_detector import detect_coding_agent
-        agent_name, agent_version = detect_coding_agent(
-            request.headers.get("user-agent"),
-            request.headers.get("x-client-name") or request.headers.get("x-source")
-        )
+        from ..services.agent_detector import detect_client
+        agent_name, agent_version = detect_client(request.headers)
         span.set_attribute("agent.client", agent_name)
         span.set_attribute("agent.version", agent_version)
         span.set_attribute("http.url", str(request.url))
@@ -927,6 +976,14 @@ async def _proxy_request_core(
         enable_retry = str(is_retry).lower() == "true"
 
         body = inject_stream_usage(body, backend_type_name(backend))
+        # Per-client-agent output profile (Settings > Routing, project override).
+        from ..services import client_profiles
+        client_profile = await client_profiles.resolve(session, config_service, agent_name, owner_id)
+        body, _profile_applied = client_profiles.apply_request(
+            body, client_profile, style="anthropic" if is_native_anthropic else "openai")
+        if _profile_applied:
+            span.set_attribute("client.profile", ",".join(_profile_applied))
+        _norm_thinking, _strip_thinking = client_profiles.stream_flags(client_profile, False)
         set_llm_attributes(
             span, model=model or "unknown", provider=provider_id, operation="chat",
             server_name=backend.name, server_type=backend_type_name(backend), user_id=owner_id,
@@ -947,6 +1004,17 @@ async def _proxy_request_core(
             # the rejection reaches the client. The hook only ever buffers the
             # small error envelope of a 400/413/422 and hands back a streamable
             # response, so the normal error path is byte-identical.
+            if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
+                # A text-only model refused image parts: replay once without them.
+                img_retry = await multimodal_recovery.retry_without_images(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers, ctx=_image_ctx,
+                )
+                if img_retry is not None:
+                    r, used_url, client = img_retry.response, img_retry.used_url, img_retry.client
+                    recovery_headers.update(img_retry.headers)
+                    if img_retry.recovered:
+                        span.set_attribute("request.images_removed", True)
             if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
                 from ..services.context_recovery_dispatch import retry_with_compressed_body
                 retry = await retry_with_compressed_body(
@@ -1002,7 +1070,7 @@ async def _proxy_request_core(
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 
-                if (not cancelled and not is_streaming and not body_compressed
+                if (not cancelled and not is_streaming and not body_compressed and _tts_plan is None
                         and (cache_key or str(enable_semantic_cache).lower() == "true")):
                     try:
                         from ..services.cache_service import store_cached, extract_prompt, compute_cache_key
@@ -1037,14 +1105,19 @@ async def _proxy_request_core(
             from ..proxy_helpers import output_guardrail_kwargs, output_pii_kwargs
             response_headers = passthrough_response_headers(r.headers)
             response_headers.update(recovery_headers)
+            _gen = stream_with_telemetry(
+                r, start_time, used_url, served_model, path, owner_id, span, client,
+                normalize_thinking=_norm_thinking, strip_thinking=_strip_thinking,
+                on_complete=on_stream_complete,
+                server_name=backend.name, server_type=backend_type_name(backend), tracker=tracker,
+                **{**(await output_guardrail_kwargs(session, model=served_model)),
+                   **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
+            )
+            if _tts_plan is not None:
+                _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
+                response_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]
             return StreamingResponse(
-                stream_with_telemetry(
-                    r, start_time, used_url, served_model, path, owner_id, span, client,
-                    on_complete=on_stream_complete,
-                    server_name=backend.name, server_type=backend_type_name(backend), tracker=tracker,
-                    **{**(await output_guardrail_kwargs(session, model=served_model)),
-                       **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
-                ),
+                _gen,
                 status_code=r.status_code,
                 headers=response_headers,
                 background=BackgroundTask(_finish_proxy, tracker, request),

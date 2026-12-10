@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { KeyRound, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { Bot, KeyRound, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
@@ -14,6 +14,7 @@ import { atLeast, hasCap, type UIContext, useUIContext } from "@/features/sessio
 import { tierLabel } from "@/features/settings/logic";
 import { useApiMutation } from "@/lib/mutation";
 import { deleteProject, type IssuedKey, type Owner, ownersQuery, userEmailsQuery } from "./api";
+import { ClientAgentsDialog } from "./client-agents-dialog";
 import { KeyRevealDialog, KeysDialog } from "./keys-dialog";
 import { PermissionsDialog } from "./permissions-dialog";
 import { ProjectFormDialog } from "./project-form";
@@ -24,7 +25,8 @@ type Dialogs =
   | { kind: "none" }
   | { kind: "form"; owner: Owner | "new" }
   | { kind: "keys"; owner: Owner }
-  | { kind: "perms"; owner: Owner };
+  | { kind: "perms"; owner: Owner }
+  | { kind: "agents"; owner: Owner };
 
 export function ProjectsPage() {
   const ctx = useUIContext();
@@ -174,6 +176,12 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
               onClick: () => setDialogs({ kind: "perms", owner: o }),
             },
             {
+              icon: Bot,
+              label: `Client agents for ${o.name}`,
+              hidden: !isAdmin,
+              onClick: () => setDialogs({ kind: "agents", owner: o }),
+            },
+            {
               icon: Pencil,
               label: `Edit ${o.name}`,
               hidden: !isManager,
@@ -321,6 +329,10 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
       />
       <PermissionsDialog
         owner={dialogs.kind === "perms" ? dialogs.owner : null}
+        onClose={() => setDialogs({ kind: "none" })}
+      />
+      <ClientAgentsDialog
+        owner={dialogs.kind === "agents" ? dialogs.owner : null}
         onClose={() => setDialogs({ kind: "none" })}
       />
       <KeyRevealDialog
