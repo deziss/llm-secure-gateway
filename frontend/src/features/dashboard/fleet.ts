@@ -254,3 +254,41 @@ export function trackChanges(rows: BoardRow[], now = Date.now()): Map<string, nu
   }
   return out;
 }
+
+/** One Ray Serve replica as the dashboard reports it. */
+export interface RayReplica {
+  id: string;
+  state: string | null;
+  node_ip: string | null;
+  pid: number | null;
+}
+
+interface RayDeployment {
+  name: string;
+  status?: string | null;
+  replicas_healthy?: number | null;
+  replicas_target?: number | null;
+  replica_states?: Record<string, number>;
+  replicas?: RayReplica[];
+}
+
+/** Replica totals across every Ray Serve deployment of one engine; null when none reported. */
+export function rayReplicaSummary(
+  e: Pick<ObsEngine, "ray_apps"> | undefined,
+): { running: number; target: number | null; states: Record<string, number> } | null {
+  const apps = (e?.ray_apps ?? []) as { deployments?: RayDeployment[] }[];
+  let running = 0;
+  let target: number | null = null;
+  let seen = false;
+  const states: Record<string, number> = {};
+  for (const app of apps) {
+    for (const d of app.deployments ?? []) {
+      if (d.replicas_healthy == null && d.replicas_target == null && !d.replica_states) continue;
+      seen = true;
+      running += d.replicas_healthy ?? 0;
+      if (d.replicas_target != null) target = (target ?? 0) + d.replicas_target;
+      for (const [k, v] of Object.entries(d.replica_states ?? {})) states[k] = (states[k] ?? 0) + v;
+    }
+  }
+  return seen ? { running, target, states } : null;
+}

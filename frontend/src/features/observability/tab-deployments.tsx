@@ -568,6 +568,8 @@ function EngineRow({ e }: { e: ObsEngine }) {
       status?: string;
       replicas_healthy?: number | null;
       replicas_target?: number | null;
+      replica_states?: Record<string, number>;
+      replicas?: { id: string; state: string | null; node_ip: string | null; pid: number | null }[];
       gpu_replicas?: number | null;
       vram_used_mib?: number | null;
       gpus?: string[];
@@ -614,11 +616,19 @@ function EngineRow({ e }: { e: ObsEngine }) {
                       ? ` · ${reps}/${dep.replicas_target} replicas`
                       : ` · ${reps} ${reps === 1 ? "replica" : "replicas"}`
                     : "";
+                const states = Object.entries(dep.replica_states ?? {})
+                  .filter(([k]) => k !== "RUNNING")
+                  .map(([k, v]) => `${v} ${k.toLowerCase()}`);
+                const stateTxt = states.length ? ` (${states.join(", ")})` : "";
+                const nodes = [
+                  ...new Set((dep.replicas ?? []).map((r) => r.node_ip).filter(Boolean)),
+                ];
+                const nodeTxt = nodes.length ? ` on ${nodes.join(", ")}` : "";
                 const vramTxt =
                   dep.vram_used_mib != null
                     ? ` · ${fmtMib(dep.vram_used_mib)}${dep.gpus?.length ? ` on ${dep.gpus.join(", ")}` : ""}`
                     : "";
-                return `${dep.name}: ${dep.status ?? "unknown"}${repTxt}${vramTxt}`;
+                return `${dep.name}: ${dep.status ?? "unknown"}${repTxt}${stateTxt}${nodeTxt}${vramTxt}`;
               })
               .join(" · ") || "No deployments"}
           </td>

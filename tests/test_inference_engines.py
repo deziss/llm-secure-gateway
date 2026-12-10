@@ -381,3 +381,26 @@ async def test_ray_serve_and_other_engines_populate_loaded_models():
         "http://eng:8000/v1/models": {"data": [{"id": "mistral-7b"}]},
     }, now=3000.0)
     assert out_tgi["loaded_models"] == [{"name": "mistral-7b"}]
+
+
+RAY_REPLICA_DASH = {"applications": {"kokoro": {"status": "RUNNING", "route_prefix": "/tts", "deployments": {
+    "KokoroTTS": {"status": "HEALTHY", "target_num_replicas": 3, "replicas": [
+        {"replica_id": "r1", "state": "RUNNING", "node_ip": "10.7.10.25", "pid": 101, "start_time_s": 1.0},
+        {"replica_id": "r2", "state": "RUNNING", "node_ip": "10.7.10.26", "pid": 102, "start_time_s": 2.0},
+        {"replica_id": "r3", "state": "STARTING", "node_ip": "10.7.10.26", "pid": 103, "start_time_s": 3.0},
+    ]}}}}}
+
+
+async def test_ray_serve_dashboard_auto_probe_and_replicas():
+    t = _target("kokoro", "ray-serve", base="http://10.7.10.25:8002/tts")
+    out = await _scrape(t, {"http://10.7.10.25:8265/api/serve/applications/": RAY_REPLICA_DASH})
+    assert out["status"] == "ok" and out["ray_dashboard_url"] == "http://10.7.10.25:8265"
+    dep = out["ray_apps"][0]["deployments"][0]
+    assert dep["replicas_target"] == 3 and dep["replicas_healthy"] == 2
+    assert dep["replica_states"] == {"RUNNING": 2, "STARTING": 1}
+    assert [r["node_ip"] for r in dep["replicas"]] == ["10.7.10.25", "10.7.10.26", "10.7.10.26"]
+
+
+async def test_ray_serve_without_dashboard_still_unsupported():
+    out = await _scrape(_target("ray9", "ray-serve", base="http://h:8002"), {})
+    assert out["status"] == "unsupported" and ":8265" in out["error"]

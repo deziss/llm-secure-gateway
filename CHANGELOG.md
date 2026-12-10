@@ -2,6 +2,7 @@
 
 ### ✨ Features
 
+- **Ray Serve replicas**: Model servers has a **Replicas** column (running/target, plus replicas starting or recovering) for Ray Serve servers, and Observe › Infrastructure › Deployments shows per-deployment replica states and the nodes they run on. The dashboard's `target_num_replicas` / `deployment_config.num_replicas` and replica list are read. A Ray Serve server with no metrics or dashboard URL is now probed at the dashboard's default `:8265` on its own host, so replicas appear without extra configuration.
 - **Model sync for custom Ray Serve apps**: a Ray Serve server without `/v1/models` (a Kokoro TTS, Whisper or embedding app) now gets its model names from the Serve proxy's `GET /-/routes` (`{"/tts": "kokoro"}` → model `kokoro`). When the base URL points at one route (`http://host:8002/tts`), only that route's application is added.
 
 ## [2.2.2] - 2026-12-10

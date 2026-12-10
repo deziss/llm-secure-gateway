@@ -133,3 +133,35 @@ test("FleetBoard always renders Models and Servers tabs when server rows exist",
   expect(screen.getByRole("tab", { name: "Models" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: "Servers" })).toBeTruthy();
 });
+
+describe("rayReplicaSummary", () => {
+  it("sums replicas across Ray Serve deployments", async () => {
+    const { rayReplicaSummary } = await import("@/features/dashboard/fleet");
+    const e = {
+      ray_apps: [
+        {
+          deployments: [
+            {
+              name: "A",
+              replicas_healthy: 2,
+              replicas_target: 3,
+              replica_states: { RUNNING: 2, STARTING: 1 },
+            },
+            { name: "B", replicas_healthy: 1, replicas_target: 1, replica_states: { RUNNING: 1 } },
+          ],
+        },
+      ],
+    };
+    expect(rayReplicaSummary(e)).toEqual({
+      running: 3,
+      target: 4,
+      states: { RUNNING: 3, STARTING: 1 },
+    });
+  });
+
+  it("returns null without replica data", async () => {
+    const { rayReplicaSummary } = await import("@/features/dashboard/fleet");
+    expect(rayReplicaSummary(undefined)).toBeNull();
+    expect(rayReplicaSummary({ ray_apps: [{ deployments: [{ name: "x" }] }] })).toBeNull();
+  });
+});

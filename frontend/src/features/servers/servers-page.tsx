@@ -13,7 +13,8 @@ import { Panel } from "@/components/ui/panel";
 import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type Health, StatusBadge } from "@/components/ui/status";
-import { useUIContext } from "@/features/session/api";
+import { obsLiveQuery, rayReplicaSummary } from "@/features/dashboard/fleet";
+import { hasCap, useUIContext } from "@/features/session/api";
 import { tierLabel } from "@/features/settings/logic";
 import { api } from "@/lib/api";
 import { fmtAge } from "@/lib/format";
@@ -67,6 +68,11 @@ export function ServersPage() {
   const qc = useQueryClient();
   const servers = useQuery(serversQuery);
   const circuit = useQuery(circuitQuery);
+  const live = useQuery({ ...obsLiveQuery, enabled: hasCap(ctx, "observability") });
+  const engineByName = useMemo(
+    () => new Map((live.data?.deployments?.engines ?? []).map((e) => [e.server, e])),
+    [live.data],
+  );
   const rows = servers.data;
   const names = useMemo(() => (rows ?? []).map((s) => s.name), [rows]);
   const { views, recheck } = useHealth(names);
@@ -234,6 +240,29 @@ export function ServersPage() {
           {s.models.length}
         </button>
       ),
+    },
+    {
+      id: "replicas",
+      header: "Replicas",
+      align: "right",
+      className: "hidden md:table-cell",
+      sortValue: (s) => rayReplicaSummary(engineByName.get(s.name))?.running ?? -1,
+      cell: (s) => {
+        const r = rayReplicaSummary(engineByName.get(s.name));
+        if (!r) return <span className="text-caption text-ink-faint">—</span>;
+        const other = Object.entries(r.states)
+          .filter(([k]) => k !== "RUNNING")
+          .map(([k, v]) => `${v} ${k.toLowerCase()}`)
+          .join(", ");
+        return (
+          <span className="grid justify-items-end">
+            <span className="readout text-sm font-semibold text-ink">
+              {r.target != null ? `${r.running}/${r.target}` : r.running}
+            </span>
+            {other && <span className="text-micro text-warn">{other}</span>}
+          </span>
+        );
+      },
     },
     {
       id: "actions",

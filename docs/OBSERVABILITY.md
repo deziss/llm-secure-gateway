@@ -384,6 +384,10 @@ Ray Serve notes:
   (`http://head:8080, http://worker-1:8080`), or point it at a Prometheus federation endpoint.
 - The dashboard URL (`http://head:8265`) adds authoritative status, replica states and failure
   messages from `GET /api/serve/applications/`. Either URL alone is enough to monitor; both is best.
+  With neither set, the gateway tries the dashboard on the server's own host at `:8265`.
+- Replicas: each deployment shows running/target replicas, replicas in other states (starting,
+  recovering, stopping) and the node IPs they run on (from the dashboard's replica list, at most 32
+  per deployment). Model servers lists the same total in its **Replicas** column.
 - Each application and deployment appears under its server on the Deployments tab with status,
   healthy/target replicas, ongoing and queued requests, request and error rates, and mean latency.
   With Ray Serve LLM the Models tab also gets per-model KV cache, token rates and prefix-cache ratio.

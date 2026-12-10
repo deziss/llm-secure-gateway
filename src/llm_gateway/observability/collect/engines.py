@@ -529,6 +529,10 @@ def _sync_ray_models(stat: dict[str, Any]) -> None:
         stat["loaded_models"] = loaded
 
 
+MAX_RAY_REPLICAS = 32
+RAY_DASHBOARD_PORT = 8265
+
+
 def merge_ray_dashboard(stat: dict[str, Any], payload: Any) -> None:
     """Overlay authoritative status from ``GET /api/serve/applications/`` onto ray_apps."""
     if not isinstance(payload, dict):
@@ -564,6 +568,28 @@ def merge_ray_dashboard(stat: dict[str, Any], payload: Any) -> None:
                                          if isinstance(v, (int, float))}
                 if dep.get("replicas_healthy") is None:
                     dep["replicas_healthy"] = dep["replica_states"].get("RUNNING")
+            target_n = dbody.get("target_num_replicas")
+            if not isinstance(target_n, int):
+                cfg = dbody.get("deployment_config") if isinstance(dbody.get("deployment_config"), dict) else {}
+                target_n = cfg.get("num_replicas") if isinstance(cfg.get("num_replicas"), int) else None
+            if target_n is not None and dep.get("replicas_target") is None:
+                dep["replicas_target"] = target_n
+            reps = dbody.get("replicas")
+            if isinstance(reps, list):
+                dep["replicas"] = [
+                    {"id": str(rp.get("replica_id") or rp.get("actor_id") or "")[:64],
+                     "state": rp.get("state"), "node_ip": rp.get("node_ip"), "pid": _int(rp.get("pid")),
+                     "started_at": rp.get("start_time_s")}
+                    for rp in reps[:MAX_RAY_REPLICAS] if isinstance(rp, dict)
+                ]
+                if not dep.get("replica_states"):
+                    counts: dict[str, int] = {}
+                    for rp in dep["replicas"]:
+                        st = str(rp.get("state") or "UNKNOWN")
+                        counts[st] = counts.get(st, 0) + 1
+                    dep["replica_states"] = counts
+                if dep.get("replicas_healthy") is None:
+                    dep["replicas_healthy"] = sum(1 for rp in dep["replicas"] if rp.get("state") == "RUNNING")
             if dbody.get("message"):
                 dep["message"] = str(dbody["message"])[:300]
             cfg_model = _ray_user_config_model(dbody)
@@ -592,6 +618,21 @@ def _dashboard_url(target: dict) -> str | None:
 
 async def scrape_ray_serve(client: httpx.AsyncClient, target: dict, now: float) -> dict[str, Any]:
     dash = _dashboard_url(target)
+    if dash is None and not (target.get("metrics_url") or "").strip() and target.get("base_url"):
+        # Nothing configured: the Ray dashboard usually sits on the same host at :8265.
+        guess = _with_port(target["base_url"], RAY_DASHBOARD_PORT, "").rstrip("/")
+        try:
+            r = await _get(client, f"{guess}/api/serve/applications/", None)
+            payload = r.json()
+        except (httpx.HTTPError, ValueError):
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("applications"), dict):
+            stat = parse_ray_serve(target, [], now)
+            merge_ray_dashboard(stat, payload)
+            stat["ray_dashboard_error"] = None
+            stat["ray_dashboard_url"] = guess
+            stat.update(ray_health(stat))
+            return stat
     stat: dict[str, Any] | None = None
     metrics_error: str | None = None
     if (target.get("metrics_url") or "").strip():
@@ -607,7 +648,8 @@ async def scrape_ray_serve(client: httpx.AsyncClient, target: dict, now: float) 
     elif dash is None:
         raise ScrapeUnsupported(
             "Ray Serve metrics live on Ray's metrics export port, not the Serve proxy: set the "
-            "server's metrics URL (e.g. http://<head>:8080) and/or dashboard URL (:8265)")
+            "server's metrics URL (e.g. http://<head>:8080) and/or dashboard URL (:8265); "
+            "the dashboard was not found on this host at :8265")
     if stat is None:
         stat = parse_ray_serve(target, [], now)
     if dash is not None:
