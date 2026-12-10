@@ -18,6 +18,9 @@ export function formatDetail(body: unknown, fallback: string): string {
   if (typeof body !== "object") return fallback;
   const detail = (body as { detail?: unknown }).detail;
   if (typeof detail === "string") return detail;
+  // OpenAI-style errors: {detail: {error: {message}}} or {error: {message}}.
+  const nested = (detail ?? body) as { error?: { message?: unknown } };
+  if (typeof nested?.error?.message === "string") return nested.error.message;
   if (Array.isArray(detail)) {
     return detail
       .map((item: ValidationItem) => {

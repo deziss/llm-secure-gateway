@@ -160,7 +160,7 @@ export function AuditPage() {
         <form
           aria-label="Filter audit events"
           onSubmit={(e) => e.preventDefault()}
-          className="grid gap-3 border-b border-hairline p-4 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))] md:items-end"
+          className="grid gap-3 border-b border-hairline p-4 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))] md:items-start"
         >
           <Field label="Search" hint="Identity, resource or IP.">
             {(p) => (
