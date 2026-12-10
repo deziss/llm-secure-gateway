@@ -1,3 +1,16 @@
+## [2.2.1] - 2026-12-10
+
+Release Notes: ships the `024` migration that some 2.2.0 databases were already stamped with, and fixes the observability leader's Postgres lock connection holding a transaction open.
+
+### 🗄️ Database
+
+- **Migration `024_backendtype_enum_values`**: adds every current server type (`OLLAMA`, `VLLM`, `LLAMACPP`, `RAY_SERVE`, `SGLANG`, `TGI`, `TRITON`, `LMDEPLOY`, `NIM`, `XINFERENCE`, `LOCALAI`, `KSERVE`, `OPENAI`, `ANTHROPIC`, `GOOGLE`, `GROQ`, `CUSTOM`) to the Postgres `backendtype` enum when that type exists. Databases first created with `create_all` before migrations existed can have an enum-typed `backend_type` column that rejects newer server types until this runs. It is idempotent (`ADD VALUE IF NOT EXISTS`) and a no-op on SQLite or where the enum does not exist. It also fixes `migrate` failing with `Can't locate revision 024_backendtype_enum_values` on databases already stamped at `024`.
+
+### 🐛 Fixes
+
+- **Leader lock connection stayed "idle in transaction"**: the pinned connection holding the `obs:leader` Postgres advisory lock was opened in a transaction, so it held back VACUUM's xmin horizon for as long as the replica led, and a server-side `idle_in_transaction_session_timeout` would kill it and drop the lock. It now runs in autocommit (`observability/leader.py`).
+- **Leader fallback is logged**: the first failed Redis lease check now logs a warning naming the error before falling back to the Postgres lock.
+
 ## [2.2.0] - 2026-12-10
 
 Release Notes: security and correctness fixes from the v1.2.0–2.1.3 code review, observability data fixes, a GPU agent restart fix, and multi-replica operation (leader election, shared push state, cross-replica cache invalidation) plus an optional read replica, HA failover and PgBouncer hardening. Scaling guide: [docs/SCALING.md](docs/SCALING.md).

@@ -140,11 +140,23 @@ async def _acquire_pg_advisory(lock_name: str = "obs_leader", *, raise_errors: b
                 _pg_lock_conn = None
 
         conn = await engine.connect()
-        res = await conn.execute(
-            text("SELECT pg_try_advisory_lock(hashtext(:name))"),
-            {"name": lock_name},
-        )
-        acquired = bool(res.scalar())
+        # AUTOCOMMIT: the lock is session-level, so no transaction is needed.
+        # Without it SQLAlchemy autobegins and the pinned connection sits
+        # "idle in transaction" forever, holding back VACUUM's xmin horizon
+        # (and getting killed by idle_in_transaction_session_timeout).
+        try:
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            res = await conn.execute(
+                text("SELECT pg_try_advisory_lock(hashtext(:name))"),
+                {"name": lock_name},
+            )
+            acquired = bool(res.scalar())
+        except BaseException:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+            raise
         if acquired:
             _pg_lock_conn = conn
             return True
@@ -246,6 +258,8 @@ async def _leader_without_redis(lease_key: str, ttl_s: int, exc: Exception) -> b
     now = time.monotonic()
     if _redis_fail_since is None:
         _redis_fail_since = now
+        logger.warning("leader: Redis lease check failed (%s: %s); falling back to the PG lock",
+                       type(exc).__name__, exc)
     pg_res = await _acquire_pg_advisory(lease_key)
     if pg_res is not None:
         if not pg_res:

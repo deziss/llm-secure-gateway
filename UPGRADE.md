@@ -1,5 +1,12 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.1: migration 024 & leader lock fix
+
+Gateway and frontend are `2.2.1`; `llm-gpu-agent` stays at `2.2.0` (no agent changes).
+
+1. **Run the migrations.** 2.2.1 adds `024_backendtype_enum_values` (adds every server type to the Postgres `backendtype` enum where it exists; idempotent, no-op on SQLite). Same commands as below. A database already stamped at `024` needs this release: older code fails `migrate` with `Can't locate revision`.
+2. **Restart every replica.** No configuration changes.
+
 ## Upgrading to v2.2.0: scaling, replicas & security fixes
 
 Gateway, frontend and `llm-gpu-agent` are all `2.2.0`. Scaling options are described in **[docs/SCALING.md](docs/SCALING.md)**; the new variables are in `.env.example`.

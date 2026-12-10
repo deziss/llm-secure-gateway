@@ -948,6 +948,10 @@ class _FakeLockEngine:
         eng = self
 
         class _Conn:
+            async def execution_options(self, **kw):
+                eng.isolation_level = kw.get("isolation_level")
+                return self
+
             async def execute(self, stmt, params=None):
                 eng.executed.append((str(stmt), params))
                 return SimpleNamespace(scalar=lambda: eng.acquired)
