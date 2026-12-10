@@ -17,12 +17,20 @@ import type {
   IntegrationsResponse,
   K8sCluster,
   NodeHostRow,
+  ObsPayload,
   PortReport,
   Trace,
 } from "./types";
 
 /** Live payload: the same query key as the dashboard fleet board, so both share one cache entry. */
 export { obsLiveQuery } from "@/features/dashboard/fleet";
+
+/** Export-sink status only (Data sources › Integrations). */
+export const obsSinksQuery = queryOptions({
+  queryKey: ["observability", "live", "sinks"],
+  queryFn: () => api<Partial<ObsPayload>>("/admin/observability/live?topics=sinks"),
+  refetchInterval: 10_000,
+});
 
 /** Query string from the defined, non-empty values only. */
 export function qs(o: Record<string, string | number | boolean | null | undefined>): string {

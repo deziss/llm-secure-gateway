@@ -339,3 +339,17 @@ class _FakeLookupFull(FakeLookupProc):
 
     def cmdline(self):
         return ["python"]
+
+
+def test_permission_hint_names_socket_gid(tmp_path, monkeypatch):
+    from llm_gpu_agent import containers as c
+
+    sock = tmp_path / "docker.sock"
+    sock.write_text("")
+    gid = sock.stat().st_gid
+    ep = c.resolve_endpoint({"DOCKER_HOST": f"unix://{sock}"})
+    monkeypatch.setattr(c.os, "getgroups", lambda: [])
+    monkeypatch.setattr(c.os, "getgid", lambda: gid + 1)
+    assert f"DOCKER_GID={gid}" in c.permission_hint(ep)
+    monkeypatch.setattr(c.os, "getgroups", lambda: [gid])
+    assert "SELinux" in c.permission_hint(ep)

@@ -433,12 +433,12 @@ export function IntegrationsTab({
           title="Export sinks"
           description="Where traces and metrics are sent, and whether the last export worked."
         />
-        {live.sinks.length === 0 ? (
+        {(live.sinks ?? []).length === 0 ? (
           <EmptyState title="No sinks reporting">
             Turn on an integration to see its sink here.
           </EmptyState>
         ) : (
-          <SinksTable sinks={live.sinks} />
+          <SinksTable sinks={live.sinks ?? []} />
         )}
       </Panel>
     </div>

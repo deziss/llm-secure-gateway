@@ -139,6 +139,22 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+def permission_hint(endpoint: "Endpoint") -> str:
+    """Actionable text for EACCES on the Docker socket (the usual cause: wrong DOCKER_GID)."""
+    if endpoint.kind != "unix":
+        return "PermissionError"
+    try:
+        gid = os.stat(endpoint.path).st_gid
+    except OSError:
+        return f"PermissionError on {endpoint.path}"
+    if gid in os.getgroups() or gid == os.getgid():
+        # Group matches, still denied: SELinux/AppArmor label or socket mode.
+        return (f"PermissionError on {endpoint.path} (group {gid} already granted; "
+                "check SELinux/AppArmor, e.g. security_opt: label=disable)")
+    return (f"PermissionError on {endpoint.path}: socket group is {gid}, agent is not in it; "
+            f"set DOCKER_GID={gid} and recreate the agent")
+
+
 def _http_get(endpoint: Endpoint, path: str, timeout: float, max_bytes: int) -> tuple[int, bytes]:
     """One GET. Raises OSError/TimeoutError/DockerError; never leaves the connection open."""
     if endpoint.kind == "unix":
@@ -460,6 +476,8 @@ class DockerDiscovery:
             error = str(exc)
         except (TimeoutError, socket.timeout):
             error = "timeout"
+        except PermissionError:
+            error = permission_hint(endpoint)
         except OSError as exc:
             error = type(exc).__name__
         return {"enabled": True, "error": error, "items": items}

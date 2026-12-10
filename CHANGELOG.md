@@ -1,3 +1,11 @@
+## [Unreleased]
+
+### 🐛 Fixes
+
+- **Data sources › Integrations crashed** ("Something went wrong"): the page reused the dashboard's live query (`topics=models,servers,deployments`), whose payload has no `sinks`, so the Export sinks panel read `undefined.length`. It now requests `topics=sinks` and tolerates a missing list.
+- **Docker discovery `PermissionError` says how to fix it** (agent): the agent runs as uid 10001 and reaches the Docker socket through `group_add: ${DOCKER_GID:-999}`. When the socket's group differs, the error now names it: `socket group is 998 ...; set DOCKER_GID=998 and recreate the agent` (or points at SELinux/AppArmor when the group already matches).
+- **Port access "agent did not report port data"** now says what to set: `GPU_AGENT_WATCH_PORTS` and `GPU_AGENT_TRUSTED_IPS` in that host's agent environment, then recreate the container.
+
 ## [2.2.1] - 2026-12-10
 
 Release Notes: fixes adding a model server (and creating users or projects) failing on Postgres with `invalid input value for enum backendtype` or `type "backendtype" does not exist`, ships the `024` migration some 2.2.0 databases were already stamped with, and fixes the observability leader's Postgres lock connection holding a transaction open. Adds media bridges (vision, speech-to-text, text-to-speech) for text-only models, recovery when a text-only model rejects images, and per-client-agent output profiles.

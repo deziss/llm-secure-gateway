@@ -651,6 +651,13 @@ def build_deployed_servers_map(
     return mapped
 
 
+NO_PORT_DATA_HINT = (
+    "agent is not watching ports: set GPU_AGENT_WATCH_PORTS (e.g. 13313) and "
+    "GPU_AGENT_TRUSTED_IPS in this host's agent environment, then recreate it "
+    "(docker compose --profile gpu up -d --force-recreate llm-gpu-agent)"
+)
+
+
 def build_report(
     snapshot: dict[str, Any] | None,
     *,
@@ -691,7 +698,7 @@ def build_report(
                 "url": host.get("url"),
                 "agent_ok": False,
                 "reporting": False,
-                "error": host.get("error") or "agent did not report port data",
+                "error": host.get("error") or NO_PORT_DATA_HINT,
                 "ports": [],
                 "ports_watched": 0,
                 "hits": 0,

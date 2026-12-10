@@ -3,7 +3,7 @@ import { getRouteApi } from "@tanstack/react-router";
 import { useCallback } from "react";
 import { Badge, Page, PageHeader } from "@/components/ui/page";
 import { Tabs } from "@/components/ui/tabs";
-import { obsLiveQuery } from "@/features/observability/api";
+import { obsSinksQuery } from "@/features/observability/api";
 import { GpuHostAdmin, K8sAdmin, NodeHostAdmin } from "@/features/observability/host-admin";
 import { LockedPanel } from "@/features/observability/locked";
 import { PortAccessTab } from "@/features/observability/tab-alerts";
@@ -47,7 +47,7 @@ export function DataSourcesPage() {
 
   const servers = useQuery(serversQuery);
   const live = useQuery({
-    ...obsLiveQuery,
+    ...obsSinksQuery,
     enabled: tab === "integrations" && hasObs,
     retry: false,
   });
@@ -59,7 +59,7 @@ export function DataSourcesPage() {
   );
 
   const serverNames = (servers.data ?? []).map((s) => s.name);
-  const obsData = (live.data as ObsPayload | undefined) ?? EMPTY_OBS;
+  const obsData: ObsPayload = { ...EMPTY_OBS, ...(live.data ?? {}) };
   const locked = <LockedPanel tier={ctx.tier} />;
 
   return (
