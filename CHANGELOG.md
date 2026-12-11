@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+## [2.2.6] - 2026-12-11
+
+Release Notes: smaller images (gateway on Alpine without gRPC, psycopg2 or typer; GPU agent on distroless), OWASP Argon2id password parameters, and dependency, base-image and CI updates. Gateway, frontend and `llm-gpu-agent` are 2.2.6; no migrations or new settings.
+
 ### 🧹 Smaller images
 
 - **Gateway image**: Alpine (musl) base instead of Debian slim; every locked dependency ships musllinux wheels for amd64 and arm64, and the build now refuses source builds (`--only-binary`). The venv drops bundled tests, type stubs and C sources, and its extension modules are stripped. Dependencies are no longer precompiled to `.pyc` (the app's own code still is).

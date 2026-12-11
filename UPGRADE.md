@@ -1,5 +1,15 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.6: smaller images, Argon2id parameters
+
+Gateway, frontend and `llm-gpu-agent` are `2.2.6`; no migrations or new settings. Restart every replica and update every GPU host's agent.
+
+- **Gateway image is Alpine-based.** It has `sh` but not `bash` (`docker exec -it llm-gateway sh`). Roll out to one host first: musl libc can behave differently from glibc (for example DNS resolution).
+- **GPU agent image is distroless.** It has no shell; inspect it with `docker exec <agent> python3 -c ...`. It still runs as uid 10001, so `group_add` for the Docker socket is unchanged.
+- **Migrations run on asyncpg** (the app's own driver). `python scripts/migrate.py` works as before; a `DATABASE_URL` with `?ssl=...` now also applies to migrations.
+- **Passwords:** new hashes use Argon2id at OWASP's parameters. Existing passwords keep working and are re-hashed at the next login; nobody needs to reset.
+- **Admin CLI:** `python -m llm_gateway.cli create-superuser --email ... --password ...` keeps its options (argparse instead of typer).
+
 ## Upgrading to v2.2.5: cache scope and vLLM prefix-cache isolation
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.5`; no migrations. Restart every replica. Nothing changes until you choose otherwise: `CACHE_SCOPE` defaults to `project` (the 2.2.4 behaviour) and `VLLM_CACHE_SALT` to `false`. The first start clears cache entries from before 2.2.4 once. Before turning on **Isolate vLLM prefix cache**, check on one server that your vLLM version accepts `cache_salt`. See [docs/CACHING.md](docs/CACHING.md).
