@@ -2,7 +2,7 @@ import { Plus, X } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Checkbox, Field, Select } from "@/components/ui/field";
+import { Checkbox, Field, FieldAction, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import type { ModelServer } from "@/features/servers/api";
 import { api } from "@/lib/api";
@@ -225,7 +225,7 @@ export function ChainDialog({
           {v.targets.map((t, i) => (
             <div
               key={t.key}
-              className="grid gap-2 rounded-control border border-hairline p-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+              className="grid gap-2 rounded-control border border-hairline p-3 sm:grid-cols-[1fr_1fr_auto] sm:items-start"
             >
               <Field
                 label={`Priority target #${i + 1}: server`}
@@ -269,22 +269,24 @@ export function ChainDialog({
                   </>
                 )}
               </Field>
-              <div className="flex items-center justify-between gap-2 sm:justify-end">
-                <Checkbox
-                  label="Protocol translation"
-                  checked={t.translate}
-                  onChange={(e) => setTarget(i, { translate: e.target.checked })}
-                />
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  aria-label={`Remove priority target ${i + 1}`}
-                  disabled={v.targets.length === 1}
-                  onClick={() => removeTarget(i)}
-                >
-                  <X aria-hidden />
-                </Button>
-              </div>
+              <FieldAction>
+                <div className="flex min-h-9 items-center justify-between gap-2 sm:justify-end">
+                  <Checkbox
+                    label="Protocol translation"
+                    checked={t.translate}
+                    onChange={(e) => setTarget(i, { translate: e.target.checked })}
+                  />
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label={`Remove priority target ${i + 1}`}
+                    disabled={v.targets.length === 1}
+                    onClick={() => removeTarget(i)}
+                  >
+                    <X aria-hidden />
+                  </Button>
+                </div>
+              </FieldAction>
             </div>
           ))}
           <div>

@@ -55,6 +55,22 @@ export function Field({
   );
 }
 
+/**
+ * Puts a control without a label (a row's button) on the same line as the
+ * inputs of labelled Fields beside it, in a row aligned with `items-start`.
+ * A hint or error under one Field then no longer shifts the others.
+ */
+export function FieldAction({ className, children }: { className?: string; children: ReactNode }) {
+  return (
+    <div className={cn("grid gap-1.5", className)}>
+      <span aria-hidden className="hidden select-none text-caption font-medium sm:block">
+        &nbsp;
+      </span>
+      {children}
+    </div>
+  );
+}
+
 const control =
   "w-full rounded-control border border-hairline bg-inset px-3 text-sm text-ink placeholder:text-ink-faint transition-colors focus-visible:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30 aria-invalid:border-down disabled:opacity-50";
 

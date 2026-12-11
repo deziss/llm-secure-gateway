@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
 import { type Column, DataTable } from "@/components/ui/data-table";
-import { Field, Select } from "@/components/ui/field";
+import { Field, FieldAction, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Badge, EmptyState } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
@@ -132,7 +132,7 @@ export function ScopeTab({ ctx, values }: { ctx: UIContext; values: SettingValue
           description="Map an endpoint prefix to the scope a key needs. Custom rules override the built-in defaults. Changes apply within 30 seconds."
         />
         <form
-          className="grid gap-3 border-b border-hairline p-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+          className="grid gap-3 border-b border-hairline p-4 sm:grid-cols-[1fr_1fr_auto] sm:items-start"
           onSubmit={(e) => {
             e.preventDefault();
             add();
@@ -167,10 +167,12 @@ export function ScopeTab({ ctx, values }: { ctx: UIContext; values: SettingValue
               </Select>
             )}
           </Field>
-          <Button type="submit" variant="primary" loading={save.isPending}>
-            <Plus aria-hidden />
-            Add rule
-          </Button>
+          <FieldAction>
+            <Button type="submit" variant="primary" loading={save.isPending}>
+              <Plus aria-hidden />
+              Add rule
+            </Button>
+          </FieldAction>
         </form>
         <DataTable
           caption="Scope policy rules"

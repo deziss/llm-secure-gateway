@@ -2,6 +2,7 @@
 
 ### 🐛 Fixes
 
+- **Settings › Scope policy: the Endpoint prefix field sat lower than Required scope** (and the Add rule button with it): the scope's help line under the select pulled the row out of line. Rows with a hint or error now align their inputs at the top; the same fix applies to alias priority targets. New `FieldAction` wrapper keeps an unlabelled button on the inputs' line.
 - **Repeated `ERROR … Failed to fetch models from standard backend` for Ray Serve apps**: model federation polled `GET /v1/models` on custom Ray Serve apps (a Kokoro TTS app served at `/tts`), which have none, and logged an error every cycle. It now falls back to the Serve proxy's `/-/routes` (same as model sync) and logs at debug level when neither lists models.
 
 ## [2.2.3] - 2026-12-10
