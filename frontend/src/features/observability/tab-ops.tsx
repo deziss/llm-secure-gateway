@@ -6,7 +6,7 @@ import { type Column, DataTable } from "@/components/ui/data-table";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { EmptyState, Stat } from "@/components/ui/page";
+import { Badge, EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { RowActions } from "@/components/ui/row-actions";
 import { type Health, StatusBadge } from "@/components/ui/status";
@@ -22,6 +22,16 @@ const timeFmt = (iso: string) => parseUtc(iso)?.toLocaleTimeString() ?? "—";
 const statusHealth = (code: number): Health =>
   code >= 500 ? "down" : code === 429 || code >= 400 ? "warn" : "ok";
 
+type KindFilter = "all" | "model" | "internal";
+const KIND_FILTERS: { value: KindFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "model", label: "Model" },
+  { value: "internal", label: "Internal" },
+];
+/** Traces without a kind are ordinary proxied calls. */
+const traceKind = (t: Trace): "model" | "internal" =>
+  t.kind === "internal" ? "internal" : "model";
+
 export function TracesTab() {
   const q = useQuery(tracesQuery);
   const [text, setText] = useState("");
@@ -29,6 +39,7 @@ export function TracesTab() {
     "all",
   );
   const [cache, setCache] = useState<"all" | "hit" | "miss">("all");
+  const [kind, setKind] = useState<KindFilter>("all");
   const [provider, setProvider] = useState("all");
   const [open, setOpen] = useState<Trace | null>(null);
   const providers = useMemo(() => {
@@ -38,10 +49,10 @@ export function TracesTab() {
     }
     return [...set].sort((a, b) => a.localeCompare(b));
   }, [q.data]);
-  const rows = useMemo(
-    () => traceFilter(q.data ?? [], { q: text, status, cache, provider }),
-    [q.data, text, status, cache, provider],
-  );
+  const rows = useMemo(() => {
+    const list = traceFilter(q.data ?? [], { q: text, status, cache, provider });
+    return kind === "all" ? list : list.filter((t) => traceKind(t) === kind);
+  }, [q.data, text, status, cache, provider, kind]);
 
   const cols: Column<Trace>[] = [
     {
@@ -61,7 +72,12 @@ export function TracesTab() {
       id: "model",
       header: "Model",
       sortValue: (t) => t.model,
-      cell: (t) => <span className="readout truncate">{t.model}</span>,
+      cell: (t) => (
+        <span className="flex items-center gap-1.5">
+          <span className="readout truncate">{t.model}</span>
+          {t.kind === "internal" && <Badge>internal</Badge>}
+        </span>
+      ),
     },
     {
       id: "provider",
@@ -177,6 +193,22 @@ export function TracesTab() {
             </Select>
           )}
         </Field>
+        <fieldset className="grid gap-1.5 border-0 p-0">
+          <legend className="text-caption font-medium text-ink-muted">Kind</legend>
+          <div className="flex items-center gap-1">
+            {KIND_FILTERS.map((k) => (
+              <Button
+                key={k.value}
+                size="sm"
+                variant={kind === k.value ? "primary" : "secondary"}
+                aria-pressed={kind === k.value}
+                onClick={() => setKind(k.value)}
+              >
+                {k.label}
+              </Button>
+            ))}
+          </div>
+        </fieldset>
         <Button
           variant="secondary"
           size="md"

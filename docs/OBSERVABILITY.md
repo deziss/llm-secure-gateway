@@ -70,6 +70,9 @@ Since v0.15.0, the gateway stores multi-scale historical telemetry for every mod
   Returns historical min/avg/max GPU utilization, VRAM %, temperature, power, XID/ECC maxima (`gpu_metrics_1m` / `gpu_metrics_1h`), and node host CPU/RAM/disk/net timeseries (`node_metrics_1m` / `node_metrics_1h`), merging open in-memory minute samples.
 - **`GET /admin/dashboard/traffic-24h`**:
   Returns aggregated timeline buckets of request volume, token throughput, and latency distribution powering the executive dashboard timeline via the tiered rollup planner.
+- **Internal LLM calls appear in `GET /admin/observability/traces` with `kind="internal"`**: when the gateway is itself a client of its backends -- vision bridge image descriptions, audio bridge STT/TTS, recovery replays (image-free, empty-reply, context compression) and report narration -- each call is recorded as a `RequestTrace` with `kind: "internal"`, its `gateway.<component>` phase, status, duration and token usage.
+  Proxy-served client traffic keeps `kind: "model"`; the traces table can filter by kind, so gateway self-inflicted load is no longer invisible.
+  Recording lives in `observability/internal_llm.py` (`record_internal_llm_call`) and is best-effort: a telemetry failure never reaches the user's reply.
 
 ### Model Telemetry Deep-Dive Modal
 Clicking any model row on the **Observability** page opens a multi-chart diagnostic modal:

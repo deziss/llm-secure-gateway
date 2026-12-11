@@ -42,6 +42,7 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
+from ..observability.internal_llm import record_internal_llm_call
 from .context_recovery_dispatch import RetryResult, _BufferedStream, _forward_headers
 
 logger = logging.getLogger(__name__)
@@ -450,12 +451,16 @@ async def retry_if_empty(*, client, r: httpx.Response, used_url: str = "", body=
     content = json.dumps(rb).encode("utf-8")
     from ..proxy_helpers import try_backend_with_fallback
 
+    t0 = time.perf_counter()
     try:
         r2, used2, client2 = await try_backend_with_fallback(
             backend, path, "POST", _forward_headers(headers, content), None, content,
             enable_retry=False,
         )
     except Exception as exc:  # noqa: BLE001 - keep serving what we have
+        record_internal_llm_call(
+            component="empty_reply_recovery", model=model or "unknown", server=server,
+            duration_ms=(time.perf_counter() - t0) * 1000.0, error_type=type(exc).__name__)
         logger.warning("Empty-reply retry failed for model '%s': %s", model, exc)
         salvaged = _from_reasoning(first, body) if first else None
         if salvaged:
@@ -474,6 +479,10 @@ async def retry_if_empty(*, client, r: httpx.Response, used_url: str = "", body=
         data = None
     finally:
         await r2.aclose()
+    record_internal_llm_call(
+        component="empty_reply_recovery", model=model or "unknown", server=server,
+        status_code=r2.status_code, response=data if isinstance(data, dict) else None,
+        duration_ms=(time.perf_counter() - t0) * 1000.0)
     if not isinstance(data, dict):  # not a completion we can read: pass it on as it came
         passed = httpx.Response(200, headers={k: v for k, v in r2.headers.items()
                                               if k.lower() not in ("content-length", "content-encoding")},

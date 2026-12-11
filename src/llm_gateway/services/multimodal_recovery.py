@@ -29,9 +29,11 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Optional
 
 from ..cache import TTLCache
+from ..observability.internal_llm import record_internal_llm_call
 
 logger = logging.getLogger(__name__)
 
@@ -252,14 +254,23 @@ async def retry_without_images(*, client, r, used_url: str = "", body=None, path
     content = _serialize(stripped)
     from ..proxy_helpers import try_backend_with_fallback
 
+    t0, status, err = time.perf_counter(), 0, None
     try:
         r2, used2, client2 = await try_backend_with_fallback(
             backend, path, "POST", _forward_headers(headers, content), None, content,
             enable_retry=False,
         )
+        status = r2.status_code
     except Exception as exc:  # noqa: BLE001 - keep serving the original error
+        err = type(exc).__name__
         logger.warning("Image-free retry failed for model '%s': %s", model, exc)
         return RetryResult(response=r, used_url=used_url, client=client)
+    finally:
+        record_internal_llm_call(
+            component="multimodal_recovery", model=model or "unknown",
+            server=server, status_code=status,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            error_type=err, owner_id=(ctx or {}).get("owner_id") if isinstance(ctx, dict) else None)
     try:
         await r.aclose()
     except Exception:  # pragma: no cover

@@ -29,6 +29,7 @@ Documented assumptions
 """
 import base64
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -39,6 +40,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_session, get_read_session
+from ..observability.internal_llm import record_internal_llm_call, parse_json_dict
 from ..models import (
     GpuMetrics1h,
     GpuMetrics1m,
@@ -704,15 +706,27 @@ async def _narrative(session: AsyncSession, gen: GeneratorRef,
             "latency, GPU or memory pressure) and what to do next. No markdown, no "
             "bullet lists, no headings.\n\n" + _metrics_digest(report)
         )
-        async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
-            resp = await client.post(
-                f"{backend.base_url.rstrip('/')}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {backend.api_key or ''}",
-                         "Content-Type": "application/json"},
-                json={"model": gen.model,
-                      "messages": [{"role": "user", "content": prompt}],
-                      "max_tokens": LLM_MAX_TOKENS, "stream": False},
-            )
+        t0, status, parsed, err = time.perf_counter(), 0, None, None
+        try:
+            async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+                resp = await client.post(
+                    f"{backend.base_url.rstrip('/')}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {backend.api_key or ''}",
+                             "Content-Type": "application/json"},
+                    json={"model": gen.model,
+                          "messages": [{"role": "user", "content": prompt}],
+                          "max_tokens": LLM_MAX_TOKENS, "stream": False},
+                )
+            status = resp.status_code
+            parsed = parse_json_dict(resp.content)
+        except Exception as exc:  # noqa: BLE001 - trace the call, then degrade below
+            err = type(exc).__name__
+            raise
+        finally:
+            record_internal_llm_call(
+                component="reports_narration", model=gen.model, server=gen.server,
+                status_code=status, duration_ms=(time.perf_counter() - t0) * 1000.0,
+                response=parsed, error_type=err)
         if resp.status_code != 200:
             logger.info("reports: generator %s/%s returned HTTP %s; table-only PDF",
                         gen.server, gen.model, resp.status_code)

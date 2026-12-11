@@ -47,6 +47,7 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 
 from ..cache import TTLCache
+from ..observability.internal_llm import record_internal_llm_call, parse_json_dict
 
 logger = logging.getLogger(__name__)
 
@@ -197,16 +198,28 @@ class _Upstream:
 
         headers = _forward_headers(self._headers, content)
         headers["content-type"] = content_type
-        r, _used, client = await try_backend_with_fallback(
-            self._backend, path, "POST", headers, None, content, timeout=TIMEOUT_S, enable_retry=False,
-        )
+        t0, status, err, raw = time.perf_counter(), 0, None, b""
         try:
-            raw = await r.aread()
+            r, _used, client = await try_backend_with_fallback(
+                self._backend, path, "POST", headers, None, content, timeout=TIMEOUT_S, enable_retry=False,
+            )
+            try:
+                raw = await r.aread()
+            finally:
+                await r.aclose()
+                if client is not None:
+                    await client.aclose()
+            status = r.status_code
+            return status, raw, r.headers.get("content-type", "")
+        except Exception as exc:  # noqa: BLE001 - trace, then let the caller report the failure
+            err = type(exc).__name__
+            raise
         finally:
-            await r.aclose()
-            if client is not None:
-                await client.aclose()
-        return r.status_code, raw, r.headers.get("content-type", "")
+            record_internal_llm_call(
+                component="audio_bridge", model=self.model, server=getattr(self._backend, "name", None),
+                status_code=status, duration_ms=(time.perf_counter() - t0) * 1000.0,
+                response=parse_json_dict(raw) if status < 400 else None,
+                error_type=err, owner_id=self.owner_id)
 
 
 def _multipart(fields: dict, file_bytes: bytes, filename: str, mime: str) -> tuple[bytes, str]:

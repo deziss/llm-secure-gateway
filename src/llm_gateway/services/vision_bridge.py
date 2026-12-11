@@ -28,9 +28,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from typing import Any, Optional
 
 from ..cache import TTLCache
+from ..observability.internal_llm import record_internal_llm_call
 
 logger = logging.getLogger(__name__)
 
@@ -162,22 +164,36 @@ class _Describer:
                 ]}],
             }
             content = json.dumps(payload).encode("utf-8")
-            r, _used, client = await try_backend_with_fallback(
-                self._backend, "v1/chat/completions", "POST",
-                _forward_headers(self._headers, content), None, content,
-                timeout=TIMEOUT_S, enable_retry=False,
-            )
+            t0, status, parsed, err = time.perf_counter(), 0, None, None
             try:
-                raw = await r.aread()
+                r, _used, client = await try_backend_with_fallback(
+                    self._backend, "v1/chat/completions", "POST",
+                    _forward_headers(self._headers, content), None, content,
+                    timeout=TIMEOUT_S, enable_retry=False,
+                )
+                try:
+                    raw = await r.aread()
+                finally:
+                    await r.aclose()
+                    if client is not None:
+                        await client.aclose()
+                status = r.status_code
+                if r.status_code >= 400:
+                    raise RuntimeError(f"vision model HTTP {r.status_code}: {raw[:200]!r}")
+                parsed = json.loads(raw)
+                text = _description_text(parsed)
+                if not text:
+                    raise RuntimeError("vision model returned no text")
+            except Exception as exc:  # noqa: BLE001 - trace it, then let the caller degrade
+                err = type(exc).__name__
+                raise
             finally:
-                await r.aclose()
-                if client is not None:
-                    await client.aclose()
-            if r.status_code >= 400:
-                raise RuntimeError(f"vision model HTTP {r.status_code}: {raw[:200]!r}")
-            text = _description_text(json.loads(raw))
-            if not text:
-                raise RuntimeError("vision model returned no text")
+                bt = getattr(self._backend.backend_type, "value", self._backend.backend_type)
+                record_internal_llm_call(
+                    component="vision", model=self.cfg["model"], provider=str(bt or "internal"),
+                    server=getattr(self._backend, "name", None), status_code=status,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0, response=parsed,
+                    error_type=err, owner_id=self.owner_id)
             _captions.set(key, text)
             return text
 

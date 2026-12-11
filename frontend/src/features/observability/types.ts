@@ -267,6 +267,8 @@ export interface Trace {
   cache_hit: boolean;
   error_type: string | null;
   phases: Record<string, number>;
+  /** "internal" = LLM call the gateway made itself (vision/audio/recovery/narration). */
+  kind?: string;
 }
 
 export type Severity = "info" | "warning" | "critical" | (string & {});

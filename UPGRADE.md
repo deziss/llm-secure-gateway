@@ -1,5 +1,12 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.8: internal LLM calls in Traces
+
+Gateway, frontend and `llm-gpu-agent` are `2.2.8`; no migrations or new settings. Restart every replica.
+
+- LLM calls the gateway makes itself (vision bridge, audio bridge STT/TTS, recovery replays, report narration) now appear in `GET /admin/observability/traces` with `kind: "internal"`; proxied client traffic keeps `kind: "model"`.
+- The traces tab has an All / Model / Internal filter and shows an `internal` badge. Dashboards or exporters that consume `/traces` can filter on `kind` if they only want client traffic.
+
 ## Upgrading to v2.2.7: empty-reply recovery
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.7`; no migrations or new settings. Restart every replica.

@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [2.2.8] - 2026-12-11
+
+Release Notes: LLM calls the gateway makes itself — vision descriptions, audio transcription/synthesis, recovery replays and report narration — now show up in Traces marked `internal`, with their own filter. Gateway, frontend and `llm-gpu-agent` are 2.2.8; no migrations or new settings.
+
+### 🔍 Internal LLM calls in Traces
+
+- **`kind="internal"` traces**: the vision bridge (image descriptions), audio bridge (STT/TTS), recovery replays (image-free, empty-reply, context compression) and report narration each record a `RequestTrace` with `kind: "internal"`, a `gateway.<component>` phase, status, duration and token usage. Proxied client traffic keeps `kind: "model"`.
+- **Traces filter + badge**: the traces table gained an All / Model / Internal filter and an `internal` badge on the model column, so gateway self-inflicted load is no longer invisible.
+- Recording is best-effort (`observability/internal_llm.py`): a telemetry failure never reaches the user's reply.
+
 ## [2.2.7] - 2026-12-11
 
 Release Notes: coding models that answer with nothing (seen with qwen3-coder-next in VS Code Copilot) are replayed in a way that avoids the same failure, tool calls written as text become real tool calls, and the error says what came back. Gateway, frontend and `llm-gpu-agent` are 2.2.7; no migrations or new settings.

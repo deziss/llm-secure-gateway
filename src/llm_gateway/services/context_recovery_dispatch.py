@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -25,6 +26,7 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
 from .. import config
+from ..observability.internal_llm import record_internal_llm_call
 from .body_budget import body_size, messages_from
 from .context_recovery import (
     ContextRecoverer,
@@ -107,24 +109,36 @@ def _make_sender(helper_backend, helper_headers: dict, path: str):
 
     async def _send(payload: dict):
         content = _serialize(payload)
-        r, _used, client = await try_backend_with_fallback(
-            helper_backend, _digest_path(path), "POST",
-            _forward_headers(helper_headers, content), None, content,
-            timeout=DIGEST_TIMEOUT, enable_retry=False,
-        )
+        t0, status, err, data = time.perf_counter(), 0, None, None
+        r = client = None
         try:
+            r, _used, client = await try_backend_with_fallback(
+                helper_backend, _digest_path(path), "POST",
+                _forward_headers(helper_headers, content), None, content,
+                timeout=DIGEST_TIMEOUT, enable_retry=False,
+            )
             # `try_backend_with_fallback` always hands back an open stream, and
             # httpx refuses `.json()`/`.text` until the body is buffered. Reading
             # here is also what lets a non-JSON error page become a probe string.
             raw = await r.aread()
+            status = r.status_code
             try:
                 data = json.loads(raw)
             except Exception:
                 data = {"error": {"message": raw[:ERR_PROBE_BYTES].decode("utf-8", "replace")}}
+        except Exception as exc:  # noqa: BLE001 - trace the digest call, then let recovery decide
+            err = type(exc).__name__
+            raise
         finally:
-            await r.aclose()
+            if r is not None:
+                await r.aclose()
             if client is not None:
                 await client.aclose()
+            record_internal_llm_call(
+                component="context_recovery", model=str(payload.get("model") or "unknown"),
+                server=helper_backend.name, status_code=status,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                response=data if isinstance(data, dict) else None, error_type=err)
         if not isinstance(data, dict):
             data = {"choices": [{"message": {"content": str(data)}}]}
         return r.status_code, data
@@ -300,14 +314,22 @@ async def retry_with_compressed_body(*, client, r: httpx.Response, used_url: str
     content = _serialize(reduced)
     from ..proxy_helpers import try_backend_with_fallback
 
+    t0, status, err = time.perf_counter(), 0, None
     try:
         r2, used_url, client2 = await try_backend_with_fallback(
             backend, path, "POST", _forward_headers(headers, content), None, content,
             enable_retry=False,
         )
+        status = r2.status_code
     except Exception as exc:  # noqa: BLE001 - keep serving the original error
+        err = type(exc).__name__
         logger.warning("Context recovery retry failed for model '%s': %s", model, exc)
         return None
+    finally:
+        record_internal_llm_call(
+            component="context_recovery", model=model or "unknown",
+            server=getattr(backend, "name", None), status_code=status,
+            duration_ms=(time.perf_counter() - t0) * 1000.0, error_type=err)
 
     # The rejected response is only discarded once the retry is in hand, so a
     # failed recovery leaves the client's error untouched. The pooled client

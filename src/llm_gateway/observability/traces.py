@@ -20,6 +20,9 @@ class RequestTrace(BaseModel):
     cache_hit: bool = False
     error_type: Optional[str] = None
     phases: Dict[str, float] = Field(default_factory=dict)
+    #: "model" for proxied client traffic; "internal" for LLM calls the gateway
+    #: makes itself (vision bridge, audio, recovery retries, report narration).
+    kind: str = "model"
 
 
 class TraceRingBuffer:
