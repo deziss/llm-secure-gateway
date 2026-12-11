@@ -1225,14 +1225,23 @@ class Conn:
     def __exit__(self, *exc):
         return False
 
+class AsyncConn:
+    # env.py runs migrations on the app's async driver via run_sync.
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *exc):
+        return False
+    async def run_sync(self, fn):
+        return fn(Conn())
+
 class Engine:
     def connect(self):
-        return Conn()
-    def dispose(self):
+        return AsyncConn()
+    async def dispose(self):
         events.append(["dispose"])
 
-import sqlalchemy
-sqlalchemy.engine_from_config = lambda *a, **k: Engine()
+import sqlalchemy.ext.asyncio
+sqlalchemy.ext.asyncio.async_engine_from_config = lambda *a, **k: Engine()
 
 class Cfg:
     config_file_name = None

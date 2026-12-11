@@ -180,6 +180,24 @@ class TestPhoenixProjectTracing:
         finally:
             root_span.end()
 
+    def test_env_per_tenant_provider_exports_otlp_http(self, monkeypatch):
+        """Env-configured per-tenant projects export over OTLP/HTTP to /v1/traces,
+        with the project name on the resource (no phoenix.otel / gRPC needed)."""
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from llm_gateway.telemetry.tracing import PhoenixTraceManager
+
+        monkeypatch.setenv("ENABLE_TELEMETRY", "true")
+        monkeypatch.setenv("PHOENIX_PROJECT_PER_TENANT", "true")
+        monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://phoenix:6006")
+        PhoenixTraceManager.get_tracer("tenant-d", "vllm")
+        provider = PhoenixTraceManager._tracers["gateway-tenant-d-vllm"]
+        assert provider.resource.attributes["openinference.project.name"] == "gateway-tenant-d-vllm"
+        exporters = [getattr(p, "span_exporter", None) or getattr(getattr(p, "_batch_processor", None), "_exporter", None)
+                     for p in provider._active_span_processor._span_processors]
+        otlp = [e for e in exporters if isinstance(e, OTLPSpanExporter)]
+        assert otlp and otlp[0]._endpoint == "http://phoenix:6006/v1/traces"
+        provider.shutdown()
+
     def test_phoenix_project_per_tenant_disabled_in_env(self, monkeypatch):
         """When PHOENIX_PROJECT_PER_TENANT is false, per-tenant projects are not created."""
         from llm_gateway.telemetry.tracing import PhoenixTraceManager

@@ -19,8 +19,12 @@
 #   * `.dockerignore` keeps `.git`, `.env*`, `tests/` and local tool state out of
 #     the build context, so nothing sensitive can be COPYed by accident.
 #   * No pip, setuptools, wheel or build tooling survives in the final image.
+#   * Size: Alpine (musl) base; every locked package ships musllinux wheels for
+#     amd64 and arm64, so nothing is compiled. The venv is pruned (bundled tests,
+#     type stubs, C sources) and its extension modules stripped. Dependencies are
+#     not precompiled to .pyc; only the app's own code is.
 
-ARG PYTHON_IMAGE=python:3.14.7-slim
+ARG PYTHON_IMAGE=python:3.14.7-alpine
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.6
 ARG NODE_IMAGE=node:24-alpine
 
@@ -55,8 +59,9 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONFAULTHANDLER=1 \
     # Never let uv fetch a different interpreter than the base image's.
     UV_PYTHON_DOWNLOADS=never \
-    # Precompile .py -> .pyc at install time: faster start-up, ~+2 MB for -O0.
-    UV_COMPILE_BYTECODE=1 \
+    # Dependencies stay as .py (saves ~30 MB); the app's own code is compiled
+    # in the runtime stage.
+    UV_COMPILE_BYTECODE=0 \
     # Cross-layer copies of the venv must not use hardlinks.
     UV_LINK_MODE=copy
 WORKDIR /app
@@ -66,13 +71,22 @@ WORKDIR /app
 # ─────────────────────────────────────────────────────────────────────────────
 FROM base AS builder
 COPY --from=uv /uv /usr/local/bin/uv
+# binutils for `strip` only; the builder stage is discarded.
+RUN apk add --no-cache binutils
 # Lock first: this layer is cached until a dependency genuinely changes.
 COPY requirements.base.txt pyproject.toml README.md ./
+# --only-binary: a package without a musllinux wheel fails here, loudly, instead
+# of needing a compiler.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv /opt/venv \
- && uv pip install --python /opt/venv/bin/python --no-deps -r requirements.base.txt \
+ && uv pip install --python /opt/venv/bin/python --no-deps --only-binary :all: -r requirements.base.txt \
  # The project itself, with --no-deps so uv does not re-resolve: deps above win.
- && uv pip install --python /opt/venv/bin/python --no-deps .
+ && uv pip install --python /opt/venv/bin/python --no-deps . \
+ # Prune what nothing imports at runtime, then strip extension modules.
+ && find /opt/venv -depth \( -type d \( -name tests -o -name __pycache__ \) \
+        -o -type f \( -name '*.pyi' -o -name '*.pyx' -o -name '*.pxd' -o -name '*.c' -o -name '*.h' \) \) \
+        -exec rm -rf {} + \
+ && find /opt/venv -name '*.so' -type f -exec strip --strip-unneeded {} +
 
 # ─────────────────────────────────────────────────────────────────────────────
 # test-builder — builder + the `[test]` extra (CI only, never published)
@@ -80,7 +94,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM builder AS test-builder
 COPY requirements.test.txt ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python /opt/venv/bin/python --no-deps -r requirements.test.txt
+    uv pip install --python /opt/venv/bin/python --no-deps --only-binary :all: -r requirements.test.txt
 
 # ─────────────────────────────────────────────────────────────────────────────
 # runtime — the published image
@@ -91,8 +105,9 @@ LABEL org.opencontainers.image.title="llm-secure-gateway" \
       org.opencontainers.image.source="https://github.com/deziss/llm-secure-gateway" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
-# Unprivileged runtime user (uid 1000, unchanged from the previous image).
-RUN useradd --create-home --uid 1000 --user-group --shell /usr/sbin/nologin gateway
+# Unprivileged runtime user (uid/gid 1000, unchanged from the previous image).
+RUN addgroup -g 1000 gateway \
+ && adduser -D -u 1000 -G gateway -s /sbin/nologin gateway
 
 COPY --from=builder /opt/venv /opt/venv
 # App code. Email templates and static assets live inside the package, so `src`
@@ -105,6 +120,8 @@ COPY --from=frontend --chown=gateway:gateway /build/src/llm_gateway/static/app .
 COPY --chown=gateway:gateway alembic.ini ./alembic.ini
 COPY --chown=gateway:gateway alembic ./alembic
 COPY --chown=gateway:gateway scripts ./scripts
+# Precompile the app's own code (dependencies stay .py, see `base`).
+RUN python -m compileall -q -j 0 src alembic scripts && chown -R gateway:gateway src alembic scripts
 
 USER gateway
 EXPOSE 8000

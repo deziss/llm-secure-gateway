@@ -4,7 +4,6 @@ from typing import Dict, Optional
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from phoenix.otel import register
 
 from .config import telemetry_enabled
 
@@ -84,14 +83,16 @@ class PhoenixTraceManager:
         if project_name not in cls._tracers:
             try:
                 endpoint, headers = cls._resolve_target()
-                tracer_provider = register(
-                    project_name=project_name,
-                    endpoint=endpoint,
-                    headers=headers,
-                    batch=True,
-                    auto_instrument=False,
-                    set_global_tracer_provider=False
-                )
+                # Same as phoenix.otel.register(batch=True) for a /v1/traces
+                # endpoint (OTLP over HTTP), without its gRPC dependency.
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+                from opentelemetry.sdk.trace.export import BatchSpanProcessor
+                from .setup import build_resource
+
+                tracer_provider = TracerProvider(
+                    resource=build_resource({"openinference.project.name": project_name}))
+                tracer_provider.add_span_processor(BatchSpanProcessor(
+                    OTLPSpanExporter(endpoint=endpoint, headers=headers or None)))
                 # Non-Phoenix sinks (OTLP, Langfuse, ...) also see tenant spans.
                 from ..observability.export.sinks import shared_span_processors
                 for proc in shared_span_processors():
