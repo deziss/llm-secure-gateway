@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import dataclass
 import json
 import logging
 import math
@@ -123,6 +124,87 @@ def compute_cache_key(model: str, messages: list, temperature: float = 1.0,
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+KEY_VERSION = "v2"
+
+# Request fields that change the answer. Everything else (stream, stream_options,
+# user, metadata, ...) is left out so it does not split the cache.
+_KEY_FIELDS = (
+    "messages", "prompt", "input", "system", "tools", "tool_choice", "functions", "function_call",
+    "parallel_tool_calls", "response_format", "temperature", "top_p", "top_k", "min_p", "seed",
+    "stop", "n", "max_tokens", "max_completion_tokens", "presence_penalty", "frequency_penalty",
+    "repetition_penalty", "logit_bias", "logprobs", "top_logprobs", "reasoning_effort", "thinking",
+    "encoding_format", "dimensions", "modalities", "audio",
+)
+
+
+def tenant_scope(owner_id: Optional[str]) -> str:
+    """Cache partition for one project: answers are never shared across projects."""
+    return f"owner:{owner_id or 'anonymous'}"
+
+
+def request_cache_key(body: dict, model: str, tenant: str) -> str:
+    """Exact-match key: tenant, model and every request field that changes the answer."""
+    fields = {k: body[k] for k in _KEY_FIELDS if k in body}
+    payload = json.dumps({"v": KEY_VERSION, "tenant": tenant, "model": model, "req": fields},
+                         sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def semantic_eligible(body: dict) -> bool:
+    """Similarity matching only for plain chat: never tool turns or structured output."""
+    if any(body.get(k) for k in ("tools", "functions", "tool_choice", "response_format")):
+        return False
+    for m in body.get("messages") or []:
+        if isinstance(m, dict) and (m.get("role") in ("tool", "function") or m.get("tool_calls")):
+            return False
+    return True
+
+
+@dataclass
+class CacheLookup:
+    """What the store side needs to write the answer under the lookup's key."""
+    key: Optional[str] = None
+    tenant: Optional[str] = None
+    prompt: Optional[str] = None
+    hit: Optional[dict] = None
+    headers: Optional[dict] = None
+
+    @property
+    def active(self) -> bool:
+        return self.key is not None
+
+
+async def lookup(body, model: Optional[str], owner_id: Optional[str], session, config_service) -> CacheLookup:
+    """Exact then semantic lookup, scoped to the caller's project.
+
+    Call it only after auth, model permission and input guardrails have passed.
+    """
+    exact_on = str(await config_service.get_setting(session, "ENABLE_EXACT_CACHE", "false")).lower() == "true"
+    sem_on = str(await config_service.get_setting(session, "ENABLE_SEMANTIC_CACHE", "false")).lower() == "true"
+    if not (exact_on or sem_on) or not isinstance(body, dict) or not is_cacheable(body):
+        return CacheLookup()
+    tenant = tenant_scope(owner_id)
+    m = model or "unknown"
+    out = CacheLookup(key=request_cache_key(body, m, tenant), tenant=tenant)
+    if exact_on:
+        hit = await get_cached(out.key, session)
+        if hit:
+            out.hit, out.headers = hit, {"X-Cache": "HIT"}
+            return out
+    if sem_on and semantic_eligible(body):
+        out.prompt = extract_prompt(body) or None
+        if out.prompt:
+            try:
+                threshold = float(await config_service.get_setting(session, "SEMANTIC_CACHE_THRESHOLD", "0.85"))
+            except (ValueError, TypeError):
+                threshold = 0.85
+            res = await get_semantic_cached(m, out.prompt, threshold=threshold, session=session, tenant=tenant)
+            if res:
+                out.hit = res[0]
+                out.headers = {"X-Cache": "SEMANTIC-HIT", "X-Cache-Similarity": str(res[1])}
+    return out
+
+
 def is_cacheable(body: dict) -> bool:
     """Determine if a request is cacheable (non-streaming, deterministic)."""
     if not isinstance(body, dict):
@@ -182,7 +264,7 @@ async def get_cached(cache_key: str, session: Optional[AsyncSession] = None) -> 
 
 
 def store_semantic_cache(
-    model: str, prompt: str, response: dict, ttl_seconds: int = 3600
+    model: str, prompt: str, response: dict, ttl_seconds: int = 3600, tenant: Optional[str] = None
 ) -> None:
     """Index prompt and response for semantic similarity lookups."""
     if not prompt or not response:
@@ -196,6 +278,7 @@ def store_semantic_cache(
     _semantic_index = [e for e in _semantic_index if e["expires_at"] > now]
 
     _semantic_index.append({
+        "tenant": tenant,
         "model": model,
         "prompt": prompt,
         "vector": vec,
@@ -207,7 +290,8 @@ def store_semantic_cache(
 
 
 async def get_semantic_cached(
-    model: str, prompt: str, threshold: float = 0.85, session: Optional[AsyncSession] = None
+    model: str, prompt: str, threshold: float = 0.85, session: Optional[AsyncSession] = None,
+    tenant: Optional[str] = None,
 ) -> Optional[Tuple[dict, float]]:
     """Semantic cache lookup using Cosine Similarity threshold against previously cached prompts.
 
@@ -225,7 +309,7 @@ async def get_semantic_cached(
     best_sim = 0.0
 
     for entry in _semantic_index:
-        if entry["model"] != model:
+        if entry["model"] != model or entry.get("tenant") != tenant:
             continue
         if entry["expires_at"] <= now:
             continue
@@ -247,6 +331,7 @@ async def store_cached(
     ttl_seconds: int = 3600,
     session: Optional[AsyncSession] = None,
     prompt: Optional[str] = None,
+    tenant: Optional[str] = None,
 ) -> None:
     """Store a response in all available cache tiers (Exact + Semantic)."""
     response_json = json.dumps(response, separators=(",", ":"))
@@ -264,7 +349,7 @@ async def store_cached(
 
     # 3. Semantic similarity index
     if prompt:
-        store_semantic_cache(model, prompt, response, ttl_seconds)
+        store_semantic_cache(model, prompt, response, ttl_seconds, tenant=tenant)
 
     # 4. DB (for persistence across restarts)
     if session:

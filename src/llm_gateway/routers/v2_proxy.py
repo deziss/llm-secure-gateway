@@ -114,11 +114,7 @@ async def direct_proxy(
     # routes set this while resolving aliases; it was never set here, so every
     # /direct/... request raised NameError and returned 500.
     fallback_chain_id = None
-    # Direct mode doesn't consult the response cache, so it doesn't populate it
-    # either. These were also never defined here; a non-streaming direct call
-    # would have hit a NameError while writing the response.
-    cache_key = None
-    enable_semantic_cache = "false"
+    # Direct mode neither consults nor populates the response cache.
 
     # 1. Fast-Path Optimization check
     enable_fast_path = await config_service.get_setting(session, "ENABLE_FAST_PATH_OPTIMIZATIONS", "false")
@@ -264,30 +260,6 @@ async def direct_proxy(
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 
-                if not cancelled and not is_streaming and _tts_plan is None and (cache_key or str(enable_semantic_cache).lower() == "true"):
-                    try:
-                        from ..services.cache_service import store_cached, extract_prompt, compute_cache_key
-                        full_body_str = b"".join(chunks).decode("utf-8", errors="ignore")
-                        from ..services.json_healer import heal_json
-                        ok, parsed_json, _ = heal_json(full_body_str)
-                        resp_json = parsed_json if (ok and isinstance(parsed_json, dict)) else json.loads(full_body_str)
-                        prompt_text = extract_prompt(body) if isinstance(body, dict) else None
-                        eff_key = cache_key or compute_cache_key(
-                            model or "unknown",
-                            body.get("messages", []) if isinstance(body, dict) else [],
-                            body.get("temperature", 1.0) if isinstance(body, dict) else 1.0,
-                            body.get("max_tokens") if isinstance(body, dict) else None,
-                        )
-                        await store_cached(
-                            cache_key=eff_key,
-                            response=resp_json,
-                            model=model or "unknown",
-                            input_tokens=in_tokens,
-                            output_tokens=out_tokens,
-                            prompt=prompt_text,
-                        )
-                    except Exception as e:
-                        logger.debug("Failed to store cache: %s", e)
 
             from ..proxy_helpers import output_guardrail_kwargs, output_pii_kwargs
             _gen = stream_with_telemetry(
@@ -512,39 +484,6 @@ async def dynamic_proxy(
             raise HTTPException(status_code=400,
                                 detail=f"Semantic prompt validation: {verdict.get('reason', 'blocked')}")
 
-    # 0c. Cache lookup (Exact + Semantic)
-    enable_cache = await config_service.get_setting(session, "ENABLE_EXACT_CACHE", "false")
-    enable_semantic_cache = await config_service.get_setting(session, "ENABLE_SEMANTIC_CACHE", "false")
-    cache_key = None
-    if (str(enable_cache).lower() == "true" or str(enable_semantic_cache).lower() == "true") and isinstance(body, dict):
-        from ..services.cache_service import is_cacheable, compute_cache_key, get_cached, get_semantic_cached, extract_prompt
-        if is_cacheable(body):
-            if str(enable_cache).lower() == "true":
-                cache_key = compute_cache_key(
-                    model or "unknown",
-                    body.get("messages", []),
-                    body.get("temperature", 1.0),
-                    body.get("max_tokens"),
-                )
-                cached_resp = await get_cached(cache_key, session)
-                if cached_resp:
-                    return JSONResponse(content=cached_resp, headers={"X-Cache": "HIT"})
-
-            if str(enable_semantic_cache).lower() == "true":
-                prompt_text = extract_prompt(body)
-                if prompt_text:
-                    try:
-                        threshold = float(await config_service.get_setting(session, "SEMANTIC_CACHE_THRESHOLD", "0.85"))
-                    except (ValueError, TypeError):
-                        threshold = 0.85
-                    sem_res = await get_semantic_cached(model or "unknown", prompt_text, threshold=threshold, session=session)
-                    if sem_res:
-                        sem_resp, sim_score = sem_res
-                        return JSONResponse(
-                            content=sem_resp,
-                            headers={"X-Cache": "SEMANTIC-HIT", "X-Cache-Similarity": str(sim_score)},
-                        )
-
     # 1. Fast-Path Optimization check
     enable_fast_path = await config_service.get_setting(session, "ENABLE_FAST_PATH_OPTIMIZATIONS", "false")
     if str(enable_fast_path).lower() == "true":
@@ -597,6 +536,14 @@ async def dynamic_proxy(
 
         if not is_admin_ui:
             await check_owner_permissions(session, owner_id, backend, path, model)
+
+        # Cache lookup only once the caller may use this model and endpoint,
+        # scoped to the caller's project.
+        from ..services import cache_service
+        cache_lookup = await cache_service.lookup(body, model, owner_id, session, config_service)
+        if cache_lookup.hit is not None:
+            span.set_attribute("cache", cache_lookup.headers.get("X-Cache", "HIT"))
+            return JSONResponse(content=cache_lookup.hit, headers=cache_lookup.headers)
 
         headers = await build_backend_auth_headers(request, backend, session, owner_id, provider)
 
@@ -700,27 +647,21 @@ async def dynamic_proxy(
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 
-                if not cancelled and not is_streaming and _tts_plan is None and (cache_key or str(enable_semantic_cache).lower() == "true"):
+                if not cancelled and not is_streaming and _tts_plan is None and cache_lookup.active:
                     try:
-                        from ..services.cache_service import store_cached, extract_prompt, compute_cache_key
+                        from ..services.cache_service import store_cached
                         full_body_str = b"".join(chunks).decode("utf-8", errors="ignore")
                         from ..services.json_healer import heal_json
                         ok, parsed_json, _ = heal_json(full_body_str)
                         resp_json = parsed_json if (ok and isinstance(parsed_json, dict)) else json.loads(full_body_str)
-                        prompt_text = extract_prompt(body) if isinstance(body, dict) else None
-                        eff_key = cache_key or compute_cache_key(
-                            model or "unknown",
-                            body.get("messages", []) if isinstance(body, dict) else [],
-                            body.get("temperature", 1.0) if isinstance(body, dict) else 1.0,
-                            body.get("max_tokens") if isinstance(body, dict) else None,
-                        )
                         await store_cached(
-                            cache_key=eff_key,
+                            cache_key=cache_lookup.key,
                             response=resp_json,
                             model=model or "unknown",
                             input_tokens=in_tokens,
                             output_tokens=out_tokens,
-                            prompt=prompt_text,
+                            prompt=cache_lookup.prompt,
+                            tenant=cache_lookup.tenant,
                         )
                     except Exception as e:
                         logger.debug("Failed to store cache: %s", e)

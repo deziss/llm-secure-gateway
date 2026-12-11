@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### 🔒 Security
+
+- **Response cache isolation**: cached answers were shared across projects. The exact and semantic caches had no project in their key, so one project's cached reply could be served to another that sent the same prompt, and the lookup ran before the model-permission check, so a key without access to a model could still read its cached replies. The cache is now partitioned per project, and the lookup runs only after authentication, model and endpoint permission and the input guardrails (core and `/v2` dynamic routes).
+- **Cache key covers every field that changes the answer**: `tools`, `tool_choice`, `response_format`, `top_p`, `seed`, `stop`, `n`, `max_completion_tokens`, penalties, `logit_bias`, reasoning settings and more are now part of the key (previously only model, messages, temperature and `max_tokens`), so a JSON-mode or tool call no longer receives a plain-text answer cached for the same messages. Transport fields (`stream`, `user`, `metadata`) stay out. Existing cache entries are not reused after upgrade (new key format).
+- **Semantic cache skips tool and structured-output turns**: requests with tools, functions, `tool_choice`, `response_format` or tool-result messages only use the exact cache.
+
 ### 🐛 Fixes
 
 - **Settings › Scope policy: the Endpoint prefix field sat lower than Required scope** (and the Add rule button with it): the scope's help line under the select pulled the row out of line. Rows with a hint or error now align their inputs at the top; the same fix applies to alias priority targets. New `FieldAction` wrapper keeps an unlabelled button on the inputs' line.

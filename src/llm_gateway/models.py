@@ -390,7 +390,7 @@ class SpendRecord(SQLModel, table=True):
 
 class CachedResponse(SQLModel, table=True):
     """Exact-match response cache for deterministic LLM requests."""
-    cache_key: str = Field(primary_key=True, description="SHA-256 hash of (model, messages, temperature)")
+    cache_key: str = Field(primary_key=True, description="SHA-256 of (project, model, answer-changing request fields)")
     model: str = Field(description="Model name")
     response_json: str = Field(description="Full JSON response blob")
     input_tokens: int = Field(default=0)

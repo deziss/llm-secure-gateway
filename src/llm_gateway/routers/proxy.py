@@ -795,41 +795,6 @@ async def _proxy_request_core(
             raise HTTPException(status_code=400,
                                 detail=f"Semantic prompt validation: {verdict.get('reason', 'blocked')}")
 
-    # 0c. Cache lookup (Exact + Semantic)
-    enable_cache = await config_service.get_setting(session, "ENABLE_EXACT_CACHE", "false")
-    enable_semantic_cache = await config_service.get_setting(session, "ENABLE_SEMANTIC_CACHE", "false")
-    cache_key = None
-    if (str(enable_cache).lower() == "true" or str(enable_semantic_cache).lower() == "true") and isinstance(body, dict):
-        from ..services.cache_service import is_cacheable, compute_cache_key, get_cached, get_semantic_cached, extract_prompt
-        if is_cacheable(body):
-            if str(enable_cache).lower() == "true":
-                cache_key = compute_cache_key(
-                    model or "unknown",
-                    body.get("messages", []),
-                    body.get("temperature", 1.0),
-                    body.get("max_tokens"),
-                )
-                cached_resp = await get_cached(cache_key, session)
-                if cached_resp:
-                    await release_rate_limit_concurrency(request)
-                    return JSONResponse(content=cached_resp, headers={"X-Cache": "HIT"})
-
-            if str(enable_semantic_cache).lower() == "true":
-                prompt_text = extract_prompt(body)
-                if prompt_text:
-                    try:
-                        threshold = float(await config_service.get_setting(session, "SEMANTIC_CACHE_THRESHOLD", "0.85"))
-                    except (ValueError, TypeError):
-                        threshold = 0.85
-                    sem_res = await get_semantic_cached(model or "unknown", prompt_text, threshold=threshold, session=session)
-                    if sem_res:
-                        sem_resp, sim_score = sem_res
-                        await release_rate_limit_concurrency(request)
-                        return JSONResponse(
-                            content=sem_resp,
-                            headers={"X-Cache": "SEMANTIC-HIT", "X-Cache-Similarity": str(sim_score)},
-                        )
-
     # Resolve backend
     backend = await get_target_backend(
         model,
@@ -855,6 +820,15 @@ async def _proxy_request_core(
         dangerous = ["/api/pull", "/api/delete", "/api/push", "/api/create"]
         if any(normalized_path.startswith(d) for d in dangerous):
             raise HTTPException(status_code=403, detail=f"Dangerous endpoint '{normalized_path}' is blocked for Owner '{owner_id}'")
+
+    # Cache lookup (exact + semantic). Only after the caller is allowed this
+    # model and endpoint, and scoped to the caller's project, so one project
+    # never reads another's answers.
+    from ..services import cache_service
+    cache_lookup = await cache_service.lookup(body, model, owner_id, session, config_service)
+    if cache_lookup.hit is not None:
+        await release_rate_limit_concurrency(request)
+        return JSONResponse(content=cache_lookup.hit, headers=cache_lookup.headers)
 
     provider_id = provider if provider else backend.backend_type.value
 
@@ -1071,27 +1045,21 @@ async def _proxy_request_core(
                         logger.warning("Failed to record spend: %s", e)
 
                 if (not cancelled and not is_streaming and not body_compressed and _tts_plan is None
-                        and (cache_key or str(enable_semantic_cache).lower() == "true")):
+                        and cache_lookup.active):
                     try:
-                        from ..services.cache_service import store_cached, extract_prompt, compute_cache_key
+                        from ..services.cache_service import store_cached
                         full_body_str = b"".join(chunks).decode("utf-8", errors="ignore")
                         from ..services.json_healer import heal_json
                         ok, parsed_json, _ = heal_json(full_body_str)
                         resp_json = parsed_json if (ok and isinstance(parsed_json, dict)) else json.loads(full_body_str)
-                        prompt_text = extract_prompt(body) if isinstance(body, dict) else None
-                        eff_key = cache_key or compute_cache_key(
-                            model or "unknown",
-                            body.get("messages", []) if isinstance(body, dict) else [],
-                            body.get("temperature", 1.0) if isinstance(body, dict) else 1.0,
-                            body.get("max_tokens") if isinstance(body, dict) else None,
-                        )
                         await store_cached(
-                            cache_key=eff_key,
+                            cache_key=cache_lookup.key,
                             response=resp_json,
                             model=model or "unknown",
                             input_tokens=in_tokens,
                             output_tokens=out_tokens,
-                            prompt=prompt_text,
+                            prompt=cache_lookup.prompt,
+                            tenant=cache_lookup.tenant,
                         )
                     except Exception as e:
                         logger.debug("Failed to store cache: %s", e)

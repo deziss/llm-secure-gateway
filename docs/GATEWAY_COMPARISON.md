@@ -98,7 +98,7 @@ Notes for an honest reading:
 | Capture-level tiers (metadata/redacted/full) | ✅ | ⚠️ log toggles | ⚠️ | ⚠️ | ❌ | ❌ |
 | Backend key encryption at rest | ✅ | ⚠️ vault deps | ⚠️ | ✅ | ✅ secrets mgmt | ❌ |
 | Model-level fallback chains | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Semantic caching | ✅ exact + cosine-similarity intent match (`ENABLE_SEMANTIC_CACHE`, `SEMANTIC_CACHE_THRESHOLD`, default 0.85) | ⚠️ | ✅ Pro | ⚠️ | ⚠️ plugins | ✅ |
+| Semantic caching | ✅ exact + cosine-similarity intent match (`ENABLE_SEMANTIC_CACHE`, `SEMANTIC_CACHE_THRESHOLD`, default 0.85), partitioned per project, checked after model permission | ⚠️ | ✅ Pro | ⚠️ | ⚠️ plugins | ✅ |
 | Semantic prompt validation | ✅ v0.20.0: denylist/allowlist/both exemplar gate on the same embedding (`/admin/prompt-exemplars`, dry-run scorer, flag/block) | ❌ | ⚠️ config-only | ⚠️ | ⚠️ | ❌ |
 | Bidirectional PII masking | ✅ v0.20.0: request redaction + response masking incl. incremental stream scrubbing (carry window catches chunk-split PII), categories + hot-swappable pattern packs | ⚠️ request-side | ⚠️ Pro | ⚠️ | ⚠️ plugins | ❌ |
 | MCP support | ❌ | ✅ | ⚠️ | ✅ | ⚠️ | ❌ |
