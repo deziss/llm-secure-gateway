@@ -24,7 +24,6 @@ async def create_default_admin() -> None:
     from .database import engine
     from .auth.models import User, Role
     from sqlalchemy import select
-    import bcrypt
     import uuid
 
     admin_email = os.environ.get("DEFAULT_ADMIN_EMAIL")
@@ -40,8 +39,7 @@ async def create_default_admin() -> None:
         result = await session.execute(select(User).where(User.email == admin_email))
         admin_user = result.scalars().first()
 
-        from fastapi_users.password import PasswordHelper
-        helper = PasswordHelper()
+        from .auth.passwords import password_helper as helper
 
         if not admin_user:
             hashed = helper.hash(admin_password)

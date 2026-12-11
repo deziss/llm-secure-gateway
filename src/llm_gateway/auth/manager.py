@@ -20,6 +20,10 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
     verification_token_secret = SECRET
     session = None
 
+    def __init__(self, user_db, password_helper=None):
+        from .passwords import password_helper as _default_helper
+        super().__init__(user_db, password_helper or _default_helper)
+
     async def create(
         self,
         user_create,
