@@ -24,8 +24,8 @@
 #     type stubs, C sources) and its extension modules stripped. Dependencies are
 #     not precompiled to .pyc; only the app's own code is.
 
-ARG PYTHON_IMAGE=python:3.14.7-alpine
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.6
+ARG PYTHON_IMAGE=python:3.14.11-alpine
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.14
 ARG NODE_IMAGE=node:24-alpine
 
 # ─────────────────────────────────────────────────────────────────────────────

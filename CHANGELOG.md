@@ -7,6 +7,12 @@
 - **GPU agent image**: two-stage build on `gcr.io/distroless/python3-debian12` (Python 3.11, glibc for NVML), with only the agent, `psutil` and `nvidia-ml-py`. No shell in the image: use `docker exec <agent> python3 -c ...` to inspect it.
 - The gateway image has `sh` but no `bash`: use `docker exec -it llm-gateway sh`.
 
+### ⬆️ Dependencies
+
+- Python: OpenTelemetry 1.46.1 / 0.67b1, `cryptography` 51, FastAPI 0.167, uvicorn 0.56, uvloop 0.24, httpx2 2.18 and patch updates. `sqlalchemy` 2.1.9, `pwdlib` 0.4.2 and `email-validator` 2.4.0 stay pinned above `fastapi-users`' declared caps, as before.
+- Base images: Python 3.14.11, uv 0.13.14. Frontend: patch updates (TanStack Query/Virtual, Vite 8.4.2, lucide-react, marked).
+- CI: `actions/checkout`, `setup-node`, `setup-python` v7; Docker `login` v4, `metadata` v6, `setup-buildx` and `setup-qemu` v4.
+
 ## [2.2.5] - 2026-12-11
 
 Release Notes: response-cache controls: cache scope (per project, per API key or shared), a namespace header, optional vLLM prefix-cache isolation and a Clear cache action. Gateway, frontend and `llm-gpu-agent` are 2.2.5; no migrations. See [docs/CACHING.md](docs/CACHING.md).
