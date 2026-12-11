@@ -969,6 +969,7 @@ async def _proxy_request_core(
         tracker = track_dispatch(backend.name, backend_type_name(backend), model or "unknown",
                                  run_ctx=run_ctx, capture_body=body if isinstance(body, dict) else None)
 
+        _replayed = False  # set when a recovery hook re-sent a different body
         try:
             r, used_url, backend, client = await try_with_cross_provider_fallback(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
@@ -988,6 +989,7 @@ async def _proxy_request_core(
                     r, used_url, client = img_retry.response, img_retry.used_url, img_retry.client
                     recovery_headers.update(img_retry.headers)
                     if img_retry.recovered:
+                        _replayed = True
                         span.set_attribute("request.images_removed", True)
             if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
                 from ..services.context_recovery_dispatch import retry_with_compressed_body
@@ -1002,6 +1004,19 @@ async def _proxy_request_core(
                     if retry.recovered:
                         body_compressed = True
                         span.set_attribute("context.recovery", "upstream_retry")
+            if r.status_code == 200 and not _replayed and not body_compressed and _tts_plan is None:
+                # 200 with no text and no tool calls: replay once (services/empty_reply_recovery).
+                from ..services import empty_reply_recovery
+                empty_retry = await empty_reply_recovery.retry_if_empty(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers,
+                )
+                if empty_retry is not None:
+                    r, used_url, client = empty_retry.response, empty_retry.used_url, empty_retry.client
+                    recovery_headers.update(empty_retry.headers)
+                    if empty_retry.recovered:
+                        span.set_attribute("response.empty_retry", empty_retry.headers.get(
+                            empty_reply_recovery.RESPONSE_HEADER, "1"))
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)

@@ -216,6 +216,7 @@ async def direct_proxy(
         tracker = track_dispatch(backend.name, backend_type_name(backend), model or "unknown",
                                  run_ctx=run_ctx, capture_body=body if isinstance(body, dict) else None)
 
+        _replayed = False  # set when a recovery hook re-sent a different body
         try:
             r, used_url, backend, client = await try_with_cross_provider_fallback(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
@@ -228,6 +229,15 @@ async def direct_proxy(
                 )
                 if img_retry is not None:
                     r, used_url, client = img_retry.response, img_retry.used_url, img_retry.client
+                    _replayed = img_retry.recovered
+            if r.status_code == 200 and not _replayed and _tts_plan is None:
+                from ..services import empty_reply_recovery
+                empty_retry = await empty_reply_recovery.retry_if_empty(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers,
+                )
+                if empty_retry is not None:
+                    r, used_url, client = empty_retry.response, empty_retry.used_url, empty_retry.client
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)
@@ -603,6 +613,7 @@ async def dynamic_proxy(
         tracker = track_dispatch(backend.name, backend_type_name(backend), model or "unknown",
                                  run_ctx=run_ctx, capture_body=body if isinstance(body, dict) else None)
 
+        _replayed = False  # set when a recovery hook re-sent a different body
         try:
             r, used_url, backend, client = await try_with_cross_provider_fallback(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
@@ -615,6 +626,15 @@ async def dynamic_proxy(
                 )
                 if img_retry is not None:
                     r, used_url, client = img_retry.response, img_retry.used_url, img_retry.client
+                    _replayed = img_retry.recovered
+            if r.status_code == 200 and not _replayed and _tts_plan is None:
+                from ..services import empty_reply_recovery
+                empty_retry = await empty_reply_recovery.retry_if_empty(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers,
+                )
+                if empty_retry is not None:
+                    r, used_url, client = empty_retry.response, empty_retry.used_url, empty_retry.client
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)
