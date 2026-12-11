@@ -45,6 +45,45 @@ async def _triton_repository_models(client: httpx.AsyncClient, base_url: str, he
         return []
 
 
+def ray_serve_routes_url(base_url: str) -> str:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(base_url)
+    return f"{parts.scheme}://{parts.netloc}/-/routes"
+
+
+def ray_serve_apps(routes, base_url: str) -> list[str]:
+    """Application names from Ray Serve's ``/-/routes`` (``{"/tts": "kokoro"}``).
+
+    When the base URL points at one route (``http://host:8000/tts``), only that
+    route's application is returned.
+    """
+    from urllib.parse import urlsplit
+
+    if not isinstance(routes, dict):
+        return []
+    prefix = "/" + urlsplit(base_url).path.strip("/")
+    if prefix != "/":
+        for route, app in routes.items():
+            if str(route).rstrip("/") == prefix.rstrip("/") and isinstance(app, str) and app:
+                return [app]
+    out: list[str] = []
+    for app in routes.values():
+        if isinstance(app, str) and app and app not in out:
+            out.append(app)
+    return out
+
+
+async def _ray_serve_route_apps(client: httpx.AsyncClient, base_url: str, headers: dict) -> List[str]:
+    try:
+        response = await client.get(ray_serve_routes_url(base_url), headers=headers, timeout=10.0)
+        if response.status_code != 200:
+            return []
+        return ray_serve_apps(response.json(), base_url)
+    except Exception:  # noqa: BLE001 - best effort, the caller logs
+        return []
+
+
 async def fetch_models_from_backend(client: httpx.AsyncClient, base_url: str, backend_type: BackendType, api_key: Optional[str] = None) -> List[str]:
     """Fetch the list of available models from a specific backend."""
     headers = {}
@@ -75,6 +114,14 @@ async def fetch_models_from_backend(client: httpx.AsyncClient, base_url: str, ba
                 # Triton's native server has no /v1/models (only its OpenAI frontend does);
                 # its model repository index lists what is loaded.
                 return await _triton_repository_models(client, base_url, headers)
+            if backend_type == BackendType.RAY_SERVE:
+                # Custom Ray Serve apps (TTS, ASR, ...) have no /v1/models; the Serve
+                # proxy's /-/routes names the applications instead.
+                apps = await _ray_serve_route_apps(client, base_url, headers)
+                if apps:
+                    return apps
+                logger.debug("Ray Serve backend at %s lists no models: %s", base_url, e)
+                return []
             logger.error(f"Failed to fetch models from standard backend at {base_url}: {e}")
             return []
 

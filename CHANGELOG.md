@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### 🐛 Fixes
+
+- **Repeated `ERROR … Failed to fetch models from standard backend` for Ray Serve apps**: model federation polled `GET /v1/models` on custom Ray Serve apps (a Kokoro TTS app served at `/tts`), which have none, and logged an error every cycle. It now falls back to the Serve proxy's `/-/routes` (same as model sync) and logs at debug level when neither lists models.
+
 ## [2.2.3] - 2026-12-10
 
 Release Notes: Ray Serve model sync from `/-/routes` and Ray Serve replica counts on Model servers and Deployments. Gateway, frontend and `llm-gpu-agent` are 2.2.3; no migrations or new settings.
