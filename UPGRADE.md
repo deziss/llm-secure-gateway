@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.7: empty-reply recovery
+
+Gateway, frontend and `llm-gpu-agent` are `2.2.7`; no migrations or new settings. Restart every replica.
+
+- When a chat completion comes back empty, the replay is now non-streaming, carries a fresh `cache_salt` on vLLM backends, and uses a temperature of at least 0.6. `EMPTY_REPLY_RETRY=false` still turns the replay off.
+- A `502 empty_upstream_reply` now names the finish reason and token counts of both attempts; check the gateway log line `returned an empty reply (...)` to see why a model answered with nothing.
+- For Qwen3-Coder on vLLM, serve with `--enable-auto-tool-choice --tool-call-parser qwen3_coder`.
+
 ## Upgrading to v2.2.6: smaller images, Argon2id parameters
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.6`; no migrations or new settings. Restart every replica and update every GPU host's agent.

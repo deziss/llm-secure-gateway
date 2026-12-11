@@ -13,9 +13,21 @@ For OpenAI-style chat completions the gateway reads the start of the reply:
   are held too, but only up to ``REASONING_PEEK_CHARS``; past that the stream
   is released and no longer checked, so thinking models are not delayed.
 
-When the reply ends with nothing usable, the request is sent once more. When
-the replay is empty as well, the client gets a ``502`` that says so, instead of
-a silent empty answer. ``EMPTY_REPLY_RETRY=false`` turns this off.
+When the reply ends with nothing usable, the request is sent once more, built
+to avoid the usual causes of a repeat:
+
+* non-streaming, so vLLM uses its whole-reply tool parser, which returns the
+  raw text when a call does not parse (the streaming parser drops it);
+* a fresh vLLM ``cache_salt``, so a bad prefix-cache entry is not reused;
+* a temperature of at least ``REPLAY_MIN_TEMPERATURE``, so a greedy decode
+  that ended at once is not repeated token for token.
+
+Tool calls the model wrote as text (Qwen3-Coder ``<function=...>`` XML or
+Hermes ``<tool_call>{json}</tool_call>``) are turned into real ``tool_calls``.
+When the replay is still empty but the model wrote reasoning, that reasoning is
+served as the answer. Otherwise the client gets a ``502`` naming what came back
+(finish reason, tokens). A streaming client gets the replay as SSE.
+``EMPTY_REPLY_RETRY=false`` turns this off.
 """
 
 from __future__ import annotations
@@ -23,6 +35,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import secrets
+import time
 from typing import Any, AsyncIterator, Optional
 
 import httpx
@@ -35,6 +50,8 @@ RESPONSE_HEADER = "X-Gateway-Empty-Retry"
 REASONING_PEEK_CHARS = 2000
 MAX_PEEK_BYTES = 512 * 1024
 ERROR_CODE = "empty_upstream_reply"
+REPLAY_MIN_TEMPERATURE = 0.6
+MAX_REASONING_KEEP = 64 * 1024
 
 
 def enabled() -> bool:
@@ -111,6 +128,70 @@ class _Peek:
                 or len(self.buf) > MAX_PEEK_BYTES)
 
 
+class _Empty:
+    """What an empty reply did carry: finish reason, token count, reasoning."""
+
+    def __init__(self) -> None:
+        self.finish_reason: Optional[str] = None
+        self.completion_tokens: Optional[int] = None
+        self.reasoning = ""
+        self.id: Optional[str] = None
+        self.created: Optional[int] = None
+        self.model: Optional[str] = None
+
+    def _meta(self, ev: dict) -> None:
+        self.id = self.id or ev.get("id")
+        self.created = self.created or ev.get("created")
+        self.model = self.model or ev.get("model")
+        usage = ev.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
+            self.completion_tokens = usage["completion_tokens"]
+
+    def _reason(self, text: Any) -> None:
+        if isinstance(text, str) and len(self.reasoning) < MAX_REASONING_KEEP:
+            self.reasoning += text
+
+    @classmethod
+    def from_json(cls, data: Any) -> "_Empty":
+        info = cls()
+        if isinstance(data, dict):
+            info._meta(data)
+            for ch in data.get("choices") or []:
+                ch = ch or {}
+                info.finish_reason = ch.get("finish_reason") or info.finish_reason
+                msg = ch.get("message") or {}
+                for k in ("reasoning_content", "reasoning"):
+                    info._reason(msg.get(k))
+        return info
+
+    @classmethod
+    def from_sse(cls, raw: bytes) -> "_Empty":
+        info = cls()
+        for line in raw.split(b"\n"):
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                ev = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            info._meta(ev)
+            for ch in ev.get("choices") or []:
+                ch = ch or {}
+                info.finish_reason = ch.get("finish_reason") or info.finish_reason
+                d = ch.get("delta") or {}
+                for k in ("reasoning_content", "reasoning"):
+                    info._reason(d.get(k))
+        return info
+
+    def describe(self) -> str:
+        return (f"finish_reason={self.finish_reason or 'none'}, "
+                f"completion_tokens={self.completion_tokens if self.completion_tokens is not None else 'unknown'}, "
+                f"reasoning_chars={len(self.reasoning)}")
+
+
 class _PrefixStream(httpx.AsyncByteStream):
     """Held-back bytes first, then the rest of the upstream stream."""
 
@@ -134,19 +215,20 @@ def _request_of(r: httpx.Response):
         return None
 
 
-async def inspect(r: httpx.Response, streaming: bool) -> tuple[bool, httpx.Response]:
-    """``(empty, response_to_stream)``. The returned response is always iterable."""
+async def _inspect(r: httpx.Response, streaming: bool):
+    """``(empty, response_to_stream, info)``; ``info`` is set only when empty."""
     if r.headers.get("content-encoding", "identity").lower() not in ("", "identity"):
-        return False, r
+        return False, r, None
     if not streaming:
         content = await r.aread()
         try:
-            empty = message_is_empty(json.loads(content))
+            data = json.loads(content)
+            empty = message_is_empty(data)
         except ValueError:
-            empty = False
+            data, empty = None, False
         rebuilt = httpx.Response(status_code=r.status_code, headers=dict(r.headers),
                                  stream=_BufferedStream(content), request=_request_of(r))
-        return empty, rebuilt
+        return empty, rebuilt, (_Empty.from_json(data) if empty else None)
 
     peek = _Peek()
     it = r.aiter_raw()
@@ -160,16 +242,187 @@ async def inspect(r: httpx.Response, streaming: bool) -> tuple[bool, httpx.Respo
         await r.aclose()
         rebuilt = httpx.Response(status_code=r.status_code, headers=dict(r.headers),
                                  stream=_BufferedStream(peek.buf), request=_request_of(r))
-        return not peek.usable, rebuilt
+        empty = not peek.usable
+        return empty, rebuilt, (_Empty.from_sse(peek.buf) if empty else None)
     rebuilt = httpx.Response(status_code=r.status_code, headers=dict(r.headers),
                              stream=_PrefixStream(peek.buf, it, r), request=_request_of(r))
-    return False, rebuilt
+    return False, rebuilt, None
 
 
-def _error_response(model: Optional[str]) -> httpx.Response:
+async def inspect(r: httpx.Response, streaming: bool) -> tuple[bool, httpx.Response]:
+    """``(empty, response_to_stream)``. The returned response is always iterable."""
+    empty, rebuilt, _ = await _inspect(r, streaming)
+    return empty, rebuilt
+
+
+# --- Tool calls written as text ------------------------------------------------
+
+_TOOL_BLOCK = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.S)
+_XML_FUNC = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*(?:</function>|$)", re.S)
+_XML_PARAM = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def _tool_schemas(body: dict) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for t in body.get("tools") or []:
+        fn = (t or {}).get("function") or {}
+        if isinstance(fn.get("name"), str):
+            out[fn["name"]] = ((fn.get("parameters") or {}).get("properties") or {})
+    return out
+
+
+def _param_value(raw: str, schema: dict) -> Any:
+    if (schema or {}).get("type") == "string":
+        return raw
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def extract_text_tool_calls(text: str, body: dict) -> tuple[list[dict], str]:
+    """Tool calls written as text in ``text``, plus the text left around them.
+
+    Only calls to tools the request offered are taken; anything else leaves
+    ``text`` untouched (returns ``[]``).
+    """
+    if not isinstance(text, str) or ("<tool_call>" not in text and "<function=" not in text):
+        return [], text
+    schemas = _tool_schemas(body)
+    if not schemas:
+        return [], text
+    calls: list[dict] = []
+    blocks = [m.group(1) for m in _TOOL_BLOCK.finditer(text)] or [text]
+    for block in blocks:
+        funcs = list(_XML_FUNC.finditer(block))
+        if funcs:
+            for f in funcs:
+                name = f.group(1)
+                if name not in schemas:
+                    return [], text
+                args = {k: _param_value(v, schemas[name].get(k, {}))
+                        for k, v in _XML_PARAM.findall(f.group(2))}
+                calls.append({"name": name, "arguments": args})
+            continue
+        try:
+            obj = json.loads(block)
+        except ValueError:
+            return [], text
+        if not isinstance(obj, dict) or obj.get("name") not in schemas:
+            return [], text
+        args = obj.get("arguments", obj.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return [], text
+        calls.append({"name": obj["name"], "arguments": args})
+    if not calls:
+        return [], text
+    rest = _TOOL_BLOCK.sub("", text) if "<tool_call>" in text else ""
+    tool_calls = [{"id": "call_" + secrets.token_hex(12), "type": "function",
+                   "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
+                  for c in calls]
+    return tool_calls, rest.strip()
+
+
+def _fix_message(data: dict, body: dict) -> bool:
+    """Turn text tool calls in a completion into ``tool_calls``. True when changed."""
+    changed = False
+    for ch in data.get("choices") or []:
+        msg = (ch or {}).get("message") or {}
+        if msg.get("tool_calls"):
+            continue
+        calls, rest = extract_text_tool_calls(msg.get("content"), body)
+        if calls:
+            msg["tool_calls"], msg["content"] = calls, (rest or None)
+            ch["finish_reason"] = "tool_calls"
+            changed = True
+    return changed
+
+
+# --- Replay -----------------------------------------------------------------------
+
+def replay_body(body: dict, backend) -> dict:
+    """The request sent on replay: non-streaming, fresh cache salt, some temperature."""
+    rb = dict(body)
+    rb["stream"] = False
+    rb.pop("stream_options", None)
+    btype = getattr(getattr(backend, "backend_type", None), "value", getattr(backend, "backend_type", None))
+    if str(btype or "").lower() == "vllm":
+        rb["cache_salt"] = secrets.token_hex(16)
+    t = rb.get("temperature")
+    if not isinstance(t, (int, float)) or t < REPLAY_MIN_TEMPERATURE:
+        rb["temperature"] = REPLAY_MIN_TEMPERATURE
+    return rb
+
+
+def _sse_event(obj: dict) -> bytes:
+    return b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n"
+
+
+def completion_to_sse(data: dict, body: dict) -> bytes:
+    """A whole chat completion as the SSE stream a streaming client expects."""
+    base = {"id": data.get("id") or "chatcmpl-" + secrets.token_hex(12),
+            "object": "chat.completion.chunk",
+            "created": data.get("created") or int(time.time()),
+            "model": data.get("model") or body.get("model")}
+    out = []
+    for ch in data.get("choices") or []:
+        idx = ch.get("index", 0)
+        msg = ch.get("message") or {}
+        out.append(_sse_event({**base, "choices": [{"index": idx, "delta": {"role": "assistant"},
+                                                     "finish_reason": None}]}))
+        for k in ("reasoning_content", "reasoning"):
+            if isinstance(msg.get(k), str) and msg[k]:
+                out.append(_sse_event({**base, "choices": [{"index": idx, "delta": {k: msg[k]},
+                                                             "finish_reason": None}]}))
+                break
+        if _has_text(msg.get("content")):
+            out.append(_sse_event({**base, "choices": [{"index": idx, "delta": {"content": msg["content"]},
+                                                         "finish_reason": None}]}))
+        for i, tc in enumerate(msg.get("tool_calls") or []):
+            out.append(_sse_event({**base, "choices": [{"index": idx, "delta": {"tool_calls": [
+                {"index": i, **tc}]}, "finish_reason": None}]}))
+        out.append(_sse_event({**base, "choices": [{"index": idx, "delta": {},
+                                                     "finish_reason": ch.get("finish_reason") or "stop"}]}))
+    if (body.get("stream_options") or {}).get("include_usage") and data.get("usage"):
+        out.append(_sse_event({**base, "choices": [], "usage": data["usage"]}))
+    out.append(b"data: [DONE]\n\n")
+    return b"".join(out)
+
+
+def _serve(data: dict, body: dict, streaming: bool, request) -> httpx.Response:
+    if streaming:
+        return httpx.Response(200, headers={"content-type": "text/event-stream",
+                                            "cache-control": "no-cache"},
+                              stream=_BufferedStream(completion_to_sse(data, body)), request=request)
+    return httpx.Response(200, headers={"content-type": "application/json"},
+                          stream=_BufferedStream(json.dumps(data).encode()), request=request)
+
+
+def _from_reasoning(info: _Empty, body: dict) -> Optional[dict]:
+    """A completion built from reasoning the model wrote instead of an answer."""
+    text = (info.reasoning or "").strip()
+    if not text or info.finish_reason == "length":
+        return None
+    calls, rest = extract_text_tool_calls(text, body)
+    msg: dict = {"role": "assistant", "content": (rest or None) if calls else text}
+    if calls:
+        msg["tool_calls"] = calls
+    return {"id": info.id, "object": "chat.completion", "created": info.created,
+            "model": info.model or body.get("model"),
+            "choices": [{"index": 0, "message": msg,
+                         "finish_reason": "tool_calls" if calls else "stop"}]}
+
+
+def _error_response(model: Optional[str], first: Optional[_Empty] = None,
+                    second: Optional[_Empty] = None) -> httpx.Response:
+    seen = "; ".join(f"attempt {n}: {i.describe()}" for n, i in ((1, first), (2, second)) if i)
     msg = (f"The model '{model or 'unknown'}' returned an empty reply (no text and no tool calls) "
            "twice. This usually means its tool-call or reasoning parser dropped the output. "
-           "Try again, shorten the conversation, or use another model.")
+           "Try again, shorten the conversation, or use another model."
+           + (f" Upstream sent: {seen}." if seen else ""))
     content = json.dumps({"error": {"message": msg, "type": "upstream_error",
                                     "code": ERROR_CODE}}).encode()
     return httpx.Response(status_code=502, headers={"content-type": "application/json"},
@@ -183,7 +436,7 @@ async def retry_if_empty(*, client, r: httpx.Response, used_url: str = "", body=
         return None
     streaming = bool(body.get("stream"))
     try:
-        empty, r = await inspect(r, streaming)
+        empty, r, first = await _inspect(r, streaming)
     except Exception as exc:  # noqa: BLE001 - never break a working reply
         logger.debug("Empty-reply check skipped for '%s': %s", model, exc)
         return None
@@ -191,8 +444,10 @@ async def retry_if_empty(*, client, r: httpx.Response, used_url: str = "", body=
         return RetryResult(response=r, used_url=used_url, client=client)
 
     server = getattr(backend, "name", None)
-    logger.warning("Model '%s' on '%s' returned an empty reply; replaying once", model, server)
-    content = json.dumps(body).encode("utf-8")
+    logger.warning("Model '%s' on '%s' returned an empty reply (%s); replaying once",
+                   model, server, first.describe() if first else "no detail")
+    rb = replay_body(body, backend)
+    content = json.dumps(rb).encode("utf-8")
     from ..proxy_helpers import try_backend_with_fallback
 
     try:
@@ -202,19 +457,46 @@ async def retry_if_empty(*, client, r: httpx.Response, used_url: str = "", body=
         )
     except Exception as exc:  # noqa: BLE001 - keep serving what we have
         logger.warning("Empty-reply retry failed for model '%s': %s", model, exc)
-        return RetryResult(response=_error_response(model), used_url=used_url, client=client,
+        salvaged = _from_reasoning(first, body) if first else None
+        if salvaged:
+            return RetryResult(response=_serve(salvaged, body, streaming, None), used_url=used_url,
+                               client=client, headers={RESPONSE_HEADER: "salvaged"}, recovered=True)
+        return RetryResult(response=_error_response(model, first), used_url=used_url, client=client,
                            headers={RESPONSE_HEADER: "failed"}, recovered=True)
     if r2.status_code != 200:
         return RetryResult(response=r2, used_url=used2, client=client2,
                            headers={RESPONSE_HEADER: "1"}, recovered=True)
+    raw = b""
     try:
-        empty2, r2 = await inspect(r2, streaming)
-    except Exception:  # noqa: BLE001
-        empty2 = False
-    if empty2:
-        logger.warning("Model '%s' on '%s' returned an empty reply twice", model, server)
+        raw = await r2.aread()
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001 - not JSON: pass it on as it came
+        data = None
+    finally:
         await r2.aclose()
-        return RetryResult(response=_error_response(model), used_url=used2, client=client2,
-                           headers={RESPONSE_HEADER: "empty"}, recovered=True)
-    return RetryResult(response=r2, used_url=used2, client=client2,
-                       headers={RESPONSE_HEADER: "1"}, recovered=True)
+    if not isinstance(data, dict):  # not a completion we can read: pass it on as it came
+        passed = httpx.Response(200, headers={k: v for k, v in r2.headers.items()
+                                              if k.lower() not in ("content-length", "content-encoding")},
+                                stream=_BufferedStream(raw or b""), request=_request_of(r2))
+        return RetryResult(response=passed, used_url=used2, client=client2,
+                           headers={RESPONSE_HEADER: "1"}, recovered=True)
+
+    fixed = _fix_message(data, body)
+    if not message_is_empty(data):
+        if fixed:
+            logger.warning("Model '%s' on '%s' wrote its tool call as text; converted", model, server)
+        return RetryResult(response=_serve(data, body, streaming, _request_of(r2)), used_url=used2,
+                           client=client2, headers={RESPONSE_HEADER: "1"}, recovered=True)
+
+    second = _Empty.from_json(data)
+    salvaged = _from_reasoning(second, body) or (_from_reasoning(first, body) if first else None)
+    if salvaged:
+        logger.warning("Model '%s' on '%s' answered only in reasoning; served it as the reply",
+                       model, server)
+        return RetryResult(response=_serve(salvaged, body, streaming, _request_of(r2)),
+                           used_url=used2, client=client2,
+                           headers={RESPONSE_HEADER: "salvaged"}, recovered=True)
+    logger.warning("Model '%s' on '%s' returned an empty reply twice (%s)", model, server,
+                   second.describe())
+    return RetryResult(response=_error_response(model, first, second), used_url=used2, client=client2,
+                       headers={RESPONSE_HEADER: "empty"}, recovered=True)

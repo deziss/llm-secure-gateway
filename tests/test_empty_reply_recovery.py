@@ -125,18 +125,30 @@ def _backend():
     return b
 
 
+def _events(raw: bytes):
+    return [json.loads(line[5:]) for line in raw.split(b"\n")
+            if line.startswith(b"data:") and line[5:].strip() != b"[DONE]"]
+
+
 @pytest.mark.asyncio
-async def test_empty_stream_is_replayed_once():
-    retry = _stream_resp(_sse({"content": "Paris"}))
-    fallback = AsyncMock(return_value=(retry, "http://up/v1/chat/completions", "c2"))
+async def test_empty_stream_is_replayed_once_as_json_and_served_as_sse():
+    fallback = AsyncMock(return_value=(_json_resp({
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Paris"},
+                     "finish_reason": "stop"}]}), "http://up/v1/chat/completions", "c2"))
     with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
         res = await er.retry_if_empty(client="c1", r=_stream_resp(_sse({"content": ""})), used_url="u",
                                       body=BODY, path="v1/chat/completions", model="m",
                                       backend=_backend(), headers={"authorization": "Bearer x"})
     assert res.recovered and res.headers == {er.RESPONSE_HEADER: "1"}
-    assert b"Paris" in await _read(res.response)
+    assert res.response.headers["content-type"] == "text/event-stream"
+    raw = await _read(res.response)
+    assert raw.endswith(b"data: [DONE]\n\n")
+    deltas = [c["delta"] for e in _events(raw) for c in e["choices"]]
+    assert {"content": "Paris"} in deltas
     fallback.assert_awaited_once()
-    assert json.loads(fallback.call_args.args[5]) == BODY
+    sent = json.loads(fallback.call_args.args[5])
+    assert sent["stream"] is False and sent["temperature"] == er.REPLAY_MIN_TEMPERATURE
+    assert sent["messages"] == BODY["messages"]
 
 
 @pytest.mark.asyncio
@@ -150,6 +162,7 @@ async def test_empty_twice_returns_clear_error():
     assert res.response.status_code == 502
     err = json.loads(await _read(res.response))["error"]
     assert err["code"] == er.ERROR_CODE and "qwen3-coder-next" in err["message"]
+    assert "finish_reason=stop" in err["message"]
     assert res.headers == {er.RESPONSE_HEADER: "empty"}
 
 
@@ -172,3 +185,91 @@ async def test_disabled_by_env(monkeypatch):
                                   body={**BODY, "stream": False}, path="v1/chat/completions",
                                   model="m", backend=_backend(), headers={})
     assert res is None
+
+
+TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {
+    "type": "object", "properties": {"filePath": {"type": "string"}, "startLine": {"type": "integer"}}}}}]
+TBODY = {**BODY, "tools": TOOLS}
+
+
+def test_xml_tool_call_text_is_converted():
+    text = ("Let me read it.\n<tool_call>\n<function=read_file>\n<parameter=filePath>\n/a b.py\n"
+            "</parameter>\n<parameter=startLine>\n3\n</parameter>\n</function>\n</tool_call>")
+    calls, rest = er.extract_text_tool_calls(text, TBODY)
+    assert rest == "Let me read it."
+    assert calls[0]["function"]["name"] == "read_file"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"filePath": "/a b.py", "startLine": 3}
+
+
+def test_hermes_tool_call_text_is_converted():
+    text = '<tool_call>\n{"name": "read_file", "arguments": {"filePath": "x"}}\n</tool_call>'
+    calls, rest = er.extract_text_tool_calls(text, TBODY)
+    assert rest == "" and json.loads(calls[0]["function"]["arguments"]) == {"filePath": "x"}
+
+
+def test_unknown_tool_or_no_tools_is_left_alone():
+    text = "<tool_call>\n<function=rm_rf>\n</function>\n</tool_call>"
+    assert er.extract_text_tool_calls(text, TBODY) == ([], text)
+    assert er.extract_text_tool_calls("<function=read_file></function>", BODY)[0] == []
+    assert er.extract_text_tool_calls("plain answer", TBODY) == ([], "plain answer")
+
+
+def test_replay_body_salts_only_vllm():
+    vllm = MagicMock()
+    vllm.backend_type = MagicMock(value="vllm")
+    other = MagicMock()
+    other.backend_type = MagicMock(value="openai")
+    body = {**BODY, "temperature": 0.9, "stream_options": {"include_usage": True}}
+    a, b = er.replay_body(body, vllm), er.replay_body(body, other)
+    assert a["cache_salt"] and "cache_salt" not in b
+    assert a["temperature"] == 0.9 and "stream_options" not in a and a["stream"] is False
+    assert er.replay_body(body, vllm)["cache_salt"] != a["cache_salt"]
+
+
+@pytest.mark.asyncio
+async def test_replay_with_text_tool_call_becomes_tool_calls_stream():
+    reply = {"id": "x", "choices": [{"index": 0, "finish_reason": "stop", "message": {
+        "role": "assistant", "content": "<tool_call>\n<function=read_file>\n<parameter=filePath>\n"
+                                        "a.py\n</parameter>\n</function>\n</tool_call>"}}],
+             "usage": {"prompt_tokens": 9, "completion_tokens": 4}}
+    fallback = AsyncMock(return_value=(_json_resp(reply), "u2", "c2"))
+    body = {**TBODY, "stream_options": {"include_usage": True}}
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(client="c1", r=_stream_resp(_sse({"content": ""})), used_url="u",
+                                      body=body, path="v1/chat/completions", model="m",
+                                      backend=_backend(), headers={})
+    events = _events(await _read(res.response))
+    tc = [d["tool_calls"][0] for e in events for c in e["choices"] for d in [c["delta"]] if "tool_calls" in d]
+    assert tc[0]["function"]["name"] == "read_file" and tc[0]["index"] == 0
+    assert any(c.get("finish_reason") == "tool_calls" for e in events for c in e["choices"])
+    assert events[-1]["usage"]["completion_tokens"] == 4
+
+
+@pytest.mark.asyncio
+async def test_reasoning_only_twice_is_served_as_answer():
+    first = _sse({"reasoning_content": "The image shows a file tree."})
+    second = {"choices": [{"index": 0, "finish_reason": "stop", "message": {
+        "role": "assistant", "content": None, "reasoning_content": "A file tree."}}]}
+    fallback = AsyncMock(return_value=(_json_resp(second), "u2", "c2"))
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(client="c1", r=_stream_resp(first), used_url="u", body=BODY,
+                                      path="v1/chat/completions", model="m", backend=_backend(),
+                                      headers={})
+    assert res.headers == {er.RESPONSE_HEADER: "salvaged"}
+    deltas = [c["delta"] for e in _events(await _read(res.response)) for c in e["choices"]]
+    assert {"content": "A file tree."} in deltas
+
+
+@pytest.mark.asyncio
+async def test_reasoning_cut_by_length_is_not_served():
+    second = {"choices": [{"index": 0, "finish_reason": "length", "message": {
+        "role": "assistant", "content": None, "reasoning_content": "half a thou"}}],
+              "usage": {"completion_tokens": 50}}
+    fallback = AsyncMock(return_value=(_json_resp(second), "u2", "c2"))
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(client="c1", r=_json_resp(EMPTY_JSON), used_url="u",
+                                      body={**BODY, "stream": False}, path="v1/chat/completions",
+                                      model="m", backend=_backend(), headers={})
+    assert res.response.status_code == 502
+    msg = json.loads(await _read(res.response))["error"]["message"]
+    assert "finish_reason=length" in msg and "completion_tokens=50" in msg

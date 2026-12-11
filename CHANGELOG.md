@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+## [2.2.7] - 2026-12-11
+
+Release Notes: coding models that answer with nothing (seen with qwen3-coder-next in VS Code Copilot) are replayed in a way that avoids the same failure, tool calls written as text become real tool calls, and the error says what came back. Gateway, frontend and `llm-gpu-agent` are 2.2.7; no migrations or new settings.
+
+### 🩹 Empty replies from self-hosted coding models
+
+- **Smarter replay**: when a chat completion comes back with no text and no tool calls, the replay is now sent non-streaming (vLLM's whole-reply tool parser returns the raw text when a call does not parse, where the streaming parser drops it), with a fresh vLLM `cache_salt` (no reuse of a bad prefix-cache entry) and a temperature of at least 0.6 (a greedy decode that ended at once is not repeated token for token). A streaming client gets the replay as SSE.
+- **Tool calls written as text** (Qwen3-Coder `<function=...>` XML, Hermes `<tool_call>{json}</tool_call>`) are converted to real `tool_calls` when the tool was offered in the request.
+- **Reasoning-only replies**: when the replay is still empty but the model wrote reasoning (and was not cut off by `max_tokens`), that reasoning is served as the answer (`X-Gateway-Empty-Retry: salvaged`).
+- The `502 empty_upstream_reply` message and the gateway log now say what came back on each attempt (finish reason, completion tokens, reasoning length).
+
 ## [2.2.6] - 2026-12-11
 
 Release Notes: smaller images (gateway on Alpine without gRPC, psycopg2 or typer; GPU agent on distroless), OWASP Argon2id password parameters, and dependency, base-image and CI updates. Gateway, frontend and `llm-gpu-agent` are 2.2.6; no migrations or new settings.
