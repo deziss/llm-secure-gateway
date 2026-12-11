@@ -556,7 +556,7 @@ A host card that says **"agent is not watching ports"** means that host's agent 
 `GPU_AGENT_WATCH_PORTS`, so it sends no port data (its card then also shows "trusted none
 configured"). Set `GPU_AGENT_WATCH_PORTS` (single ports or ranges, e.g. `13313,8000-8010`, at most
 32) and `GPU_AGENT_TRUSTED_IPS` in that host's agent environment, recreate the container, and check
-with `docker exec llm-gpu-agent env | grep GPU_AGENT_`.
+with `docker exec llm-gpu-agent python3 -c "import os; [print(k, v, sep='=') for k, v in sorted(os.environ.items()) if k.startswith('GPU_AGENT_')]"` (the agent image has no shell).
 
 Honest limits, also stated in the UI: the ledger is per-process, so it is empty
 right after a restart and multi-replica deployments only share what Redis

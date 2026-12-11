@@ -88,7 +88,7 @@ python scripts/migrate.py --downgrade
 
 ```bash
 # Inside the gateway container
-docker exec -it llm-gateway bash
+docker exec -it llm-gateway sh
 
 # Check current revision
 alembic current

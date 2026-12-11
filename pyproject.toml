@@ -28,25 +28,24 @@ dependencies = [
     # Database
     "sqlmodel>=0.0.22",
     "asyncpg>=0.31.0",
-    "psycopg2-binary>=2.9.0",
     "alembic>=1.20.0",
 
     # Instrumentation
     "opentelemetry-api",
     "opentelemetry-sdk",
     "opentelemetry-instrumentation-fastapi",
-    "opentelemetry-exporter-otlp",
+    "opentelemetry-exporter-otlp-proto-http",
     "opentelemetry-instrumentation-asyncio",
     "opentelemetry-exporter-prometheus",
     "prometheus-client",
 
-    # Phoenix OTEL wrapper
-    "arize-phoenix-otel",
+    # OpenInference span conventions (Phoenix reads them). Spans are exported with
+    # the plain OTLP/HTTP exporter, so arize-phoenix-otel (and its gRPC stack) is
+    # not a runtime dependency; it is in the `test` extra for tests/test_phoenix.py.
     "openinference-instrumentation",
 
     # Auth & System utilities
     "fastapi-users[sqlalchemy]>=14.0.0",
-    "typer>=0.12.0",
     "jinja2>=3.1.0",
     "aiosmtplib>=3.0.0",
 ]
@@ -63,6 +62,7 @@ evals = [
     "arize-phoenix-evals",
 ]
 test = [
+    "arize-phoenix-otel",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "httpx>=0.28.0",

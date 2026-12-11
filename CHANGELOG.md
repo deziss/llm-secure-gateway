@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### 🧹 Smaller images
+
+- **Gateway image**: Alpine (musl) base instead of Debian slim; every locked dependency ships musllinux wheels for amd64 and arm64, and the build now refuses source builds (`--only-binary`). The venv drops bundled tests, type stubs and C sources, and its extension modules are stripped. Dependencies are no longer precompiled to `.pyc` (the app's own code still is).
+- **Fewer dependencies**: `grpcio` and `arize-phoenix-otel` are gone from the runtime (per-tenant Phoenix projects now use the plain OTLP/HTTP exporter, which is what `phoenix.otel.register` already used for `/v1/traces` endpoints); `psycopg2-binary` is gone (migrations run on asyncpg, the app's own driver, so a `DATABASE_URL` with `?ssl=...` now works for migrations too); `typer`, `rich` and `pygments` are gone (`python -m llm_gateway.cli` uses argparse, same options).
+- **GPU agent image**: two-stage build on `gcr.io/distroless/python3-debian12` (Python 3.11, glibc for NVML), with only the agent, `psutil` and `nvidia-ml-py`. No shell in the image: use `docker exec <agent> python3 -c ...` to inspect it.
+- The gateway image has `sh` but no `bash`: use `docker exec -it llm-gateway sh`.
+
 ## [2.2.5] - 2026-12-11
 
 Release Notes: response-cache controls: cache scope (per project, per API key or shared), a namespace header, optional vLLM prefix-cache isolation and a Clear cache action. Gateway, frontend and `llm-gpu-agent` are 2.2.5; no migrations. See [docs/CACHING.md](docs/CACHING.md).
