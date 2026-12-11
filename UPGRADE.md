@@ -1,5 +1,9 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.5: cache scope and vLLM prefix-cache isolation
+
+Gateway, frontend and `llm-gpu-agent` are `2.2.5`; no migrations. Restart every replica. Nothing changes until you choose otherwise: `CACHE_SCOPE` defaults to `project` (the 2.2.4 behaviour) and `VLLM_CACHE_SALT` to `false`. The first start clears cache entries from before 2.2.4 once. Before turning on **Isolate vLLM prefix cache**, check on one server that your vLLM version accepts `cache_salt`. See [docs/CACHING.md](docs/CACHING.md).
+
 ## Upgrading to v2.2.4: cache isolation, empty-reply retry
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.4`; no migrations. Restart every replica.

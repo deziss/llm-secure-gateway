@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+## [2.2.5] - 2026-12-11
+
+Release Notes: response-cache controls: cache scope (per project, per API key or shared), a namespace header, optional vLLM prefix-cache isolation and a Clear cache action. Gateway, frontend and `llm-gpu-agent` are 2.2.5; no migrations. See [docs/CACHING.md](docs/CACHING.md).
+
 ### ✨ Features
 
 - **Cache scope** (Settings › Caching, `CACHE_SCOPE`): `project` (default), `key` (one cache per API key, so teams inside a project do not share answers) or `shared` (one cache for everyone, for public FAQ-style answers; confirmed before it is turned on).
