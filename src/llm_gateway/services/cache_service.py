@@ -137,9 +137,52 @@ _KEY_FIELDS = (
 )
 
 
-def tenant_scope(owner_id: Optional[str]) -> str:
-    """Cache partition for one project: answers are never shared across projects."""
-    return f"owner:{owner_id or 'anonymous'}"
+CACHE_SCOPES = ("project", "key", "shared")
+NAMESPACE_HEADER = "x-gateway-cache-namespace"
+_NS_RE = re.compile(r"^[A-Za-z0-9._:@/+=-]{1,128}$")
+
+
+def tenant_scope(owner_id: Optional[str], key_hash: Optional[str] = None,
+                 scope: str = "project", namespace: Optional[str] = None) -> str:
+    """Cache partition for a request.
+
+    ``project`` (default): one partition per project. ``key``: one per API key
+    (a session without a key falls back to its project). ``shared``: one
+    partition for everyone, for deliberately public answers. A caller-supplied
+    namespace only ever narrows the partition, never widens it.
+    """
+    if scope == "shared":
+        base = "shared"
+    elif scope == "key" and key_hash:
+        base = f"key:{key_hash}"
+    else:
+        base = f"owner:{owner_id or 'anonymous'}"
+    return f"{base}|ns:{namespace}" if namespace else base
+
+
+def namespace_from(headers) -> Optional[str]:
+    """Sanitized ``X-Gateway-Cache-Namespace`` value, or None."""
+    try:
+        raw = (headers.get(NAMESPACE_HEADER) or "").strip()
+    except Exception:
+        return None
+    return raw if raw and _NS_RE.match(raw) else None
+
+
+async def scope_setting(session, config_service) -> str:
+    v = str(await config_service.get_setting(session, "CACHE_SCOPE", "project") or "").strip().lower()
+    return v if v in CACHE_SCOPES else "project"
+
+
+def upstream_salt(owner_id: Optional[str], key_hash: Optional[str], scope: str) -> Optional[str]:
+    """vLLM ``cache_salt`` for this caller: prefix-cache blocks are reused only
+    within the same cache partition. None for the shared scope."""
+    if scope == "shared":
+        return None
+    secret = os.getenv("AUTH_SECRET") or os.getenv("ENCRYPTION_KEY") or "llm-gateway"
+    part = tenant_scope(owner_id, key_hash, scope)
+    import hmac
+    return hmac.new(secret.encode(), f"cache-salt|{part}".encode(), hashlib.sha256).hexdigest()[:32]
 
 
 def request_cache_key(body: dict, model: str, tenant: str) -> str:
@@ -174,8 +217,9 @@ class CacheLookup:
         return self.key is not None
 
 
-async def lookup(body, model: Optional[str], owner_id: Optional[str], session, config_service) -> CacheLookup:
-    """Exact then semantic lookup, scoped to the caller's project.
+async def lookup(body, model: Optional[str], owner_id: Optional[str], session, config_service, *,
+                 key_hash: Optional[str] = None, namespace: Optional[str] = None) -> CacheLookup:
+    """Exact then semantic lookup, scoped to the caller's partition (``CACHE_SCOPE``).
 
     Call it only after auth, model permission and input guardrails have passed.
     """
@@ -183,7 +227,7 @@ async def lookup(body, model: Optional[str], owner_id: Optional[str], session, c
     sem_on = str(await config_service.get_setting(session, "ENABLE_SEMANTIC_CACHE", "false")).lower() == "true"
     if not (exact_on or sem_on) or not isinstance(body, dict) or not is_cacheable(body):
         return CacheLookup()
-    tenant = tenant_scope(owner_id)
+    tenant = tenant_scope(owner_id, key_hash, await scope_setting(session, config_service), namespace)
     m = model or "unknown"
     out = CacheLookup(key=request_cache_key(body, m, tenant), tenant=tenant)
     if exact_on:
@@ -365,3 +409,81 @@ async def store_cached(
             await session.merge(entry)
         except Exception as exc:
             logger.warning("DB cache store failed: %s", exc)
+
+
+# ── purge ────────────────────────────────────────────────────────────────
+
+class _LocalCaches:
+    """Cache-bus target: a purge on one replica clears every replica's local tiers."""
+
+    def clear(self) -> None:
+        _mem_cache.clear()
+        _semantic_index.clear()
+
+    def invalidate(self, _key: str) -> None:
+        self.clear()
+
+
+BUS_NAME = "response.cache"
+_local_caches = _LocalCaches()
+try:
+    from .. import cache_bus as _cache_bus
+
+    _cache_bus.register(BUS_NAME, _local_caches)
+except Exception:  # pragma: no cover - bus is optional
+    _cache_bus = None
+
+
+async def purge(session: Optional[AsyncSession] = None) -> dict:
+    """Delete every cached response: Redis, this replica's memory, the DB table.
+
+    Other replicas drop their in-memory copies through the cache bus.
+    """
+    counts = {"memory": len(_semantic_index), "redis": 0, "db": 0}
+    _local_caches.clear()
+    if _cache_bus is not None:
+        _cache_bus.publish_invalidation(BUS_NAME, None)
+    if _redis_client is None and _redis_healthy:
+        _init_redis()
+    if _redis_client and _redis_healthy:
+        try:
+            batch = []
+            async for k in _redis_client.scan_iter(match="llmcache:*", count=500):
+                batch.append(k)
+                if len(batch) >= 500:
+                    counts["redis"] += await _redis_client.delete(*batch)
+                    batch = []
+            if batch:
+                counts["redis"] += await _redis_client.delete(*batch)
+        except Exception as exc:
+            logger.warning("Redis cache purge failed: %s", exc)
+    if session is not None:
+        from sqlalchemy import delete
+        res = await session.execute(delete(CachedResponse))
+        await session.commit()
+        counts["db"] = res.rowcount or 0
+    logger.info("Response cache purged: %s", counts)
+    return counts
+
+
+VERSION_SETTING = "CACHE_KEY_VERSION"
+
+
+async def purge_if_key_changed(session: AsyncSession) -> Optional[dict]:
+    """On upgrade: drop entries written under an older key format, once.
+
+    They can never be hit again, so they only take space until they expire.
+    """
+    from ..models import SystemSetting
+
+    row = (await session.execute(select(SystemSetting).where(SystemSetting.key == VERSION_SETTING))).scalars().first()
+    if row is not None and row.value == KEY_VERSION:
+        return None
+    counts = await purge(session)
+    if row is None:
+        session.add(SystemSetting(key=VERSION_SETTING, value=KEY_VERSION))
+    else:
+        row.value = KEY_VERSION
+        session.add(row)
+    await session.commit()
+    return counts

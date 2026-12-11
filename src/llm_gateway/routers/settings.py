@@ -46,6 +46,8 @@ async def get_settings(
         "ENABLE_SEMANTIC_CACHE": os.getenv("ENABLE_SEMANTIC_CACHE", "false"),
         "SEMANTIC_CACHE_THRESHOLD": os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.85"),
         "CACHE_TTL_SECONDS": os.getenv("CACHE_TTL_SECONDS", "3600"),
+        "CACHE_SCOPE": os.getenv("CACHE_SCOPE", "project"),
+        "VLLM_CACHE_SALT": os.getenv("VLLM_CACHE_SALT", "false"),
         "ENABLE_PII_MASKING": os.getenv("ENABLE_PII_MASKING", "false"),
         "ENABLE_GUARDRAILS": os.getenv("ENABLE_GUARDRAILS", "false"),
         "GUARDRAIL_SENSITIVITY": os.getenv("GUARDRAIL_SENSITIVITY", "medium"),
@@ -94,6 +96,10 @@ async def update_setting(
             raise HTTPException(status_code=422, detail=f"{key}: {exc}") from exc
     if key in _BRIDGE_MODE_KEYS and (update.value or "") not in ("text_only", "always"):
         raise HTTPException(status_code=422, detail=f"{key} must be 'text_only' or 'always'")
+    if key == "CACHE_SCOPE" and (update.value or "") not in ("project", "key", "shared"):
+        raise HTTPException(status_code=422, detail="CACHE_SCOPE must be 'project', 'key' or 'shared'")
+    if key == "VLLM_CACHE_SALT" and (update.value or "").lower() not in ("true", "false"):
+        raise HTTPException(status_code=422, detail="VLLM_CACHE_SALT must be 'true' or 'false'")
     if key in _BRIDGE_BOOL_KEYS and (update.value or "").lower() not in ("true", "false"):
         raise HTTPException(status_code=422, detail=f"{key} must be 'true' or 'false'")
     result = await session.execute(select(SystemSetting).where(SystemSetting.key == key))
@@ -119,6 +125,18 @@ async def update_setting(
         _rules_cache.clear()
         cache_bus.publish_invalidation("policy.rules", None)
     return setting
+
+@router.post("/cache/purge")
+async def purge_response_cache(session: AsyncSession = Depends(get_session), user=Depends(require_admin)):
+    """Delete every cached response (Redis, DB, and each replica's memory)."""
+    from ..services.cache_service import purge
+
+    counts = await purge(session)
+    from ..audit import get_audit_logger
+    get_audit_logger().log("response_cache_purged", getattr(user, "email", None), "response-cache",
+                           "info", counts)
+    return {"purged": counts}
+
 
 @router.get("/license/status")
 async def get_license_status(user = Depends(require_admin)):

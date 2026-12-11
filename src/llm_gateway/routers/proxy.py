@@ -825,7 +825,19 @@ async def _proxy_request_core(
     # model and endpoint, and scoped to the caller's project, so one project
     # never reads another's answers.
     from ..services import cache_service
-    cache_lookup = await cache_service.lookup(body, model, owner_id, session, config_service)
+    _key_hash = getattr(getattr(request.state, "user", None), "key_hash", None)
+    _key_hash = _key_hash if isinstance(_key_hash, str) else None
+    cache_lookup = await cache_service.lookup(
+        body, model, owner_id, session, config_service,
+        key_hash=_key_hash, namespace=cache_service.namespace_from(request.headers))
+    # vLLM prefix-cache isolation: blocks are reused only within one cache partition.
+    if (isinstance(body, dict) and "cache_salt" not in body
+            and backend_type_name(backend) == "vllm"
+            and str(await config_service.get_setting(session, "VLLM_CACHE_SALT", "false")).lower() == "true"):
+        _salt = cache_service.upstream_salt(owner_id, _key_hash,
+                                            await cache_service.scope_setting(session, config_service))
+        if _salt:
+            body = {**body, "cache_salt": _salt}
     if cache_lookup.hit is not None:
         await release_rate_limit_concurrency(request)
         return JSONResponse(content=cache_lookup.hit, headers=cache_lookup.headers)

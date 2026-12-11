@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### ✨ Features
+
+- **Cache scope** (Settings › Caching, `CACHE_SCOPE`): `project` (default), `key` (one cache per API key, so teams inside a project do not share answers) or `shared` (one cache for everyone, for public FAQ-style answers; confirmed before it is turned on).
+- **`X-Gateway-Cache-Namespace` header**: a caller can narrow its cache partition further, for example per end user. It only narrows, never reaches another project.
+- **Isolate vLLM prefix cache** (`VLLM_CACHE_SALT`, off by default): sends vLLM a per-partition `cache_salt` (HMAC of the partition, keyed by `AUTH_SECRET`), so a project cannot detect another's prompts from time-to-first-token. Sent only to `vllm` servers.
+- **Clear cache**: Settings › Caching button and `POST /admin/cache/purge` delete every cached answer (Redis, database, each replica's memory; audited). After an upgrade that changes the cache key, old entries are cleared once at startup.
+
+See [docs/CACHING.md](docs/CACHING.md).
+
 ## [2.2.4] - 2026-12-11
 
 Release Notes: security fix for the response cache (answers are now isolated per project and only served after the model-permission check), a one-time replay for empty model replies, and Ray Serve / UI fixes. Gateway, frontend and `llm-gpu-agent` are 2.2.4; no migrations. Cached entries from earlier versions are not reused (new cache key).

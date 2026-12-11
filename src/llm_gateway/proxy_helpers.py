@@ -1173,6 +1173,11 @@ def normalize_backend_payload(body: Any, backend_type: str) -> Any:
         if effort == "xhigh":
             new_body["reasoning_effort"] = "high"
 
+    # cache_salt is vLLM-only; other providers reject unknown fields
+    # (a cross-provider fallback may route a salted body elsewhere).
+    if btype != "vllm":
+        new_body.pop("cache_salt", None)
+
     # Normalize messages for upstream compatibility
     if "messages" in new_body and isinstance(new_body["messages"], list):
         sanitized_messages = []

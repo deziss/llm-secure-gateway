@@ -426,6 +426,14 @@ Update a setting.
 | `ENABLE_MODEL_FEDERATION` | `true` / `false` | Enable federated model list aggregation |
 | `ENABLE_EXPERIMENTAL_ROUTING` | `true` / `false` | Enable random load-balancing across matching backends |
 | `ENABLE_RETRY_BACKOFF` | `true` / `false` | Retry failed backend requests with exponential backoff |
+| `ENABLE_EXACT_CACHE` / `ENABLE_SEMANTIC_CACHE` | `true` / `false` | Response caches ([CACHING.md](CACHING.md)) |
+| `CACHE_SCOPE` | `project` / `key` / `shared` | Who shares cached answers (default `project`) |
+| `VLLM_CACHE_SALT` | `true` / `false` | Send a per-partition `cache_salt` to vLLM servers |
+
+### `POST /admin/cache/purge`
+Admin. Deletes every cached response (Redis, database, each replica's memory) and returns `{"purged": {"memory": n, "redis": n, "db": n}}`. Audited as `response_cache_purged`.
+
+Requests may send `X-Gateway-Cache-Namespace: <id>` to narrow their cache partition; see [CACHING.md](CACHING.md).
 
 ### `GET /admin/invites`
 List all invite codes and their usage status.

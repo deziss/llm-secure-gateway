@@ -168,3 +168,103 @@ async def test_cache_hit_never_bypasses_model_permission():
     assert e.value.status_code == 403
     denied.assert_awaited()
     lookup.assert_not_called()
+
+
+# ── scope setting, namespace header, vLLM salt ───────────────────────────
+
+def test_scope_variants():
+    assert cs.tenant_scope("p1") == "owner:p1"
+    assert cs.tenant_scope("p1", "kh", "key") == "key:kh"
+    assert cs.tenant_scope("p1", None, "key") == "owner:p1"  # session without key
+    assert cs.tenant_scope("p1", "kh", "shared") == "shared"
+    assert cs.tenant_scope("p1", "kh", "project", "user-7") == "owner:p1|ns:user-7"
+    assert cs.tenant_scope("p1", None, "shared", "faq") == "shared|ns:faq"
+
+
+def test_namespace_header_sanitized():
+    assert cs.namespace_from({cs.NAMESPACE_HEADER: "tenant-42"}) == "tenant-42"
+    assert cs.namespace_from({cs.NAMESPACE_HEADER: "a b"}) is None
+    assert cs.namespace_from({cs.NAMESPACE_HEADER: "x" * 129}) is None
+    assert cs.namespace_from({}) is None
+
+
+@pytest.mark.asyncio
+async def test_key_scope_and_namespace_partition_lookups(db_session):
+    owner = f"p-{uuid.uuid4()}"
+    values = {"ENABLE_EXACT_CACHE": "true", "CACHE_SCOPE": "key"}
+    cfg = MagicMock()
+    cfg.get_setting = AsyncMock(side_effect=lambda _s, k, d=None: values.get(k, d))
+    a = await cs.lookup(_body(), "m", owner, db_session, cfg, key_hash="ka")
+    await cs.store_cached(a.key, {"answer": 1}, "m", 1, 1, session=db_session, tenant=a.tenant)
+    assert (await cs.lookup(_body(), "m", owner, db_session, cfg, key_hash="ka")).hit == {"answer": 1}
+    assert (await cs.lookup(_body(), "m", owner, db_session, cfg, key_hash="kb")).hit is None
+    ns = await cs.lookup(_body(), "m", owner, db_session, cfg, key_hash="ka", namespace="u1")
+    assert ns.hit is None
+
+
+@pytest.mark.asyncio
+async def test_shared_scope_serves_across_projects(db_session):
+    values = {"ENABLE_EXACT_CACHE": "true", "CACHE_SCOPE": "shared"}
+    cfg = MagicMock()
+    cfg.get_setting = AsyncMock(side_effect=lambda _s, k, d=None: values.get(k, d))
+    body = _body(messages=[{"role": "user", "content": f"faq {uuid.uuid4()}"}])
+    a = await cs.lookup(body, "m", "p1", db_session, cfg)
+    await cs.store_cached(a.key, {"answer": "faq"}, "m", 1, 1, session=db_session, tenant=a.tenant)
+    assert (await cs.lookup(body, "m", "p2", db_session, cfg)).hit == {"answer": "faq"}
+
+
+def test_upstream_salt_is_per_partition_and_secret(monkeypatch):
+    monkeypatch.setenv("AUTH_SECRET", "s1")
+    a, b = cs.upstream_salt("p1", None, "project"), cs.upstream_salt("p2", None, "project")
+    assert a and b and a != b and a == cs.upstream_salt("p1", None, "project")
+    assert "p1" not in a
+    assert cs.upstream_salt("p1", None, "shared") is None
+    monkeypatch.setenv("AUTH_SECRET", "s2")
+    assert cs.upstream_salt("p1", None, "project") != a
+
+
+def test_cache_salt_only_reaches_vllm():
+    from llm_gateway.proxy_helpers import normalize_backend_payload
+    body = {"model": "m", "messages": MSGS, "cache_salt": "abc"}
+    assert normalize_backend_payload(body, "vllm")["cache_salt"] == "abc"
+    for t in ("openai", "sglang", "anthropic", "ollama"):
+        assert "cache_salt" not in normalize_backend_payload(body, t)
+
+
+# ── purge ────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_purge_and_upgrade_purge_once(db_session):
+    from sqlmodel import select
+    from llm_gateway.models import CachedResponse, SystemSetting
+
+    first = await cs.lookup(_body(), "m", "p1", db_session, _cfg())
+    await cs.store_cached(first.key, {"answer": 1}, "m", 1, 1, session=db_session,
+                          prompt="hello", tenant=first.tenant)
+    assert (await db_session.execute(select(CachedResponse))).scalars().first() is not None
+
+    counts = await cs.purge_if_key_changed(db_session)
+    assert counts is not None and counts["db"] >= 1
+    assert (await db_session.execute(select(CachedResponse))).scalars().first() is None
+    assert not cs._semantic_index
+    row = (await db_session.execute(select(SystemSetting).where(
+        SystemSetting.key == cs.VERSION_SETTING))).scalars().first()
+    assert row.value == cs.KEY_VERSION
+    assert await cs.purge_if_key_changed(db_session) is None  # once per key version
+
+
+@pytest.mark.asyncio
+async def test_purge_endpoint_admin(client, admin_token_headers):
+    r = await client.post("/admin/cache/purge", headers=admin_token_headers)
+    assert r.status_code == 200
+    assert set(r.json()["purged"]) == {"memory", "redis", "db"}
+
+
+@pytest.mark.asyncio
+async def test_settings_validate_cache_scope(client, admin_token_headers):
+    bad = await client.patch("/admin/settings/CACHE_SCOPE", json={"value": "global"}, headers=admin_token_headers)
+    assert bad.status_code == 422
+    ok = await client.patch("/admin/settings/CACHE_SCOPE", json={"value": "key"}, headers=admin_token_headers)
+    assert ok.status_code == 200
+    assert (await client.patch("/admin/settings/VLLM_CACHE_SALT", json={"value": "yes"},
+                               headers=admin_token_headers)).status_code == 422

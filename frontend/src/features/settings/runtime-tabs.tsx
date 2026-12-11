@@ -2,10 +2,14 @@ import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Panel, PanelHeader } from "@/components/ui/panel";
+import { Segmented } from "@/components/ui/segmented";
 import { hasCap, type UIContext } from "@/features/session/api";
+import { api } from "@/lib/api";
+import { useApiMutation } from "@/lib/mutation";
 import { ClientProfilesPanel } from "./client-profiles-panel";
 import { SettingSwitch, type SettingValues, useSaveSetting } from "./controls";
 import { clampExpiryDays, validateWebhookUrl } from "./logic";
@@ -79,27 +83,118 @@ export function RoutingTab({ values }: { values: SettingValues }) {
   );
 }
 
+type CacheScope = "project" | "key" | "shared";
+
+const SCOPE_OPTIONS: readonly { value: CacheScope; label: string }[] = [
+  { value: "project", label: "Per project" },
+  { value: "key", label: "Per API key" },
+  { value: "shared", label: "Shared" },
+];
+
+const SCOPE_HINT: Record<CacheScope, string> = {
+  project: "Each project only sees its own cached answers. Recommended.",
+  key: "Each API key has its own cache, so teams inside one project do not share answers.",
+  shared:
+    "Every project can receive answers cached by any other project. Use only for public, non-personal content such as FAQ bots.",
+};
+
 export function CachingTab({ values }: { values: SettingValues }) {
+  const save = useSaveSetting();
+  const confirm = useConfirm();
+  const purge = useApiMutation(
+    () =>
+      api<{ purged: { memory: number; redis: number; db: number } }>("/admin/cache/purge", {
+        method: "POST",
+      }),
+    {
+      success: (r) =>
+        `Cache cleared: ${r.purged.db} stored, ${r.purged.redis} Redis, ${r.purged.memory} in memory`,
+    },
+  );
+  const stored = values.get("CACHE_SCOPE");
+  const scope: CacheScope = stored === "key" || stored === "shared" ? stored : "project";
+
+  const onScope = async (next: CacheScope) => {
+    if (next === scope) return;
+    if (next === "shared") {
+      const ok = await confirm({
+        title: "Share cached answers across projects?",
+        body: SCOPE_HINT.shared,
+        confirmLabel: "Share cache",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    save.mutate({ key: "CACHE_SCOPE", value: next });
+  };
+
+  const onPurge = async () => {
+    const ok = await confirm({
+      title: "Clear the response cache?",
+      body: "Deletes every cached answer in Redis, the database and each replica's memory. Requests go to the models until the cache fills again.",
+      confirmLabel: "Clear cache",
+      danger: true,
+    });
+    if (ok) purge.mutate(undefined);
+  };
+
   return (
     <Panel>
       <PanelHeader
         title="Performance and response caching"
-        description="Reuse answers to repeated requests."
+        description="Reuse answers to repeated requests. Cached answers are served only after the caller's model and endpoint permissions are checked."
       />
       <div className="grid gap-5 p-4">
         <SettingSwitch
           settingKey="ENABLE_EXACT_CACHE"
           values={values}
           label="Deterministic exact caching"
-          description="Exact SHA-256 match caching across Redis and in-memory tiers, for low-temperature requests."
+          description="Exact match on model and every answer-changing field (tools, response format, sampling), for low-temperature requests."
         />
         <Divider />
         <SettingSwitch
           settingKey="ENABLE_SEMANTIC_CACHE"
           values={values}
           label="Semantic vector caching"
-          description="Reuse answers to similar prompts by embedding similarity."
+          description="Reuse answers to similar prompts. Never used for tool calls or structured output."
         />
+        <Divider />
+        <div className="grid gap-1.5">
+          <span className="text-sm font-medium text-ink">Who shares cached answers</span>
+          <Segmented<CacheScope>
+            label="Cache scope"
+            value={scope}
+            options={SCOPE_OPTIONS}
+            onChange={onScope}
+          />
+          <p
+            className={
+              scope === "shared" ? "text-caption text-down" : "text-caption text-ink-faint"
+            }
+          >
+            {SCOPE_HINT[scope]} Callers can narrow it further with the{" "}
+            <code className="font-mono">X-Gateway-Cache-Namespace</code> header.
+          </p>
+        </div>
+        <Divider />
+        <SettingSwitch
+          settingKey="VLLM_CACHE_SALT"
+          values={values}
+          label="Isolate vLLM prefix cache"
+          description="Sends a per-partition cache_salt to vLLM servers so one project cannot detect another's prompts from response timing. Projects stop sharing prompt-prefix reuse, so first-token latency can rise when they send the same long system prompt."
+        />
+        <Divider />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="grid gap-0.5">
+            <span className="text-sm font-medium text-ink">Clear cached answers</span>
+            <span className="text-caption text-ink-faint">
+              Entries from older versions are cleared automatically after an upgrade.
+            </span>
+          </div>
+          <Button variant="danger" loading={purge.isPending} onClick={onPurge}>
+            Clear cache
+          </Button>
+        </div>
       </div>
     </Panel>
   );

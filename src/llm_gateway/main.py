@@ -149,6 +149,15 @@ async def lifespan(app: FastAPI):
     await create_default_admin()
     check_replica_topology()
 
+    # Response cache entries from an older key format can never be hit: drop them once.
+    try:
+        from .database import get_session_context
+        from .services.cache_service import purge_if_key_changed
+        async with get_session_context() as _s:
+            await purge_if_key_changed(_s)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("response cache upgrade purge skipped: %s", exc)
+
     # Cross-replica cache invalidation (no-op without REDIS_URL).
     from . import cache_bus
     cache_bus_task = cache_bus.start_subscriber()
