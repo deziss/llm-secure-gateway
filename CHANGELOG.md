@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-11
+
+Release Notes: security fix for the response cache (answers are now isolated per project and only served after the model-permission check), a one-time replay for empty model replies, and Ray Serve / UI fixes. Gateway, frontend and `llm-gpu-agent` are 2.2.4; no migrations. Cached entries from earlier versions are not reused (new cache key).
+
 ### 🔒 Security
 
 - **Response cache isolation**: cached answers were shared across projects. The exact and semantic caches had no project in their key, so one project's cached reply could be served to another that sent the same prompt, and the lookup ran before the model-permission check, so a key without access to a model could still read its cached replies. The cache is now partitioned per project, and the lookup runs only after authentication, model and endpoint permission and the input guardrails (core and `/v2` dynamic routes).

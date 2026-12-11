@@ -1,5 +1,12 @@
 # Upgrade Guide
 
+## Upgrading to v2.2.4: cache isolation, empty-reply retry
+
+Gateway, frontend and `llm-gpu-agent` are `2.2.4`; no migrations. Restart every replica.
+
+- **Response cache:** keys now include the project and every answer-changing request field, so entries written by earlier versions are not reused; they expire on their own TTL. If you run with `ENABLE_EXACT_CACHE` or `ENABLE_SEMANTIC_CACHE` on, expect a cold cache right after the upgrade.
+- **New optional setting:** `EMPTY_REPLY_RETRY` (env, default `true`) replays a chat completion once when it comes back with no text and no tool calls, and returns `502 empty_upstream_reply` when the replay is empty too.
+
 ## Upgrading to v2.2.3: Ray Serve replicas
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.3`; no migrations or new settings. Restart every replica. To see Ray Serve replicas, the gateway must reach the server's Ray metrics port (set the server's **Metrics URL**, e.g. `http://<host>:8080`) or its dashboard (`:8265`, probed on the server's host automatically). Never expose the Ray dashboard publicly: its job API runs code on the host. See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
