@@ -7,6 +7,10 @@
 - **GPU agent image**: two-stage build on `gcr.io/distroless/python3-debian12` (Python 3.11, glibc for NVML), with only the agent, `psutil` and `nvidia-ml-py`. No shell in the image: use `docker exec <agent> python3 -c ...` to inspect it.
 - The gateway image has `sh` but no `bash`: use `docker exec -it llm-gateway sh`.
 
+### 🔒 Security
+
+- **Password hashing uses OWASP's Argon2id parameters** (t=2, m=19 MiB, p=1) instead of the library default (t=3, m=64 MiB, p=4), so a burst of logins no longer needs 64 MiB each. Existing hashes keep working; bcrypt hashes and Argon2 hashes with other parameters are re-hashed at the user's next login. Unused `import bcrypt` removed from startup.
+
 ### ⬆️ Dependencies
 
 - Python: OpenTelemetry 1.46.1 / 0.67b1, `cryptography` 51, FastAPI 0.167, uvicorn 0.56, uvloop 0.24, httpx2 2.18 and patch updates. `sqlalchemy` 2.1.9, `pwdlib` 0.4.2 and `email-validator` 2.4.0 stay pinned above `fastapi-users`' declared caps, as before.
