@@ -427,7 +427,11 @@ The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUI
 | [docs/GUARDRAIL_CONFORMANCE.md](docs/GUARDRAIL_CONFORMANCE.md) | Which proxied paths run guardrails (all of them), and the executable conformance suite behind that claim |
 | [docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md) | Supply chain: SLSA provenance + CycloneDX SBOM attestations on published images, how to verify them |
 | [TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md) | Configuration guide for Arize Phoenix, OpenTelemetry, and Prometheus |
-| [docs/GATEWAY_COMPARISON.md](docs/GATEWAY_COMPARISON.md) | Side-by-side comparison with Respan, Bifrost, LiteLLM, Portkey, TrueFoundry, Kong and other LLM gateways |
+| [docs/MCP.md](docs/MCP.md) | MCP gateway (beta): registering MCP servers, tool permissions and pinning, OAuth for MCP clients, client setup |
+| [docs/SSO.md](docs/SSO.md) | OIDC single sign-on (Pro): Keycloak, Entra ID, Okta, Google, Authentik; role mapping, SSO-only and break-glass |
+| [docs/ROUTING.md](docs/ROUTING.md) | Routing strategies, including prefix-cache-aware routing |
+| [docs/PROVIDERS.md](docs/PROVIDERS.md) | Provider catalog: presets, auth styles, Azure OpenAI, AWS Bedrock and Google Vertex adapters |
+| [docs/GATEWAY_COMPARISON.md](docs/GATEWAY_COMPARISON.md) | How the gateway compares with LiteLLM, Bifrost, Portkey, Kong, Agent Router/llm-d and others, including where it lags |
 | [UPGRADE.md](UPGRADE.md) | Migration guidelines, version upgrade procedures, and breaking changes |
 | [CHANGELOG.md](CHANGELOG.md) | Chronological release notes and changelog history |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution standards, local dev setup & PR rules |
