@@ -472,8 +472,6 @@ async def build_backend_auth_headers(
     provider_id: str,
 ) -> dict:
     """Build forwarded headers, injecting the correct Authorization for the backend."""
-    from .services import get_owner_service
-
     headers = dict(request.headers)
     headers.pop("host", None)
     headers.pop("content-length", None)
@@ -493,23 +491,40 @@ async def build_backend_auth_headers(
     # translation read it as text. (Raw passthrough would otherwise forward
     # gzip bytes under a header we may have to drop.)
     headers["accept-encoding"] = "identity"
-    headers.pop("x-api-key", None)
-    headers.pop("authorization", None)
+    return await with_backend_auth(headers, backend, session, owner_id, provider_id)
 
-    owner_service = get_owner_service()
-    owner_key = await owner_service.get_decrypted_key(session, owner_id, provider_id)
 
+_AUTH_HEADER_NAMES = ("authorization", "x-api-key")
+
+
+async def with_backend_auth(
+    headers: dict,
+    backend: LLMBackend,
+    session: AsyncSession,
+    owner_id: Optional[str],
+    provider_id: Optional[str],
+) -> dict:
+    """Copy of ``headers`` carrying only ``backend``'s own credential.
+
+    Any Authorization or x-api-key already present (the client's, or another
+    backend's) is removed first, so a key can never reach a different backend.
+    """
+    from .services import get_owner_service
+
+    out = {k: v for k, v in headers.items() if k.lower() not in _AUTH_HEADER_NAMES}
+    owner_key = None
+    if owner_id and provider_id:
+        owner_key = await get_owner_service().get_decrypted_key(session, owner_id, provider_id)
     if owner_key:
-        headers["Authorization"] = f"Bearer {owner_key}"
+        out["Authorization"] = f"Bearer {owner_key}"
     elif backend.api_key:
         raw_key = (
             backend.api_key.get_secret_value()
             if hasattr(backend.api_key, "get_secret_value")
             else backend.api_key
         )
-        headers["Authorization"] = f"Bearer {raw_key}"
-
-    return headers
+        out["Authorization"] = f"Bearer {raw_key}"
+    return out
 
 
 def resolve_provider_and_model(model: str, query_provider: Optional[str] = None) -> tuple[Optional[str], str]:
@@ -1238,8 +1253,13 @@ async def try_with_cross_provider_fallback(
     fallback_chain_id: Optional[int] = None,
     timeout: float = DEFAULT_UPSTREAM_TIMEOUT,
     enable_retry: bool = False,
+    owner_id: Optional[str] = None,
 ) -> Tuple[httpx.Response, str, LLMBackend, Optional[httpx.AsyncClient]]:
-    """Try primary backend. If it returns 429/5xx or connection fails, try fallback chain targets."""
+    """Try primary backend. If it returns 429/5xx or connection fails, try fallback chain targets.
+
+    ``headers`` carry the primary backend's credential; each chain target gets
+    its own instead (``with_backend_auth``), never the primary's.
+    """
     req_model = (body.get("model") if isinstance(body, dict) else "") or "*"
     
     # If primary model is actively quarantined and we have a fallback chain, skip directly to fallback
@@ -1300,8 +1320,9 @@ async def try_with_cross_provider_fallback(
             fb_body["model"] = target_model
 
         try:
+            fb_headers = await with_backend_auth(headers, fb_backend, session, owner_id, fb_backend.name)
             r, used_url, client = await try_backend_with_fallback(
-                fb_backend, path, method, headers, fb_body, raw_body, timeout=timeout, enable_retry=enable_retry
+                fb_backend, path, method, fb_headers, fb_body, raw_body, timeout=timeout, enable_retry=enable_retry
             )
             if r.status_code < 400 or r.status_code not in (429, 500, 502, 503, 504):
                 _mark_served_model(r, target_model or req_model)

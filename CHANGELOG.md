@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### 🔒 Security
+
+- **Fallback chains no longer send one backend's API key to another.** When the primary backend failed and a fallback-chain target answered, the request to that target carried the primary backend's `Authorization` header (for example an OpenAI key sent to Groq). Each chain target now gets only its own key (or the project's key for it), and recovery replays after a fallback use the target's key too.
+
 ## [2.2.8] - 2026-12-11
 
 Release Notes: LLM calls the gateway makes itself — vision descriptions, audio transcription/synthesis, recovery replays and report narration — now show up in Traces marked `internal`, with their own filter. Gateway, frontend and `llm-gpu-agent` are 2.2.8; no migrations or new settings.

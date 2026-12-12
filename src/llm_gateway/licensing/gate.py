@@ -38,6 +38,8 @@ GATED_FEATURES: Dict[str, str] = {
     "registration": "Self-service registration",
     "invites": "Invite codes",
     "projects": "Projects",
+    "observability_live": "Live model & GPU boards",
+    "sso": "Single sign-on (OIDC)",
 }
 
 # Defaults for tiers whose license blob does not mention the capability.
@@ -49,8 +51,9 @@ def _tier_default(tier: LicenseTier, name: str) -> bool:
         return True
     if tier == LicenseTier.PRO:
         return name in _PAID_DEFAULTS_ON
-    # Community includes project management (capped at 1 project via entitlements).
-    return name == "projects"
+    # Community includes project management (capped at 1 project via entitlements)
+    # and the live (no-history) observability boards.
+    return name in ("projects", "observability_live")
 
 
 def capability(name: str) -> bool:

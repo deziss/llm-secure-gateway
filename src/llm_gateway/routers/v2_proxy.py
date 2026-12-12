@@ -27,6 +27,7 @@ from ..proxy_helpers import (
     get_target_backend,
     try_backend_with_fallback,
     try_with_cross_provider_fallback,
+    with_backend_auth,
     _get_all_urls,
     clean_target_url,
 )
@@ -218,10 +219,14 @@ async def direct_proxy(
 
         _replayed = False  # set when a recovery hook re-sent a different body
         try:
+            _primary_backend = backend
             r, used_url, backend, client = await try_with_cross_provider_fallback(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
-                fallback_chain_id=fallback_chain_id, enable_retry=enable_retry
+                fallback_chain_id=fallback_chain_id, enable_retry=enable_retry, owner_id=owner_id,
             )
+            if backend is not _primary_backend:
+                # A chain target answered: replays below must carry its key, not the primary's.
+                headers = await with_backend_auth(headers, backend, session, owner_id, backend.name)
             if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
                 img_retry = await multimodal_recovery.retry_without_images(
                     client=client, r=r, used_url=used_url, body=body, path=path, model=model,
@@ -627,10 +632,14 @@ async def dynamic_proxy(
 
         _replayed = False  # set when a recovery hook re-sent a different body
         try:
+            _primary_backend = backend
             r, used_url, backend, client = await try_with_cross_provider_fallback(
                 backend, path, request.method, headers, body, raw_body, session, config_service,
-                fallback_chain_id=fallback_chain_id, enable_retry=enable_retry
+                fallback_chain_id=fallback_chain_id, enable_retry=enable_retry, owner_id=owner_id,
             )
+            if backend is not _primary_backend:
+                # A chain target answered: replays below must carry its key, not the primary's.
+                headers = await with_backend_auth(headers, backend, session, owner_id, backend.name)
             if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
                 img_retry = await multimodal_recovery.retry_without_images(
                     client=client, r=r, used_url=used_url, body=body, path=path, model=model,
