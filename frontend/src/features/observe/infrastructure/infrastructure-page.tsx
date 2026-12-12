@@ -10,12 +10,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs } from "@/components/ui/tabs";
 import { gpuHistoryQuery } from "@/features/observability/api";
 import { LockedPanel } from "@/features/observability/locked";
+import { LockedInline, ProBadge } from "@/features/observability/pro-gate";
 import { DeploymentsTab } from "@/features/observability/tab-deployments";
 import { GatewayTab } from "@/features/observability/tab-gateway";
 import { GpusTab, InfrastructureTab } from "@/features/observability/tab-hardware";
 import type { GpuHistoryHost } from "@/features/observability/types";
 import { LiveStatusBadge, useLiveTopic } from "@/features/observe/live/use-live-topic";
-import { hasCap, useUIContext } from "@/features/session/api";
+import { obsMode, useUIContext } from "@/features/session/api";
 import { fmtNumber, parseUtc } from "@/lib/format";
 
 const route = getRouteApi("/_admin/observe/infrastructure");
@@ -28,6 +29,9 @@ const INFRA_TABS = [
 ] as const;
 
 export type InfraTab = (typeof INFRA_TABS)[number]["value"];
+
+/** Tabs backed by stored or full-plan data; a live-only plan sees them locked. */
+const PRO_TABS: readonly InfraTab[] = ["nodes", "deployments"];
 
 const RANGES = [
   { value: "1h", label: "1h" },
@@ -43,22 +47,44 @@ const ts = (iso: string) => (parseUtc(iso)?.getTime() ?? 0) / 1000;
 
 export function InfrastructurePage() {
   const ctx = useUIContext();
-  const enabled = hasCap(ctx, "observability");
+  const mode = obsMode(ctx);
+  const enabled = mode !== "off";
+  const liveOnly = mode === "live";
   const { tab, range } = route.useSearch();
   const navigate = route.useNavigate();
+  const tabLocked = liveOnly && PRO_TABS.includes(tab);
 
-  const live = useLiveTopic(["gpus", "nodes", "deployments", "process", "models", "servers"], {
-    enabled,
-  });
+  const live = useLiveTopic(
+    liveOnly
+      ? ["gpus", "process", "models", "servers"]
+      : ["gpus", "nodes", "deployments", "process", "models", "servers"],
+    { enabled },
+  );
   const gpuHist = useQuery({
     ...gpuHistoryQuery(range),
-    enabled: enabled && (tab === "gpus" || tab === "nodes"),
+    enabled: mode === "full" && (tab === "gpus" || tab === "nodes"),
   });
   const data = live.data;
 
   const setTab = useCallback(
     (next: InfraTab) => void navigate({ search: (s) => ({ ...s, tab: next }), replace: true }),
     [navigate],
+  );
+  const infraTabs = useMemo(
+    () =>
+      INFRA_TABS.map((t) =>
+        liveOnly && PRO_TABS.includes(t.value)
+          ? {
+              value: t.value,
+              label: (
+                <>
+                  {t.label} <ProBadge />
+                </>
+              ),
+            }
+          : t,
+      ),
+    [liveOnly],
   );
   const setRange = useCallback(
     (next: InfraRange) => void navigate({ search: (s) => ({ ...s, range: next }), replace: true }),
@@ -112,7 +138,7 @@ export function InfrastructurePage() {
             {data && <Badge>{data.scope === "cluster" ? "cluster" : "replica"}</Badge>}
             {data?.instance && <Badge>instance {data.instance}</Badge>}
             <LiveStatusBadge ageSeconds={live.ageSeconds} mode={live.mode} />
-            {(tab === "gpus" || tab === "nodes") && (
+            {mode === "full" && (tab === "gpus" || tab === "nodes") && (
               <Segmented label="History range" value={range} options={RANGES} onChange={setRange} />
             )}
           </>
@@ -128,15 +154,27 @@ export function InfrastructurePage() {
       <dl className="grid grid-cols-2 gap-4 rounded-panel border border-hairline bg-raised p-4 sm:grid-cols-3 lg:grid-cols-6">
         <Stat label="GPU hosts" value={data ? fmtNumber(stats.gpuHosts) : "—"} />
         <Stat label="GPUs" value={data ? fmtNumber(stats.gpuCount) : "—"} />
-        <Stat label="Node hosts" value={data ? fmtNumber(stats.nodeCount) : "—"} />
-        <Stat label="Inference engines" value={data ? fmtNumber(stats.engines) : "—"} />
-        <Stat label="Docker containers" value={data ? fmtNumber(stats.containers) : "—"} />
-        <Stat label="K8s workloads" value={data ? fmtNumber(stats.workloads) : "—"} />
+        {!liveOnly && (
+          <>
+            <Stat label="Node hosts" value={data ? fmtNumber(stats.nodeCount) : "—"} />
+            <Stat label="Inference engines" value={data ? fmtNumber(stats.engines) : "—"} />
+            <Stat label="Docker containers" value={data ? fmtNumber(stats.containers) : "—"} />
+            <Stat label="K8s workloads" value={data ? fmtNumber(stats.workloads) : "—"} />
+          </>
+        )}
       </dl>
 
-      <Tabs value={tab} onValueChange={setTab} tabs={INFRA_TABS} label="Infrastructure sections" />
+      <Tabs value={tab} onValueChange={setTab} tabs={infraTabs} label="Infrastructure sections" />
 
-      {!data ? (
+      {tabLocked ? (
+        <div role="tabpanel" aria-label={INFRA_TABS.find((t) => t.value === tab)?.label}>
+          <LockedInline title={tab === "nodes" ? "Node hosts" : "Deployments"}>
+            {tab === "nodes"
+              ? "CPU, memory and disk per host need the Pro plan."
+              : "Inference engines, containers and Kubernetes workloads need the Pro plan."}
+          </LockedInline>
+        </div>
+      ) : !data ? (
         !live.isError && (
           <div className="space-y-2">
             <Skeleton className="h-10" />
@@ -148,6 +186,11 @@ export function InfrastructurePage() {
           {tab === "gpus" && (
             <div className="space-y-4">
               <GpusTab live={data} showAdmin={false} />
+              {liveOnly && (
+                <LockedInline title="GPU history">
+                  Utilisation and memory over time need the Pro plan.
+                </LockedInline>
+              )}
               {gpuHistoryHosts.length > 0 && (
                 <div className="grid gap-4 lg:grid-cols-2">
                   {gpuHistoryHosts.map((h, i) => (

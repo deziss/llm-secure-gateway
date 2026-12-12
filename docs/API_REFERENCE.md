@@ -104,6 +104,37 @@ Reset password using a token from the email.
 { "token": "reset-token", "password": "newpassword" }
 ```
 
+### Single sign-on (OIDC)
+Needs the `sso` licence capability (Pro/Enterprise). Without it the browser endpoints
+answer 404 and the admin endpoints 403. Setup per identity provider: [SSO.md](SSO.md).
+
+| Method & path | Purpose |
+|---|---|
+| `GET /auth/sso/{id}/login?next=/path&remember=true` | Starts the authorization-code + PKCE flow; 302 to the IdP. `next` must be a relative path (anything else becomes `/`). |
+| `GET /auth/sso/{id}/callback` | IdP redirect target. On success sets the same `fastapiusersauth` session cookie as `/auth/cookie/login` and 303s to `next`; on failure 303s to `/login?sso_error=<code>`. |
+| `POST /auth/sso/end-session` | Clears the session. Returns `{"redirect": "<IdP end-session URL>"}` when the session's provider has RP-initiated logout on, else `{"redirect": null}`. CSRF header required. |
+| `POST /auth/sso/{id}/end-session` | Same, for a named provider. |
+
+`sso_error` codes: `state`, `token`, `idp_error`, `unavailable`, `domain_denied`,
+`tenant_denied`, `group_required`, `email_missing`, `email_unverified`, `not_linked`,
+`superuser_link_blocked`, `no_account`, `inactive`.
+
+While SSO-only is active, `POST /auth/cookie/login` and `/auth/jwt/login` answer
+`403 {"detail": "SSO_REQUIRED"}` for a correct password of a non-break-glass user.
+
+#### Admin: `/admin/sso-providers` (admin role)
+| Method & path | Purpose |
+|---|---|
+| `GET /admin/sso-providers` | List providers. `client_secret` is always masked; `redirect_uri` is the value to register at the IdP. |
+| `POST /admin/sso-providers` | Create. Body: `id` (slug), `label`, `issuer`, `client_id`, optional `client_secret`, `discovery_url`, `scopes`, `allowed_algs` (asymmetric only), `email_claim`, `groups_claim`, `role_mappings` `[{group, role}]`, `default_role`, `require_group_match`, `auto_provision`, `link_existing`, `trust_email`, `allowed_domains`, `allowed_tenants`, `rp_logout`, `enabled`. |
+| `GET /admin/sso-providers/{id}` | One provider. |
+| `PUT /admin/sso-providers/{id}` | Partial update. A masked or omitted `client_secret` keeps the stored one. |
+| `DELETE /admin/sso-providers/{id}` | Delete the provider and its identity links (users stay). |
+| `POST /admin/sso-providers/{id}/test` | Fetches discovery and JWKS; returns `{ok, issuer, signing_keys, signing_algs, warnings, redirect_uri}` or `{ok: false, error}`. |
+| `GET /admin/sso-providers/settings` | `{sso_only, sso_only_active, break_glass_emails, emergency_password_login}`. |
+| `PUT /admin/sso-providers/settings` | `{sso_only?, break_glass_emails?}`. Refused (422) when no provider is enabled or no active break-glass account would remain. |
+| `GET /admin/sso-providers/identities` | `{user_id: [provider_id, ...]}`, for the users page SSO badge. |
+
 ---
 
 ## Admin — System
@@ -123,7 +154,7 @@ Redirects to the admin UI at `/` (kept for old bookmarks).
 
 ### `GET /admin/ui/context`
 Bootstrap for the admin UI: `{version, user|null, caps, tier, registration, remember_days,
-allow_insecure_http, scope_options}`. Answers 200 when signed out (`user: null`).
+allow_insecure_http, scope_options, sso_providers: [{id, label}], password_login, sso_session}`. Answers 200 when signed out (`user: null`).
 
 ### Dashboard data endpoints
 
@@ -202,7 +233,7 @@ List all registered LLM backends.
   {
     "name": "local-ollama",
     "base_url": "http://ollama:11434",
-    "backend_type": "ollama",  // "ollama" | "vllm" | "llamacpp" | "ray-serve" | "sglang" | "tgi" | "triton" | "lmdeploy" | "nim" | "kserve" | "xinference" | "localai" | "openai" | "anthropic" | "google" | "groq" | "custom"
+    "backend_type": "ollama",  // "ollama" | "vllm" | "llamacpp" | "ray-serve" | "sglang" | "tgi" | "triton" | "lmdeploy" | "nim" | "kserve" | "xinference" | "localai" | "openai" | "anthropic" | "google" | "groq" | "custom" | "azure-openai" | "bedrock" | "vertex"
     "metrics_url": null,       // optional: Prometheus URL(s) when not <server>/metrics (Ray metrics port, Triton :8002)
     "dashboard_url": null,     // optional: Ray dashboard, for Ray Serve app/deployment status
     "models": ["llama3.2:latest", "mistral:latest"],
@@ -248,6 +279,67 @@ Update backend fields. Only provided fields are changed.
 
 Since v1.2.0 `metrics_url`, `dashboard_url`, `translation_mode` and `normalize_thinking` can be
 patched too; send `null` or `""` to clear a URL.
+
+### Provider presets (2.7.0)
+
+A server may name a **provider preset** from the catalog (see [PROVIDERS.md](PROVIDERS.md)).
+Three fields carry it on `POST` and `PATCH`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `provider_id` | string \| null | Catalog id, e.g. `mistral`, `bedrock`, `vertex`, `azure-openai`. Unknown ids are rejected with `422`. Sets `backend_type` from the preset. |
+| `provider_config` | object | Non-secret settings: URL variables (`region`, `resource`...), `auth_style`, `api_mode`, `api_version`, `deployments` (model to deployment map), `project`, `location`... |
+| `provider_secrets` | object | Secret settings (`aws_secret_access_key`, `aws_session_token`, `service_account_json`, `client_secret`). Stored encrypted. |
+
+- When `base_url` is blank, the gateway renders it from the preset template (`422` when a URL variable is missing).
+- Secret fields sent inside `provider_config` are moved into `provider_secrets`.
+- Responses never return secret values: `provider_secrets` comes back as a JSON string of the
+  stored key names with every value `"********"`.
+- On `PATCH`, a masked value keeps the stored secret, an empty string or `null` deletes it, and
+  any other value replaces it. Keys left out are kept.
+- `GET /admin/backends/{name}/health` asks a native adapter (Bedrock model list, Vertex token,
+  Azure model list) instead of probing paths; `POST /admin/backends/{name}/sync-models` uses the
+  preset's model list (or its model hints when the provider has none).
+
+```json
+{
+  "name": "bedrock-eu",
+  "base_url": "",
+  "provider_id": "bedrock",
+  "provider_config": {"region": "eu-west-1", "aws_access_key_id": "AKIA..."},
+  "provider_secrets": {"aws_secret_access_key": "..."}
+}
+```
+
+### `GET /admin/backends/providers`
+The provider catalog, for building the add-server form. Any signed-in user may read it; it holds no secrets.
+
+**Response `200`**
+```json
+{
+  "groups": ["Cloud APIs", "Hyperscalers", "Inference platforms", "Aggregators and gateways", "Regional"],
+  "providers": [
+    {
+      "id": "bedrock",
+      "label": "Amazon Bedrock",
+      "group": "Hyperscalers",
+      "docs_url": "https://docs.aws.amazon.com/bedrock/...",
+      "protocol": "bedrock",
+      "backend_type": "bedrock",
+      "base_url": "https://bedrock-runtime.{region}.amazonaws.com",
+      "url_variables": ["region"],
+      "fields": [{"name": "region", "label": "Region", "target": "url", "kind": "text", "required": true,
+                  "default": "us-east-1", "placeholder": "", "help": "", "options": []}],
+      "models_path": "/models",
+      "auth_style": "sigv4",
+      "auth_styles": ["sigv4", "bearer"],
+      "model_hints": ["amazon.nova-pro-v1:0"],
+      "verified": true,
+      "notes": ""
+    }
+  ]
+}
+```
 
 ### `DELETE /admin/backends/{name}`
 Delete a backend and its associated permissions.
@@ -824,6 +916,38 @@ using that server's stored key, capped at 500 tokens and prompted to use only th
 
 The writer (`services/report_pdf.py`) has no third-party dependency: it emits A4 pages with
 base-14 Helvetica, wrapped narrative text, fixed-column tables and automatic page breaks.
+
+---
+
+## MCP OAuth (2.6.0)
+
+The gateway is an OAuth 2.1 authorization and resource server for MCP clients. All of these
+answer `404` unless `MCP_PUBLIC_URL` is an https origin (or http on loopback). Details and
+client setup: [MCP.md](MCP.md#oauth-for-mcp-clients).
+
+| Method and path | Auth | Purpose |
+|---|---|---|
+| `GET /.well-known/oauth-protected-resource`, `.../mcp`, `.../mcp/{slug}` | none | RFC 9728 metadata for `/mcp` or one server |
+| `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata |
+| `GET /oauth/authorize` | none (redirects to the consent page) | `response_type=code`, `client_id`, `redirect_uri`, `code_challenge` + `code_challenge_method=S256`, `state`, `resource`, `scope=mcp:tools` |
+| `GET /auth/mcp/consent?rid=` | login cookie | Request details; sets the `__Host-mcp_consent` binding cookie |
+| `POST /auth/mcp/consent` | login cookie + `X-CSRF-Token` + binding cookie | `{rid, decision: "approve"\|"deny", owner_id}` returns `{redirect_to}` |
+| `POST /oauth/token` | client (`none`, `client_secret_basic`, `client_secret_post`) | Form-encoded `authorization_code` (with `code_verifier`, `redirect_uri`) or `refresh_token`; `Cache-Control: no-store` |
+| `POST /oauth/revoke` | client | RFC 7009; revokes the connection the token belongs to; always `200` |
+| `GET /oauth/jwks.json` | none | ES256 public keys |
+| `POST /oauth/register` | none, rate limited | RFC 7591, only with `MCP_OAUTH_DCR_ENABLED=true` |
+
+Token response: `{"access_token", "token_type": "Bearer", "expires_in": 600, "refresh_token", "scope": "mcp:tools"}`.
+Errors follow RFC 6749 (`invalid_request`, `invalid_client` (401), `invalid_grant`,
+`invalid_target`, `invalid_scope`, `unsupported_grant_type`).
+
+`/mcp` without valid credentials: `401` with
+`WWW-Authenticate: Bearer resource_metadata="<MCP_PUBLIC_URL>/.well-known/oauth-protected-resource/mcp", scope="mcp:tools"`
+(`, error="invalid_token"` when a token was presented); a token without `mcp:tools` gets
+`403` with `error="insufficient_scope"`.
+
+Admin routes (`/admin/mcp-clients`, `/admin/mcp-grants`, `/admin/mcp/me/connections`) are
+listed in [MCP.md](MCP.md#admin-api).
 
 ---
 

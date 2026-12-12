@@ -9,7 +9,8 @@ import { Badge, EmptyState, Page, PageHeader } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { RowActions } from "@/components/ui/row-actions";
 import { StatusBadge } from "@/components/ui/status";
-import { atLeast, useUIContext } from "@/features/session/api";
+import { atLeast, hasCap, useUIContext } from "@/features/session/api";
+import { ssoIdentitiesQuery } from "@/features/settings/sso-tab";
 import { fmtAge, parseUtc } from "@/lib/format";
 import { useApiMutation } from "@/lib/mutation";
 import { deleteUser, type GatewayUser, usersQuery } from "./api";
@@ -65,7 +66,10 @@ export function UsersPage() {
     [users.data, roleFilter, statusFilter],
   );
 
-  const columns = userColumns(actor, isAdmin, setDialogs, onDelete);
+  // Admin-only endpoint; managers simply see no SSO badge.
+  const ssoIdentities = useQuery({ ...ssoIdentitiesQuery, enabled: isAdmin && hasCap(ctx, "sso") });
+  const ssoOf = (id: string) => ssoIdentities.data?.[id] ?? [];
+  const columns = userColumns(actor, isAdmin, setDialogs, onDelete, ssoOf);
 
   return (
     <Page>
@@ -169,6 +173,7 @@ function userColumns(
   isAdmin: boolean,
   setDialogs: (d: Dialogs) => void,
   onDelete: (u: GatewayUser) => void,
+  ssoOf: (id: string) => string[] = () => [],
 ): Column<GatewayUser>[] {
   return [
     {
@@ -205,6 +210,11 @@ function userColumns(
           <Badge tone={isAdminLike(u) ? "accent" : "neutral"}>
             {ROLE_LABEL[u.role ?? ""] ?? "Unknown role"}
           </Badge>
+          {ssoOf(u.id).length > 0 && (
+            <span title={`Signs in with single sign-on: ${ssoOf(u.id).join(", ")}`}>
+              <Badge tone="ok">SSO</Badge>
+            </span>
+          )}
         </div>
       ),
     },

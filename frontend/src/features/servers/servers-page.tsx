@@ -14,7 +14,7 @@ import { RowActions } from "@/components/ui/row-actions";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type Health, StatusBadge } from "@/components/ui/status";
 import { obsLiveQuery, rayReplicaSummary } from "@/features/dashboard/fleet";
-import { hasCap, useUIContext } from "@/features/session/api";
+import { obsMode, useUIContext } from "@/features/session/api";
 import { tierLabel } from "@/features/settings/logic";
 import { api } from "@/lib/api";
 import { fmtAge } from "@/lib/format";
@@ -68,7 +68,8 @@ export function ServersPage() {
   const qc = useQueryClient();
   const servers = useQuery(serversQuery);
   const circuit = useQuery(circuitQuery);
-  const live = useQuery({ ...obsLiveQuery, enabled: hasCap(ctx, "observability") });
+  // Live-only plans still get the in-memory server rows; engine details (deployments) need the full plan.
+  const live = useQuery({ ...obsLiveQuery, enabled: obsMode(ctx) !== "off" });
   const engineByName = useMemo(
     () => new Map((live.data?.deployments?.engines ?? []).map((e) => [e.server, e])),
     [live.data],

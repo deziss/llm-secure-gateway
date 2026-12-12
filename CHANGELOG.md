@@ -4,6 +4,39 @@
 
 - **Fallback chains no longer send one backend's API key to another.** When the primary backend failed and a fallback-chain target answered, the request to that target carried the primary backend's `Authorization` header (for example an OpenAI key sent to Groq). Each chain target now gets only its own key (or the project's key for it), and recovery replays after a fallback use the target's key too.
 
+- **Session cookie and CSRF token no longer reach model backends.** Requests made from the admin UI or playground forwarded the browser's `Cookie` (the gateway login session) and `X-CSRF-Token` headers to every upstream (OpenAI, Anthropic, vLLM...). Both are now stripped together with `Authorization` and `x-api-key`.
+- **Bring-your-own provider keys on fallback**: a fallback-chain target now uses the project's own key for that provider (looked up by provider type, like the primary path), not the operator's shared key.
+
+### 🔌 MCP gateway (beta)
+
+- **`/mcp` (aggregated, tools named `server__tool`) and `/mcp/{slug}` (passthrough)** for MCP servers registered under **MCP servers** in the admin UI. Spec 2026-07-28 (`server/discover`, `Mcp-Method`/`Mcp-Name` headers) and legacy clients (`initialize` + signed stateless `Mcp-Session-Id`).
+- **Governance**: per-API-key and per-project tool allow/deny rules (deny wins, default deny; a denied tool looks like an unknown one), tool-definition pinning (a changed tool is hidden until an operator approves the diff), rate limits, `mcp:tools` key scope (existing keys get no MCP access until granted), audit events, and every call recorded as an `mcp` step in Agent runs with a W3C `traceparent`.
+- **OAuth 2.1 for MCP clients** (needs an https `MCP_PUBLIC_URL`): protected-resource and authorization-server metadata, PKCE S256 only, client ID metadata documents (CIMD), pre-registered clients, optional DCR (`MCP_OAUTH_DCR_ENABLED`, off), consent page, single-use codes, rotating refresh tokens (reuse revokes the grant), ES256 access tokens bound to the exact resource, **Connected apps** page to revoke. Tokens are never passed through to upstream servers, and the login cookie is never accepted on `/mcp`.
+- **Upstream servers**: no auth or a static header/token (encrypted at rest); every outbound URL goes through an SSRF guard (private, link-local and metadata addresses refused unless allowed per server and by `MCP_ALLOW_PRIVATE_UPSTREAMS`).
+- **Community**: up to 2 MCP servers; Pro and Enterprise unlimited. See [docs/MCP.md](docs/MCP.md).
+
+### 🔑 Single sign-on (OIDC) — Pro and Enterprise
+
+- Sign in with Keycloak, Entra ID, Okta, Google, Authentik or any OIDC provider (**Settings › SSO**): authorization code + PKCE, signature/issuer/audience/nonce checks (asymmetric algorithms only), group-to-role mapping, allowed email domains and Entra tenants, linking by verified email (never for admin or manager accounts), optional automatic account creation (off by default; needs a domain or tenant allowlist).
+- **SSO only** mode with break-glass administrator sign-in (`SSO_BREAK_GLASS_EMAILS`, `SSO_EMERGENCY_PASSWORD_LOGIN`). Changing a provider's issuer or client resets its account links. See [docs/SSO.md](docs/SSO.md).
+
+### 🧭 Prefix-cache-aware routing
+
+- New `ROUTING_STRATEGY=prefix_aware`: requests that share a conversation prefix (or `x-llm-gateway-session-id`) go to the backend that already holds it in its KV cache, with a load guard that spills to the next backend when KV use or the queue is high, and falls back to `gpu_aware` when no backend has prefix caching. Affinity is per tenant and shared across replicas through Redis. Settings › Routing has the strategy picker; `X-Gateway-Route-Reason` is shown to admin UI callers. See [docs/ROUTING.md](docs/ROUTING.md).
+
+### 📊 Community: live observability
+
+- The Community tier now gets the live **Models** and **GPU** boards (1 GPU host). History ranges, traces, agent runs, nodes, Kubernetes and integrations stay Pro; Community stores no observability history. Hosts beyond the plan show `plan_limit`.
+
+### 🌐 Provider catalog
+
+- 38 provider presets (Mistral, DeepSeek, xAI, Together, Fireworks, OpenRouter, Cerebras, Perplexity, DeepInfra, Nebius, SambaNova, Moonshot, Z.ai, DashScope, NVIDIA, Hugging Face, Cloudflare, Databricks and more) picked from a searchable list when adding a server, with each provider's auth style and parameter quirks.
+- **Native adapters**: Azure OpenAI (deployment or v1 URLs, api-key or Entra ID), AWS Bedrock (Converse/ConverseStream with SigV4 or a Bedrock API key, tool calls, streaming, embeddings) and Google Vertex AI (service account or metadata server). See [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
+### 🗄️ Database
+
+- Migrations `027_sso`, `028_mcp_gateway`, `029_provider_catalog` (additive; downgrade supported).
+
 ## [2.2.8] - 2026-12-11
 
 Release Notes: LLM calls the gateway makes itself — vision descriptions, audio transcription/synthesis, recovery replays and report narration — now show up in Traces marked `internal`, with their own filter. Gateway, frontend and `llm-gpu-agent` are 2.2.8; no migrations or new settings.

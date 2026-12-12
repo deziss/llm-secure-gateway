@@ -88,6 +88,43 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
             
         return created_user
 
+    async def authenticate(self, credentials):
+        """Password login, refused under SSO-only for anyone but break-glass users.
+
+        The SSO-only check runs only after the password verified, so a wrong
+        password still answers the usual 400 and nothing about SSO leaks to an
+        unauthenticated caller. SSO-only applies only when the ``sso``
+        capability is on and at least one provider is enabled; the env
+        ``SSO_EMERGENCY_PASSWORD_LOGIN=true`` lifts it entirely.
+        """
+        user = await super().authenticate(credentials)
+        if user is None:
+            return None
+        from fastapi import HTTPException
+
+        from .sso.provisioning import password_login_allowed
+
+        session = getattr(self, "session", None)
+        if session is not None:
+            allowed = await password_login_allowed(session, user)
+        else:
+            from ..database import _async_session
+
+            async with _async_session() as own_session:
+                allowed = await password_login_allowed(own_session, user)
+        if not allowed:
+            from ..audit import get_audit_logger
+
+            get_audit_logger().log(
+                "auth.sso.password_login_blocked",
+                None,
+                "password-login",
+                "deny",
+                metadata={"email": user.email, "user_id": str(user.id)},
+            )
+            raise HTTPException(status_code=403, detail="SSO_REQUIRED")
+        return user
+
     async def on_after_register(self, user: User, request: Optional[Request] = None) -> None:
         from ..services.email_service import get_email_service
         from datetime import datetime, timezone

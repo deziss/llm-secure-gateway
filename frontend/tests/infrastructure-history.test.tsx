@@ -14,6 +14,7 @@ vi.mock("@tanstack/react-router", () => ({
 
 vi.mock("@/features/session/api", () => ({
   hasCap: () => true,
+  obsMode: () => "full",
   useUIContext: () => ({ tier: "enterprise", role: "admin", caps: ["observability"] }),
 }));
 

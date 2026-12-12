@@ -279,6 +279,8 @@ Requests to `/{path}` are routed by matching the `model` field in the request bo
 | `ENABLE_EXPERIMENTAL_ROUTING=false` (default) | First backend that lists the model wins |
 | `ENABLE_EXPERIMENTAL_ROUTING=true` | Random load-balance across all matching backends |
 
+`ROUTING_STRATEGY` picks a smarter strategy (`least_busy`, `weighted_random`, `gpu_aware`, `cost_aware`, `prefix_aware`); see [docs/ROUTING.md](ROUTING.md).
+
 ### V2 — Direct Routing
 
 `/direct/{backend_name}/{path}` — routes to the named backend explicitly. Bypass model-based selection. Guardrails, PII masking, spend authority and rate limits still apply: the route skips *routing*, never *safety* ([docs/GUARDRAIL_CONFORMANCE.md](GUARDRAIL_CONFORMANCE.md)).

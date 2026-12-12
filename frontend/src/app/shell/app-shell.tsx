@@ -1,6 +1,7 @@
 import { Link, useMatchRoute } from "@tanstack/react-router";
 import { Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { ProBadge } from "@/features/observability/pro-gate";
 import { atLeast, hasCap, useUIContext } from "@/features/session/api";
 import { cn } from "@/lib/cn";
 import { BrandIcon, NAV, type NavItem } from "./nav";
@@ -33,9 +34,11 @@ function NavLink({
   collapsed: boolean;
 }) {
   const Icon = item.icon;
+  const ctx = useUIContext();
   const matchRoute = useMatchRoute();
   const exact = item.to === "/" || item.to === "/playground";
   const isActive = Boolean(matchRoute({ to: item.to, fuzzy: !exact }));
+  const proOnly = Boolean(item.proCap) && !hasCap(ctx, item.proCap as string);
   return (
     <Link
       to={item.to}
@@ -51,6 +54,7 @@ function NavLink({
     >
       <Icon aria-hidden />
       <span className={cn(collapsed && "lg:hidden")}>{item.label}</span>
+      {proOnly && <ProBadge className={cn("ml-auto", collapsed && "lg:hidden")} />}
     </Link>
   );
 }

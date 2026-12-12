@@ -25,12 +25,13 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import update
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from ..database import get_session, get_read_session
-from ..licensing.gate import capability, require_gate
+from ..licensing.entitlements import check_gpu_host_quota, gpu_host_limit
+from ..licensing.gate import capability, obs_mode, require_gate
 from ..models import GpuHost, K8sCluster, ModelServer, ModelTelemetryRollup, NodeHost, SystemSetting, _utcnow
 from ..routers.admin import require_admin, require_manager
 from ..services.config_service import _backends_cache, _settings_cache
@@ -45,6 +46,14 @@ from .traces import get_trace_buffer
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin/observability", tags=["observability"])
+
+# main.py mounts this router behind require_any_gate("observability", "observability_live"), so
+# Community reaches it in live-only mode. Every route NOT listed in the live set below carries
+# this dependency and 403s unless the license has the full "observability" capability.
+# Live set (no extra gate): /live, /stream, /history (1s window only, checked inline), /groups,
+# /gpu-hosts*, /servers/{name}/gpu, /port-access*, and the integrations catalog (which degrades to
+# the Prometheus card on its own). tests/test_obs_live_mode.py pins the classification.
+_PRO_ONLY = [Depends(require_gate("observability"))]
 
 GPU_SOURCES = Literal["agent", "dcgm", "nvidia_smi_exporter", "amd_exporter"]
 NODE_SOURCES = Literal["node_exporter", "cadvisor", "linux_agent"]
@@ -202,6 +211,8 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
                 **_GATEWAY_ZERO, "gateway_traffic": False,
             })
     srv_by_name = {s["name"]: s for s in servers}
+    from ..routing.decision import affinity_fields, affinity_stats  # prefix_aware routing
+    _affinity = affinity_stats()
     out = []
     for (server, model), row in by_key.items():
         srv = srv_by_name.get(server) or {}
@@ -247,6 +258,7 @@ def with_server_rows(models: list[dict], servers: list[dict]) -> list[dict]:
                            "server_scope": None}
         row.update(server_side)
         row["server_status"] = srv.get("status")
+        row.update(affinity_fields(server, _affinity))
         # Blank cells are explained by the engine's own capabilities, not left to guesswork.
         row["metric_notes"] = _notes_with_deploy(srv) if srv else {}
         out.append(row)
@@ -756,6 +768,16 @@ async def history(
     from .store import get_live_stats
     from ..services.telemetry_rollup import query_model_history
 
+    if timeframe != "1s" and obs_mode() != "full":
+        # Live-only plans serve the in-memory 1 s window; longer history is stored data.
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "History beyond the live 1s window requires a Licencia license upgrade on "
+                "this gateway. Activate a key or upgrade from Settings > License & Subscription."
+            ),
+        )
+
     now_utc = datetime.now(timezone.utc)
     now_naive = now_utc.replace(tzinfo=None)
 
@@ -883,7 +905,7 @@ async def history(
     )
 
 
-@router.get("/gpu-history")
+@router.get("/gpu-history", dependencies=_PRO_ONLY)
 async def gpu_history(
     timeframe: Literal["1m", "1h", "6h", "12h", "24h", "7d", "30d"] = "1h",
     host: Optional[str] = None,
@@ -945,7 +967,7 @@ async def stream(
     )
 
 
-@router.get("/traces")
+@router.get("/traces", dependencies=_PRO_ONLY)
 async def list_recent_traces(limit: int = 100, user=Depends(require_manager)):
     """Recent request traces for the live waterfall explorer.
 
@@ -966,7 +988,7 @@ class TracemallocIn(BaseModel):
     enable: bool
 
 
-@router.post("/tracemalloc")
+@router.post("/tracemalloc", dependencies=_PRO_ONLY)
 async def tracemalloc_toggle(body: TracemallocIn, user=Depends(require_admin)) -> dict:
     try:
         from .collect.process import set_tracemalloc
@@ -1099,6 +1121,9 @@ async def create_gpu_host(body: GpuHostIn, session: AsyncSession = Depends(get_s
                           user=Depends(require_admin)) -> dict:
     if await session.get(GpuHost, body.name):
         raise HTTPException(status_code=409, detail="a GPU host with this name already exists")
+    if gpu_host_limit() is not None:  # skip the count on unlimited plans
+        existing = (await session.execute(select(func.count()).select_from(GpuHost))).scalar()
+        check_gpu_host_quota(int(existing or 0))
     row = GpuHost(name=body.name, url=body.url, source=body.source, enabled=body.enabled, mode=body.mode)
     session.add(row)
     await session.commit()
@@ -1267,7 +1292,7 @@ def _node_out(h: NodeHost) -> dict:
     }
 
 
-@router.get("/node-hosts")
+@router.get("/node-hosts", dependencies=_PRO_ONLY)
 async def list_node_hosts(session: AsyncSession = Depends(get_session), user=Depends(require_manager)) -> list:
     from sqlmodel import select
 
@@ -1275,7 +1300,7 @@ async def list_node_hosts(session: AsyncSession = Depends(get_session), user=Dep
     return [_node_out(h) for h in rows]
 
 
-@router.post("/node-hosts", status_code=201)
+@router.post("/node-hosts", status_code=201, dependencies=_PRO_ONLY)
 async def create_node_host(body: NodeHostIn, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     if await session.get(NodeHost, body.name):
@@ -1289,7 +1314,7 @@ async def create_node_host(body: NodeHostIn, session: AsyncSession = Depends(get
     return _node_out(row)
 
 
-@router.put("/node-hosts/{name}")
+@router.put("/node-hosts/{name}", dependencies=_PRO_ONLY)
 async def update_node_host(name: str, body: NodeHostUpdate, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     row = await session.get(NodeHost, name)
@@ -1312,7 +1337,7 @@ async def update_node_host(name: str, body: NodeHostUpdate, session: AsyncSessio
     return _node_out(row)
 
 
-@router.post("/node-hosts/{name}/token")
+@router.post("/node-hosts/{name}/token", dependencies=_PRO_ONLY)
 async def rotate_node_host_token(name: str, session: AsyncSession = Depends(get_session),
                                  user=Depends(require_admin)) -> dict:
     row = await session.get(NodeHost, name)
@@ -1326,7 +1351,7 @@ async def rotate_node_host_token(name: str, session: AsyncSession = Depends(get_
     return {"name": row.name, "token": raw_token, "mode": getattr(row, "mode", "pull") or "pull"}
 
 
-@router.post("/node-hosts/{name}/test")
+@router.post("/node-hosts/{name}/test", dependencies=_PRO_ONLY)
 async def test_node_host(name: str, session: AsyncSession = Depends(get_session),
                          user=Depends(require_admin)) -> dict:
     row = await session.get(NodeHost, name)
@@ -1352,7 +1377,7 @@ async def test_node_host(name: str, session: AsyncSession = Depends(get_session)
             "error": result.get("error") or "Node probe failed", "latency_ms": elapsed_ms}
 
 
-@router.delete("/node-hosts/{name}")
+@router.delete("/node-hosts/{name}", dependencies=_PRO_ONLY)
 async def delete_node_host(name: str, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     row = await session.get(NodeHost, name)
@@ -1438,13 +1463,13 @@ def _cluster_out(row: K8sCluster) -> dict:
     }
 
 
-@router.get("/k8s-clusters")
+@router.get("/k8s-clusters", dependencies=_PRO_ONLY)
 async def list_k8s_clusters(session: AsyncSession = Depends(get_session), user=Depends(require_manager)) -> list:
     rows = (await session.execute(select(K8sCluster).order_by(K8sCluster.name))).scalars().all()
     return [_cluster_out(r) for r in rows]
 
 
-@router.post("/k8s-clusters", status_code=201)
+@router.post("/k8s-clusters", status_code=201, dependencies=_PRO_ONLY)
 async def create_k8s_cluster(body: K8sClusterIn, session: AsyncSession = Depends(get_session),
                              user=Depends(require_admin)) -> dict:
     if await session.get(K8sCluster, body.name):
@@ -1459,7 +1484,7 @@ async def create_k8s_cluster(body: K8sClusterIn, session: AsyncSession = Depends
     return _cluster_out(row)
 
 
-@router.put("/k8s-clusters/{name}")
+@router.put("/k8s-clusters/{name}", dependencies=_PRO_ONLY)
 async def update_k8s_cluster(name: str, body: K8sClusterUpdate, session: AsyncSession = Depends(get_session),
                              user=Depends(require_admin)) -> dict:
     from ..services.secret_crypto import is_masked
@@ -1483,7 +1508,7 @@ async def update_k8s_cluster(name: str, body: K8sClusterUpdate, session: AsyncSe
     return _cluster_out(row)
 
 
-@router.post("/k8s-clusters/{name}/test")
+@router.post("/k8s-clusters/{name}/test", dependencies=_PRO_ONLY)
 async def test_k8s_cluster(name: str, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     row = await session.get(K8sCluster, name)
@@ -1505,7 +1530,7 @@ async def test_k8s_cluster(name: str, session: AsyncSession = Depends(get_sessio
             "warnings": result.get("warnings"), "latency_ms": elapsed_ms}
 
 
-@router.delete("/k8s-clusters/{name}")
+@router.delete("/k8s-clusters/{name}", dependencies=_PRO_ONLY)
 async def delete_k8s_cluster(name: str, session: AsyncSession = Depends(get_session),
                              user=Depends(require_admin)) -> dict:
     row = await session.get(K8sCluster, name)
@@ -1657,7 +1682,7 @@ def _merged_env(name: str, row, body: IntegrationIn) -> dict:
     return env
 
 
-@router.put("/integrations/{name}", dependencies=[Depends(require_gate("integrations"))])
+@router.put("/integrations/{name}", dependencies=[Depends(require_gate("integrations")), *_PRO_ONLY])
 async def save_integration(name: str, body: IntegrationIn, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     from .export import manager
@@ -1693,7 +1718,7 @@ class IntegrationToggle(BaseModel):
     enabled: bool
 
 
-@router.post("/integrations/{name}/enabled", dependencies=[Depends(require_gate("integrations"))])
+@router.post("/integrations/{name}/enabled", dependencies=[Depends(require_gate("integrations")), *_PRO_ONLY])
 async def toggle_integration(name: str, body: IntegrationToggle, session: AsyncSession = Depends(get_session),
                              user=Depends(require_admin)) -> dict:
     from .export import manager
@@ -1711,7 +1736,7 @@ async def toggle_integration(name: str, body: IntegrationToggle, session: AsyncS
     return {"name": name, "enabled": body.enabled}
 
 
-@router.delete("/integrations/{name}", dependencies=[Depends(require_gate("integrations"))])
+@router.delete("/integrations/{name}", dependencies=[Depends(require_gate("integrations")), *_PRO_ONLY])
 async def delete_integration(name: str, session: AsyncSession = Depends(get_session),
                              user=Depends(require_admin)) -> dict:
     from .export import manager
@@ -1753,7 +1778,7 @@ def _test_span_bytes() -> bytes:
     return encode_spans([span]).SerializePartialToString()
 
 
-@router.post("/integrations/{name}/test", dependencies=[Depends(require_gate("integrations"))])
+@router.post("/integrations/{name}/test", dependencies=[Depends(require_gate("integrations")), *_PRO_ONLY])
 async def test_integration(name: str, body: IntegrationIn | None = None, session: AsyncSession = Depends(get_session),
                            user=Depends(require_admin)) -> dict:
     """Send one real span to the integration's traces endpoint and report what the backend said.
@@ -1797,7 +1822,7 @@ async def test_integration(name: str, body: IntegrationIn | None = None, session
 # --------------------------------------------------------------------------- #
 # Agent intelligence: runs, steps (waterfall), per-agent summary
 # --------------------------------------------------------------------------- #
-@router.get("/agent-runs")
+@router.get("/agent-runs", dependencies=_PRO_ONLY)
 async def agent_runs(limit: int = 50, agent: Optional[str] = None,
                      status: Optional[str] = None,
                      user=Depends(require_manager)) -> dict:
@@ -1809,7 +1834,7 @@ async def agent_runs(limit: int = 50, agent: Optional[str] = None,
     return {"runs": await agent_run_queries(limit=limit, agent=agent, status=status)}
 
 
-@router.get("/agent-runs/{run_id}")
+@router.get("/agent-runs/{run_id}", dependencies=_PRO_ONLY)
 async def agent_run_detail(run_id: str, user=Depends(require_manager)) -> dict:
     from .agents import agent_run_detail as _detail
 
@@ -1819,14 +1844,14 @@ async def agent_run_detail(run_id: str, user=Depends(require_manager)) -> dict:
     return data
 
 
-@router.get("/agents/summary")
+@router.get("/agents/summary", dependencies=_PRO_ONLY)
 async def agents_summary(hours: int = 1, user=Depends(require_manager)) -> dict:
     from .agents import agents_summary as _summary
 
     return await _summary(hours=max(1, min(hours, 168)))
 
 
-@router.get("/agent-insights")
+@router.get("/agent-insights", dependencies=_PRO_ONLY)
 async def agent_insights(hours: int = 24, user=Depends(require_manager)) -> dict:
     """Leaderboards + run anomalies for the Agent Intelligence tab."""
     from .insights import detect_recent_anomalies, leaderboards
@@ -1836,7 +1861,7 @@ async def agent_insights(hours: int = 24, user=Depends(require_manager)) -> dict
     return {"leaderboards": lb, "anomalies": anomalies}
 
 
-@router.get("/agent-runs/{run_id}/compare")
+@router.get("/agent-runs/{run_id}/compare", dependencies=_PRO_ONLY)
 async def agent_run_compare(run_id: str, user=Depends(require_manager)) -> dict:
     """This run vs the agent's trailing baselines (robust p50, log-space)."""
     from .insights import compare_run

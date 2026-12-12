@@ -2,6 +2,11 @@
 """In‑memory registry for backend providers and their supported models.
 This module defines data structures and helper functions used by the gateway
 to resolve which backend to route a request to.
+
+Since 2.7.0 the registry is a view over ``providers/catalog.py``: every catalog
+preset is registered as a ``BackendProvider`` (its model hints as models), and
+``catalog_spec``/``catalog_specs`` expose the full ``ProviderSpec``. The local
+engine defaults and the OpenAI pricing entries below are kept as before.
 """
 
 from __future__ import annotations
@@ -113,10 +118,44 @@ def list_models(provider_id: str) -> List[ProviderModel]:
 # Example default registration (can be overridden by env/config at runtime)
 # ---------------------------------------------------------------------------
 
+def catalog_spec(provider_id: str):
+    """The catalog ``ProviderSpec`` for ``provider_id`` (None when unknown)."""
+    from .providers.catalog import get_spec
+
+    return get_spec(provider_id)
+
+
+def catalog_specs() -> list:
+    from .providers.catalog import list_specs
+
+    return list_specs()
+
+
+def _register_catalog() -> None:
+    """Register every catalog preset (the registry is a view over the catalog)."""
+    for spec in catalog_specs():
+        register_provider(BackendProvider(
+            id=spec.id,
+            name=spec.label,
+            base_url=spec.base_url,
+            supported_models=list(spec.model_hints),
+            auth_type="none" if spec.auth_style == "none" else (
+                "oauth" if spec.auth_style in ("gcp-sa", "gcp-metadata", "azure-entra") else "api_key"),
+        ))
+        for m in spec.model_hints:
+            hint = spec.pricing_hints.get(m) or {}
+            pricing = None
+            if hint.get("input_cost_per_1m") is not None:
+                pricing = {"input": float(hint["input_cost_per_1m"]) / 1000.0,
+                           "output": float(hint.get("output_cost_per_1m") or 0.0) / 1000.0}
+            register_model(ProviderModel(provider_id=spec.id, model_name=m, max_tokens=8192, pricing=pricing))
+
+
 def _register_defaults() -> None:
     """Register a few common providers and models.
     This runs at import time so the registry is ready for use.
     """
+    _register_catalog()
     openai = BackendProvider(
         id="openai",
         name="OpenAI",

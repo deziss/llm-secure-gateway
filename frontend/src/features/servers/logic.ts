@@ -34,7 +34,190 @@ export const SERVER_TYPE_GROUPS: { label: string; options: ServerTypeOption[] }[
       { value: "google", label: "Google Gemini" },
     ],
   },
+  {
+    label: "Hyperscalers (native adapters)",
+    options: [
+      { value: "azure-openai", label: "Azure OpenAI" },
+      { value: "bedrock", label: "Amazon Bedrock" },
+      { value: "vertex", label: "Google Vertex AI" },
+    ],
+  },
 ];
+
+/* ------------------------------------------------------------------ provider catalog */
+
+/** One field of a provider preset, as GET /admin/servers/providers returns it. */
+export interface ProviderField {
+  name: string;
+  label: string;
+  /** url: template variable; config: provider_config; secret: provider_secrets (encrypted). */
+  target: "url" | "config" | "secret" | "api_key";
+  kind: "text" | "password" | "textarea" | "select" | "json-map";
+  required: boolean;
+  default: string;
+  placeholder: string;
+  help: string;
+  options: string[];
+}
+
+export interface ProviderSpec {
+  id: string;
+  label: string;
+  group: string;
+  docs_url: string;
+  protocol: string;
+  backend_type: string;
+  base_url: string;
+  url_variables: string[];
+  fields: ProviderField[];
+  models_path: string | null;
+  auth_style: string;
+  auth_styles: string[];
+  model_hints: string[];
+  verified: boolean;
+  notes: string;
+}
+
+export interface ProviderCatalog {
+  groups: string[];
+  providers: ProviderSpec[];
+}
+
+/** Provider fields of a server row (2.7.0). Secrets come back as a JSON object of masked values. */
+export interface ServerProviderFields {
+  provider_id?: string | null;
+  provider_config?: Record<string, unknown> | null;
+  provider_secrets?: string | null;
+}
+
+export const AUTH_STYLE_LABELS: Record<string, string> = {
+  bearer: "API key (Bearer)",
+  "x-api-key": "API key (x-api-key header)",
+  "api-key": "API key (api-key header)",
+  query: "API key (query string)",
+  sigv4: "AWS access keys (SigV4)",
+  "gcp-sa": "Service account JSON",
+  "gcp-metadata": "GCE / GKE metadata server",
+  "azure-entra": "Entra ID (client credentials)",
+  none: "No auth",
+};
+
+/** Presets grouped in catalog order, filtered by a case-insensitive search on label and id. */
+export function groupProviders(
+  catalog: ProviderCatalog | undefined,
+  query: string,
+): { label: string; providers: ProviderSpec[] }[] {
+  if (!catalog) return [];
+  const q = query.trim().toLowerCase();
+  const match = (p: ProviderSpec) =>
+    !q ||
+    p.label.toLowerCase().includes(q) ||
+    p.id.includes(q) ||
+    p.group.toLowerCase().includes(q);
+  return catalog.groups
+    .map((g) => ({
+      label: g,
+      providers: catalog.providers.filter((p) => p.group === g && match(p)),
+    }))
+    .filter((g) => g.providers.length > 0);
+}
+
+/** Fields shown for the chosen auth style (Entra fields only with azure-entra, SA JSON only with gcp-sa...). */
+export function visibleProviderFields(
+  spec: ProviderSpec,
+  authStyle: string,
+  config: Record<string, string> = {},
+): ProviderField[] {
+  return spec.fields.filter((f) => {
+    if (["tenant_id", "client_id", "client_secret"].includes(f.name))
+      return authStyle === "azure-entra";
+    if (f.name === "service_account_json") return authStyle === "gcp-sa";
+    if (f.name.startsWith("aws_")) return authStyle === "sigv4";
+    if (f.name === "api_version" || f.kind === "json-map") {
+      const mode = config.api_mode ?? spec.fields.find((x) => x.name === "api_mode")?.default;
+      return mode === "deployment";
+    }
+    return true;
+  });
+}
+
+/** Whether the api_key column is used by this auth style. */
+export function usesApiKey(authStyle: string): boolean {
+  return ["bearer", "x-api-key", "api-key", "query"].includes(authStyle);
+}
+
+/** Fill a URL template like https://{resource}.openai.azure.com; "" when a variable is missing. */
+export function renderProviderUrl(spec: ProviderSpec, config: Record<string, string>): string {
+  let out = spec.base_url;
+  for (const v of spec.url_variables) {
+    const field = spec.fields.find((f) => f.name === v);
+    const val = (config[v] ?? "").trim() || field?.default || "";
+    if (!val) return "";
+    out = out.replace(`{${v}}`, val);
+  }
+  return out.replace(/\/+$/, "");
+}
+
+export interface DeploymentRow {
+  model: string;
+  deployment: string;
+}
+
+export function deploymentsToMap(rows: DeploymentRow[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const r of rows) {
+    const m = r.model.trim();
+    const d = r.deployment.trim();
+    if (m && d) out[m] = d;
+  }
+  return out;
+}
+
+export function mapToDeployments(map: unknown): DeploymentRow[] {
+  if (!map || typeof map !== "object") return [];
+  return Object.entries(map as Record<string, unknown>).map(([model, deployment]) => ({
+    model,
+    deployment: String(deployment ?? ""),
+  }));
+}
+
+/** Form state after picking a preset: type and defaults from the spec, typed values kept. */
+export function applyProvider(
+  v: ServerFormValues,
+  spec: ProviderSpec | undefined,
+): ServerFormValues {
+  if (!spec)
+    return { ...v, providerId: "", authStyle: "", providerConfig: {}, providerSecrets: {} };
+  const config: Record<string, string> = {};
+  for (const f of spec.fields) {
+    if (f.target === "secret" || f.kind === "json-map") continue;
+    config[f.name] = v.providerConfig[f.name] ?? f.default ?? "";
+  }
+  return {
+    ...v,
+    providerId: spec.id,
+    backendType: spec.backend_type,
+    authStyle: spec.auth_styles.includes(v.authStyle) ? v.authStyle : spec.auth_style,
+    providerConfig: config,
+    providerSecrets: {},
+    baseUrl: v.providerId === spec.id ? v.baseUrl : "",
+  };
+}
+
+function providerPayload(v: ServerFormValues, spec: ProviderSpec | undefined) {
+  const config: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v.providerConfig)) {
+    if (val.trim()) config[k] = val.trim();
+  }
+  if (spec && v.authStyle && v.authStyle !== spec.auth_style) config.auth_style = v.authStyle;
+  const deployments = deploymentsToMap(v.deployments);
+  if (Object.keys(deployments).length) config.deployments = deployments;
+  const secrets: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v.providerSecrets)) {
+    if (val.trim()) secrets[k] = val.trim();
+  }
+  return { config, secrets };
+}
 
 const ALL_TYPES = SERVER_TYPE_GROUPS.flatMap((g) => g.options);
 
@@ -74,22 +257,45 @@ export interface ServerFormValues {
   translationMode: TranslationMode;
   normalizeThinking: boolean;
   allowedEndpoints: string;
+  /** Provider catalog preset ("" = plain server). */
+  providerId: string;
+  authStyle: string;
+  providerConfig: Record<string, string>;
+  /** Secrets typed in this session only; blank means "keep the stored value". */
+  providerSecrets: Record<string, string>;
+  deployments: DeploymentRow[];
 }
 
-export type ServerFormErrors = Partial<Record<keyof ServerFormValues, string>>;
+export type ServerFormErrors = Partial<Record<keyof ServerFormValues, string>> & {
+  fields?: Record<string, string>;
+};
 
-export function validateServerForm(v: ServerFormValues, mode: "create" | "edit"): ServerFormErrors {
+export function validateServerForm(
+  v: ServerFormValues,
+  mode: "create" | "edit",
+  spec?: ProviderSpec,
+): ServerFormErrors {
   const errors: ServerFormErrors = {};
   if (mode === "create" && !v.name.trim()) errors.name = "Enter a name for this server.";
   if (mode === "create" && v.name.trim().length > 128)
     errors.name = "Keep the name under 128 characters.";
+  if (spec) {
+    const fields: Record<string, string> = {};
+    for (const f of visibleProviderFields(spec, v.authStyle || spec.auth_style, v.providerConfig)) {
+      if (!f.required || f.target === "secret") continue;
+      if (!(v.providerConfig[f.name] ?? "").trim() && !f.default)
+        fields[f.name] = `Enter ${f.label}.`;
+    }
+    if (Object.keys(fields).length) errors.fields = fields;
+    return errors;
+  }
   if (!normalizeBaseUrl(v.baseUrl))
     errors.baseUrl = "Enter the base URL, for example http://gpu-01:8000.";
   return errors;
 }
 
 /** Create body. Blank optional fields are left out so the server applies its defaults. */
-export function toCreatePayload(v: ServerFormValues) {
+export function toCreatePayload(v: ServerFormValues, spec?: ProviderSpec) {
   const body: Record<string, unknown> = {
     name: v.name.trim(),
     backend_type: v.backendType,
@@ -102,6 +308,14 @@ export function toCreatePayload(v: ServerFormValues) {
   if (v.metricsUrl.trim()) body.metrics_url = v.metricsUrl.trim();
   if (v.dashboardUrl.trim()) body.dashboard_url = v.dashboardUrl.trim();
   if (v.apiKey.trim()) body.api_key = v.apiKey.trim();
+  if (v.providerId) {
+    const { config, secrets } = providerPayload(v, spec);
+    body.provider_id = v.providerId;
+    body.provider_config = config;
+    if (Object.keys(secrets).length) body.provider_secrets = secrets;
+    // A blank URL lets the gateway render the preset's template.
+    body.base_url = v.baseUrl.trim() ? normalizeBaseUrl(v.baseUrl) : "";
+  }
   return body;
 }
 
@@ -109,7 +323,7 @@ export function toCreatePayload(v: ServerFormValues) {
  * Edit body. A blank key is omitted (keeps the stored key). Blank engine URLs are
  * sent as null so the server clears them.
  */
-export function toUpdatePayload(v: ServerFormValues) {
+export function toUpdatePayload(v: ServerFormValues, spec?: ProviderSpec) {
   const body: Record<string, unknown> = {
     backend_type: v.backendType,
     base_url: normalizeBaseUrl(v.baseUrl),
@@ -120,11 +334,28 @@ export function toUpdatePayload(v: ServerFormValues) {
     allowed_endpoints: parseEndpoints(v.allowedEndpoints),
   };
   if (v.apiKey.trim()) body.api_key = v.apiKey.trim();
+  if (v.providerId) {
+    const { config, secrets } = providerPayload(v, spec);
+    body.provider_id = v.providerId;
+    body.provider_config = config;
+    // Only typed secrets are sent; the gateway keeps every other stored value.
+    if (Object.keys(secrets).length) body.provider_secrets = secrets;
+  }
   return body;
 }
 
-export function formFromServer(s: ModelServer): ServerFormValues {
+export function formFromServer(s: ModelServer & ServerProviderFields): ServerFormValues {
+  const cfg = s.provider_config ?? {};
+  const providerConfig: Record<string, string> = {};
+  for (const [k, val] of Object.entries(cfg)) {
+    if (k !== "deployments" && k !== "auth_style" && val != null) providerConfig[k] = String(val);
+  }
   return {
+    providerId: s.provider_id ?? "",
+    authStyle: typeof cfg.auth_style === "string" ? cfg.auth_style : "",
+    providerConfig,
+    providerSecrets: {},
+    deployments: mapToDeployments(cfg.deployments),
     name: s.name,
     backendType: s.backend_type,
     baseUrl: s.base_url,
@@ -147,7 +378,22 @@ export const EMPTY_FORM: ServerFormValues = {
   translationMode: "none",
   normalizeThinking: false,
   allowedEndpoints: "*",
+  providerId: "",
+  authStyle: "",
+  providerConfig: {},
+  providerSecrets: {},
+  deployments: [],
 };
+
+/** Names of the secrets stored for a server (values are always masked). */
+export function storedSecretNames(s?: ServerProviderFields): string[] {
+  if (!s?.provider_secrets) return [];
+  try {
+    return Object.keys(JSON.parse(s.provider_secrets) as Record<string, unknown>);
+  } catch {
+    return [];
+  }
+}
 
 export type HealthTone = "ok" | "warn" | "down" | "idle" | "unknown";
 

@@ -30,6 +30,9 @@ DEFAULT_RULES: list[tuple[str, str]] = [
     ("/api/tags",            "llm:read"),
     ("/v1/models",           "llm:read"),
     ("/api/ps",              "llm:read"),
+    # MCP gateway: only keys granted mcp:tools (or mcp:* / *) reach /mcp.
+    # Existing llm:* keys do not get MCP until an admin grants the scope.
+    ("/mcp",                 "mcp:tools"),
 ]
 
 # Path prefixes a SPIFFE workload (see AuthMiddleware) may call *without* an

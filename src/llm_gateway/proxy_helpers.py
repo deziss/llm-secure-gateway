@@ -211,9 +211,69 @@ _DEFAULT_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20
 
 DEFAULT_UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "120.0"))
 
+# Adapter clients dropped from the pool after a settings change are not closed
+# straight away (an in-flight stream may still hold them): they wait here for a
+# grace period, then the next adapter _get_client() call (or shutdown) closes them.
+_ADAPTER_RETIRE_GRACE = float(os.getenv("ADAPTER_CLIENT_GRACE_SECONDS", "300"))
+_retired_clients: list[tuple[float, httpx.AsyncClient]] = []
+_close_tasks: set[asyncio.Task] = set()
 
-def _get_client(base_url: str) -> httpx.AsyncClient:
-    """Return (or create) a persistent AsyncClient for the given base URL."""
+
+async def _safe_aclose(client: httpx.AsyncClient) -> None:
+    try:
+        await client.aclose()
+    except Exception as e:
+        logger.debug("Closing retired adapter client failed: %s", e)
+
+
+def _retire_client(client: httpx.AsyncClient) -> None:
+    _retired_clients.append((time.monotonic() + _ADAPTER_RETIRE_GRACE, client))
+
+
+def _reap_retired_clients() -> None:
+    """Schedule aclose() (without blocking) for retired clients whose grace period is over."""
+    if not _retired_clients:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # no loop to run aclose on; try again on a later call
+    now = time.monotonic()
+    due = [c for t, c in _retired_clients if t <= now]
+    _retired_clients[:] = [(t, c) for t, c in _retired_clients if t > now]
+    for c in due:
+        task = loop.create_task(_safe_aclose(c))
+        _close_tasks.add(task)
+        task.add_done_callback(_close_tasks.discard)
+
+
+def _get_client(base_url: str, backend: Any = None) -> httpx.AsyncClient:
+    """Return (or create) a persistent AsyncClient for the given base URL.
+
+    When ``backend`` needs a native provider adapter (Azure OpenAI, Bedrock,
+    Vertex, query-string auth) the client is keyed by that backend's settings
+    and carries the adapter transport, so callers keep speaking OpenAI format.
+    """
+    if backend is not None:
+        from .providers import runtime as _prov
+
+        if _prov.needs_adapter(backend):
+            key = _prov.client_key(backend)
+            _reap_retired_clients()
+            client = _backend_clients.get(key)
+            if client is None or client.is_closed:
+                from .providers.adapters import make_transport
+
+                prefix = key.rsplit(":", 1)[0] + ":"
+                for stale in [k for k in _backend_clients if k.startswith(prefix) and k != key]:
+                    # Settings changed: drop the old client from the pool and close it after a
+                    # grace period (in-flight streams keep their own reference until then).
+                    old = _backend_clients.pop(stale, None)
+                    if old is not None and not old.is_closed:
+                        _retire_client(old)
+                client = httpx.AsyncClient(transport=make_transport(backend), timeout=DEFAULT_UPSTREAM_TIMEOUT)
+                _backend_clients[key] = client
+            return client
     client = _backend_clients.get(base_url)
     if client is None or client.is_closed:
         client = httpx.AsyncClient(limits=_DEFAULT_LIMITS, timeout=DEFAULT_UPSTREAM_TIMEOUT)
@@ -237,6 +297,10 @@ async def close_all_clients() -> None:
         if not client.is_closed:
             await client.aclose()
     _backend_clients.clear()
+    retired = [c for _, c in _retired_clients]
+    _retired_clients.clear()
+    for client in retired:
+        await _safe_aclose(client)
 
 
 def get_owner_id_from_request(request: Request) -> tuple[str, bool]:
@@ -494,7 +558,12 @@ async def build_backend_auth_headers(
     return await with_backend_auth(headers, backend, session, owner_id, provider_id)
 
 
-_AUTH_HEADER_NAMES = ("authorization", "x-api-key")
+# Never forwarded upstream: credentials (the client's, or another backend's) and the
+# browser session (the gateway login cookie and its CSRF token).
+# api-key / x-goog-api-key / x-llmgw-query-auth: the other credential carriers of
+# the provider auth styles (providers/auth.py).
+_AUTH_HEADER_NAMES = ("authorization", "x-api-key", "cookie", "x-csrf-token",
+                      "api-key", "x-goog-api-key", "x-llmgw-query-auth")
 
 
 async def with_backend_auth(
@@ -506,25 +575,20 @@ async def with_backend_auth(
 ) -> dict:
     """Copy of ``headers`` carrying only ``backend``'s own credential.
 
-    Any Authorization or x-api-key already present (the client's, or another
-    backend's) is removed first, so a key can never reach a different backend.
+    Any Authorization, x-api-key or api-key already present (the client's, or
+    another backend's) is removed first, so a key can never reach a different
+    backend. The key is set in the backend's provider auth style (Bearer unless
+    its catalog preset says otherwise); adapter styles (SigV4, GCP, Entra) are
+    signed by the adapter transport instead.
     """
     from .services import get_owner_service
+    from .providers.auth import apply_auth, raw_api_key
 
     out = {k: v for k, v in headers.items() if k.lower() not in _AUTH_HEADER_NAMES}
     owner_key = None
     if owner_id and provider_id:
         owner_key = await get_owner_service().get_decrypted_key(session, owner_id, provider_id)
-    if owner_key:
-        out["Authorization"] = f"Bearer {owner_key}"
-    elif backend.api_key:
-        raw_key = (
-            backend.api_key.get_secret_value()
-            if hasattr(backend.api_key, "get_secret_value")
-            else backend.api_key
-        )
-        out["Authorization"] = f"Bearer {raw_key}"
-    return out
+    return apply_auth(out, backend, owner_key or raw_api_key(backend))
 
 
 def resolve_provider_and_model(model: str, query_provider: Optional[str] = None) -> tuple[Optional[str], str]:
@@ -556,8 +620,14 @@ async def get_target_backend(
     owner_id: Optional[str] = None,
     strategy: Optional[str] = None,
     messages: Optional[List[Dict[str, Any]]] = None,
+    body: Optional[Dict[str, Any]] = None,
+    affinity: Any = None,
 ) -> LLMBackend:
     """Resolve the appropriate backend for a given model and optional provider using Smart Routing.
+
+    ``body`` and ``affinity`` (a ``routing.prefix_aware.AffinityRequest``) feed the
+    ``prefix_aware`` strategy; other strategies ignore them. Dynamic strategies record
+    why they chose a backend in ``routing.decision`` (X-Gateway-Route-Reason).
 
     If owner_id is provided, only backends the owner has permissions for are considered.
     If ENABLE_EXPERIMENTAL_ROUTING is true or strategy is configured, it dynamically balances load
@@ -599,6 +669,7 @@ async def get_target_backend(
             b for b in backends
             if b.name.lower() == p_lower
             or (str(b.backend_type.value) if hasattr(b.backend_type, "value") else str(b.backend_type)).lower() == p_lower
+            or str(getattr(b, "provider_id", None) or "").lower() == p_lower
         ]
         if matched_backends:
             backends = matched_backends
@@ -636,7 +707,8 @@ async def get_target_backend(
     setting_val = routing_strategy_setting if isinstance(routing_strategy_setting, str) else ""
     eff_strategy = (strat_val or setting_val).strip().lower()
 
-    use_dynamic = is_exp_enabled or (eff_strategy in ("least_busy", "least-busy", "queue_aware", "queue-aware", "random", "weighted_random", "gpu_aware", "gpu-aware", "infra_aware", "infra-aware", "cost_aware", "cost-aware"))
+    use_dynamic = is_exp_enabled or (eff_strategy in ("least_busy", "least-busy", "queue_aware", "queue-aware", "random", "weighted_random", "gpu_aware", "gpu-aware", "infra_aware", "infra-aware", "cost_aware", "cost-aware", "prefix_aware", "prefix-aware"))
+    from .routing import decision as _decision
 
     if not use_dynamic:
          # Original Static Logic
@@ -691,7 +763,14 @@ async def get_target_backend(
             effective_weights.append(w)
         selected_backend = random.choices(valid_backends, weights=effective_weights, k=1)[0]
         logger.info("Smart Routing selected backend '%s' for model '%s' (weight=%s). (%d candidates available)", selected_backend.name, model, getattr(selected_backend, "weight", 100), len(valid_backends))
+        _decision.record(_decision.RouteDecision(eff_strategy, "", selected_backend.name))
         return selected_backend
+
+    # 2p. Prefix-cache-aware routing: keep a conversation on the replica that holds
+    # its KV blocks (routing/prefix_aware.py), with a load guard.
+    if eff_strategy in ("prefix_aware", "prefix-aware"):
+        return await _select_prefix_aware(
+            valid_backends, model, clean_model, service, session, body, messages, affinity)
 
     # 2b. Cost-aware routing: cheapest healthy replica for this model, with a
     # latency/queue tiebreaker. Pricing comes from model_pricing (TTL cache, local
@@ -741,6 +820,7 @@ async def get_target_backend(
                 ranked[0].estimated_cost_usd, ranked[0].reasons,
                 [(c.backend.name, c.estimated_cost_usd, c.score) for c in ranked[:5]],
             )
+        _decision.record(_decision.RouteDecision("cost_aware", "", selected.name))
         return selected
 
     # 2a. GPU/infrastructure-aware routing: rank candidates by live serving capacity
@@ -766,6 +846,7 @@ async def get_target_backend(
             selected.name, model, ranked[0].score, top,
             [(c.backend.name, c.score) for c in ranked[:5]],
         )
+        _decision.record(_decision.RouteDecision("gpu_aware", "", selected.name))
         return selected
 
     # 2b. Least-Busy (Queue-Aware) Dynamic Load Balancing
@@ -810,6 +891,101 @@ async def get_target_backend(
         selected_weight,
         selected_avg_lat,
         model,
+    )
+    _decision.record(_decision.RouteDecision("least_busy", "", selected.name))
+    return selected
+
+
+def _setting_num(raw: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return default if v != v or v < lo or v > hi else v
+
+
+async def _select_prefix_aware(
+    valid_backends: list,
+    model: str,
+    clean_model: str,
+    service: ConfigService,
+    session: AsyncSession,
+    body: Optional[Dict[str, Any]],
+    messages: Optional[List[Dict[str, Any]]],
+    affinity: Any,
+) -> LLMBackend:
+    """``ROUTING_STRATEGY=prefix_aware`` over the backends hosting ``model``."""
+    from .routing import decision as _decision
+    from .routing.affinity_store import get_affinity_store
+    from .routing.gpu_aware import select_gpu_aware
+    from .routing.prefix_aware import build_keys, is_healthy, select_prefix_aware
+
+    try:
+        from .observability.collect.poller import get_snapshot
+        snapshot = get_snapshot()
+    except Exception:
+        snapshot = {}
+
+    async def _num(key: str, default: float, lo: float, hi: float) -> float:
+        try:
+            raw = await service.get_setting(session, key, os.getenv(key, str(default)))
+        except Exception:
+            raw = os.getenv(key, str(default))
+        return _setting_num(raw, default, lo, hi)
+
+    ttl_s = int(await _num("PREFIX_AFFINITY_TTL_S", 600, 10, 86400))
+    max_kv = await _num("PREFIX_AFFINITY_MAX_KV_PCT", 90.0, 1.0, 100.0)
+
+    breaker = get_circuit_breaker()
+    now = time.time()
+
+    def _breaker_open(url: str) -> bool:
+        # Peek only: is_open() would claim the half-open probe slot.
+        c = breaker._circuits.get(url)
+        return bool(c) and c["state"] == "open" and now - c["last_failure"] <= breaker.RECOVERY_TIMEOUT
+
+    def _eligible(b) -> bool:
+        urls = _get_all_urls(b) or [b.base_url]
+        if all(_breaker_open(u) for u in urls):
+            return False
+        if is_model_quarantined(b.name, clean_model) or is_model_quarantined(b.name, model):
+            return False
+        return is_healthy(b, snapshot)
+
+    candidates = [b for b in valid_backends if _eligible(b)] or list(valid_backends)
+
+    def _lat(b):
+        return get_backend_avg_latency(b.base_url)
+
+    def _inflight(b):
+        return get_backend_in_flight(get_live_stats(), b.name, b.base_url, getattr(b, "fallback_urls", None))
+
+    def _gpu(pool):
+        return select_gpu_aware(pool, clean_model, snapshot, _lat, _inflight)[0]
+
+    req_body = body if isinstance(body, dict) else ({"messages": messages} if messages else {})
+    salt = getattr(affinity, "salt", None)
+    session_id = getattr(affinity, "session_id", None)
+    keys = build_keys(clean_model, req_body, salt=salt, session_id=session_id)
+
+    learned = None
+    try:
+        learned = await get_affinity_store().lookup(keys.lookup_order())
+    except Exception as exc:
+        logger.debug("Affinity lookup failed: %s", exc)
+
+    choice = select_prefix_aware(candidates, clean_model, keys, snapshot, _inflight, _gpu,
+                                 learned=learned, max_kv_pct=max_kv)
+    selected = choice.backend
+    _decision.count_affinity(choice.result, selected.name, choice.spilled_from)
+    _decision.record(_decision.RouteDecision(
+        "prefix_aware", choice.reason, selected.name,
+        keys=keys.learn_keys() if choice.result != "fallback" else [], ttl_s=ttl_s))
+    logger.info(
+        "Prefix-aware routing selected backend '%s' for model '%s' (%s%s); candidates=%s",
+        selected.name, model, choice.reason,
+        f", spilled from {choice.spilled_from}" if choice.spilled_from else "",
+        [b.name for b in candidates],
     )
     return selected
 
@@ -916,7 +1092,10 @@ async def try_backend_with_fallback(
     """
     urls = _get_all_urls(backend)
     last_exc = None
-    body = normalize_backend_payload(body, backend_type_name(backend))
+    body = normalize_backend_payload(body, backend_type_name(backend),
+                                     provider_id=getattr(backend, "provider_id", None))
+    from .providers.runtime import rewrite_path
+    path = rewrite_path(backend, path)
 
     cb = _circuit_breaker
 
@@ -964,7 +1143,7 @@ async def try_backend_with_fallback(
 
         while attempt < max_attempts:
             attempt += 1
-            client = _get_client(base_url)
+            client = _get_client(base_url, backend)
             t0 = time.time()
             try:
                 req = client.build_request(
@@ -1162,8 +1341,10 @@ def _mark_served_model(r, model: Optional[str]) -> None:
         pass
 
 
-def normalize_backend_payload(body: Any, backend_type: str) -> Any:
+def normalize_backend_payload(body: Any, backend_type: str, provider_id: Optional[str] = None) -> Any:
     """Normalize vendor-specific payload differences across backends.
+
+    - Provider catalog quirks (``provider_id``): rename_params / drop_params of the preset.
 
     - vLLM expects reasoning_effort in ('xhigh', 'medium', 'low'); OpenAI standard uses 'high'.
     - OpenAI/Azure expect reasoning_effort in ('high', 'medium', 'low').
@@ -1183,7 +1364,7 @@ def normalize_backend_payload(body: Any, backend_type: str) -> Any:
         effort = str(new_body.get("reasoning_effort", "")).lower()
         if effort == "high":
             new_body["reasoning_effort"] = "xhigh"
-    elif btype in ("openai", "azure") and "reasoning_effort" in new_body:
+    elif btype in ("openai", "azure", "azure-openai") and "reasoning_effort" in new_body:
         effort = str(new_body.get("reasoning_effort", "")).lower()
         if effort == "xhigh":
             new_body["reasoning_effort"] = "high"
@@ -1222,6 +1403,10 @@ def normalize_backend_payload(body: Any, backend_type: str) -> Any:
 
             sanitized_messages.append(m)
         new_body["messages"] = sanitized_messages
+
+    if provider_id:
+        from .providers.runtime import apply_param_quirks
+        new_body = apply_param_quirks(new_body, provider_id)
 
     return new_body
 
@@ -1320,7 +1505,11 @@ async def try_with_cross_provider_fallback(
             fb_body["model"] = target_model
 
         try:
-            fb_headers = await with_backend_auth(headers, fb_backend, session, owner_id, fb_backend.name)
+            # Owner BYOK keys are stored per provider type (ProviderKey.provider_id,
+            # e.g. "openai"), the same id the primary path looks up, not the backend name.
+            fb_headers = await with_backend_auth(
+                headers, fb_backend, session, owner_id, backend_type_name(fb_backend)
+            )
             r, used_url, client = await try_backend_with_fallback(
                 fb_backend, path, method, fb_headers, fb_body, raw_body, timeout=timeout, enable_retry=enable_retry
             )

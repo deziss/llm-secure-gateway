@@ -25,9 +25,9 @@ from ..auth.users import fastapi_users
 from ..config import ALLOW_INSECURE_HTTP, REMEMBER_ME_DAYS
 from ..database import get_session
 from ..licensing.client import get_licencia_client
-from ..licensing.entitlements import _community_quota_unlimited
+from ..licensing.entitlements import _community_quota_unlimited, resolve_max_gpu_hosts
 from ..licensing.gate import capability, effective_limits
-from ..models import ModelServer, Owner
+from ..models import GpuHost, ModelServer, Owner
 from ..observability import VERSION
 from .ui import _SCOPE_HELP, _template_caps, _tier_name
 
@@ -55,11 +55,20 @@ class UILimits(BaseModel):
     max_projects: int | None = None
     max_backends: int | None = None
     max_keys: int | None = None
+    max_gpu_hosts: int | None = None
+    max_mcp_servers: int | None = None
 
 
 class UIUsage(BaseModel):
     projects: int = 0
     backends: int = 0
+    gpu_hosts: int = 0
+    mcp_servers: int = 0
+
+
+class SSOProviderOption(BaseModel):
+    id: str
+    label: str
 
 
 class UIContext(BaseModel):
@@ -73,6 +82,12 @@ class UIContext(BaseModel):
     scope_options: list[ScopeOption]
     limits: UILimits = UILimits()
     usage: UIUsage = UIUsage()
+    # OIDC SSO (capability "sso"): enabled providers for the login buttons, whether
+    # the password form is offered (false under SSO-only), and the provider that
+    # started the current session (drives RP-initiated logout).
+    sso_providers: list[SSOProviderOption] = []
+    password_login: bool = True
+    sso_session: str | None = None
 
 
 def _scope_options() -> list[ScopeOption]:
@@ -91,21 +106,35 @@ def _role(user) -> str:
 
 
 def _ui_limits() -> UILimits:
+    limits = _ui_limits_base()
+    try:
+        from ..mcp.quota import mcp_server_limit
+
+        limits.max_mcp_servers = mcp_server_limit()
+    except Exception:
+        limits.max_mcp_servers = None
+    return limits
+
+
+def _ui_limits_base() -> UILimits:
     try:
         if _community_quota_unlimited():
-            return UILimits(max_projects=None, max_backends=None, max_keys=None)
-        lim = effective_limits(get_licencia_client().state)
+            return UILimits(max_projects=None, max_backends=None, max_keys=None, max_gpu_hosts=None)
+        state = get_licencia_client().state
+        lim = effective_limits(state)
         return UILimits(
             max_projects=lim.get("max_projects"),
             max_backends=lim.get("max_backends"),
             max_keys=lim.get("max_keys"),
+            max_gpu_hosts=resolve_max_gpu_hosts(state),
         )
     except Exception:
-        return UILimits(max_projects=1, max_backends=2, max_keys=5)
+        return UILimits(max_projects=1, max_backends=2, max_keys=5, max_gpu_hosts=1)
 
 
 @router.get("/admin/ui/context", response_model=UIContext, tags=["admin-ui"])
 async def ui_context(
+    request: Request,
     user=Depends(_optional_user),
     session: AsyncSession = Depends(get_session),
 ) -> UIContext:
@@ -116,7 +145,22 @@ async def ui_context(
         registration = False
     proj_count = 0
     srv_count = 0
+    gpu_host_count = 0
+    mcp_count = 0
     if user is not None:
+        try:
+            from ..mcp.models import McpServer
+
+            mcp_count = int((await session.execute(select(func.count()).select_from(McpServer))).scalar() or 0)
+        except Exception:
+            # Table missing (migration 028 not applied yet): reset the aborted
+            # transaction, then re-load ``user`` so the reads below do not
+            # trigger a lazy refresh outside the async context.
+            try:
+                await session.rollback()
+                await session.refresh(user)
+            except Exception:
+                pass
         try:
             proj_count = int(
                 (await session.execute(select(func.count()).select_from(Owner).where(Owner.is_active == True))).scalar()
@@ -127,6 +171,17 @@ async def ui_context(
             )
         except Exception:
             pass
+        try:
+            gpu_host_count = int(
+                (await session.execute(select(func.count()).select_from(GpuHost))).scalar() or 0
+            )
+        except Exception:
+            # A failed statement aborts the Postgres transaction; reset so the response
+            # still builds (the usage line just reads 0).
+            try:
+                await session.rollback()
+            except Exception:
+                pass
     return UIContext(
         version=VERSION,
         user=(
@@ -146,8 +201,15 @@ async def ui_context(
         allow_insecure_http=ALLOW_INSECURE_HTTP,
         scope_options=_scope_options(),
         limits=_ui_limits(),
-        usage=UIUsage(projects=proj_count, backends=srv_count),
+        usage=UIUsage(projects=proj_count, backends=srv_count, gpu_hosts=gpu_host_count, mcp_servers=mcp_count),
+        **(await _sso_ui(session, request, user)),
     )
+
+
+async def _sso_ui(session: AsyncSession, request: Request, user) -> dict:
+    from ..auth.sso.router import ui_sso_context
+
+    return await ui_sso_context(session, request, user)
 
 
 def _index() -> FileResponse | PlainTextResponse:
@@ -171,6 +233,10 @@ SPA_EXACT_ROUTES: tuple[str, ...] = (
     "/spend",
     "/reports",
     "/aliases",
+    "/mcp-servers",  # MCP gateway admin; never "/mcp" (that is the MCP endpoint)
+    "/mcp-clients",
+    "/connected-apps",
+    "/oauth/consent",  # MCP OAuth consent page (outside the admin layout)
     "/data-sources",
     "/users",
     "/audit",
@@ -254,6 +320,10 @@ for _route in (
     "/spend",
     "/reports",
     "/aliases",
+    "/mcp-servers",  # MCP gateway admin; never "/mcp" (that is the MCP endpoint)
+    "/mcp-clients",
+    "/connected-apps",
+    "/oauth/consent",
     "/data-sources",
     "/users",
     "/audit",

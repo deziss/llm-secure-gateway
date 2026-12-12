@@ -48,6 +48,10 @@ async def get_settings(
         "CACHE_TTL_SECONDS": os.getenv("CACHE_TTL_SECONDS", "3600"),
         "CACHE_SCOPE": os.getenv("CACHE_SCOPE", "project"),
         "VLLM_CACHE_SALT": os.getenv("VLLM_CACHE_SALT", "false"),
+        # Routing strategy (proxy_helpers.get_target_backend); prefix_aware tuning.
+        "ROUTING_STRATEGY": os.getenv("ROUTING_STRATEGY", ""),
+        "PREFIX_AFFINITY_TTL_S": os.getenv("PREFIX_AFFINITY_TTL_S", "600"),
+        "PREFIX_AFFINITY_MAX_KV_PCT": os.getenv("PREFIX_AFFINITY_MAX_KV_PCT", "90"),
         "ENABLE_PII_MASKING": os.getenv("ENABLE_PII_MASKING", "false"),
         "ENABLE_GUARDRAILS": os.getenv("ENABLE_GUARDRAILS", "false"),
         "GUARDRAIL_SENSITIVITY": os.getenv("GUARDRAIL_SENSITIVITY", "medium"),
@@ -75,6 +79,29 @@ async def get_settings(
             settings.append(SystemSetting(key=key, value=default))
     return settings
 
+ROUTING_STRATEGIES = frozenset({
+    "", "least_busy", "least-busy", "queue_aware", "queue-aware", "random", "weighted_random",
+    "gpu_aware", "gpu-aware", "infra_aware", "infra-aware", "cost_aware", "cost-aware",
+    "prefix_aware", "prefix-aware",
+})
+
+
+def _validate_routing_setting(key: str, value: str) -> None:
+    v = (value or "").strip()
+    if key == "ROUTING_STRATEGY" and v.lower() not in ROUTING_STRATEGIES:
+        raise HTTPException(
+            status_code=422,
+            detail="ROUTING_STRATEGY must be empty, least_busy, weighted_random, gpu_aware, cost_aware or prefix_aware")
+    if key in ("PREFIX_AFFINITY_TTL_S", "PREFIX_AFFINITY_MAX_KV_PCT"):
+        lo, hi = (10, 86400) if key == "PREFIX_AFFINITY_TTL_S" else (1, 100)
+        try:
+            num = int(v) if key == "PREFIX_AFFINITY_TTL_S" else float(v)
+        except ValueError:
+            num = None
+        if num is None or not (lo <= num <= hi):
+            raise HTTPException(status_code=422, detail=f"{key} must be a number from {lo} to {hi}")
+
+
 _BRIDGE_MODE_KEYS = frozenset({"VISION_BRIDGE_MODE", "STT_BRIDGE_MODE", "TTS_BRIDGE_MODE"})
 _BRIDGE_BOOL_KEYS = frozenset({"VISION_BRIDGE_ENABLED", "STT_BRIDGE_ENABLED", "TTS_BRIDGE_ENABLED"})
 
@@ -100,6 +127,7 @@ async def update_setting(
         raise HTTPException(status_code=422, detail="CACHE_SCOPE must be 'project', 'key' or 'shared'")
     if key == "VLLM_CACHE_SALT" and (update.value or "").lower() not in ("true", "false"):
         raise HTTPException(status_code=422, detail="VLLM_CACHE_SALT must be 'true' or 'false'")
+    _validate_routing_setting(key, update.value)
     if key in _BRIDGE_BOOL_KEYS and (update.value or "").lower() not in ("true", "false"):
         raise HTTPException(status_code=422, detail=f"{key} must be 'true' or 'false'")
     result = await session.execute(select(SystemSetting).where(SystemSetting.key == key))

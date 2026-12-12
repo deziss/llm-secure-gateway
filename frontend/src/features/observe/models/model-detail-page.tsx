@@ -7,15 +7,15 @@ import { axis, barsPath, smoothPath, token, UPlotChart } from "@/components/char
 import { Flap } from "@/components/ui/flap";
 import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
-import { Segmented } from "@/components/ui/segmented";
 import { Skeleton } from "@/components/ui/skeleton";
 import { modelRows } from "@/features/dashboard/fleet";
 import { historyQuery } from "@/features/observability/api";
 import { fmtFixed } from "@/features/observability/fmt";
 import { LockedPanel } from "@/features/observability/locked";
+import { effectiveRange, LockedInline, ProRangePicker } from "@/features/observability/pro-gate";
 import type { HistoryModel } from "@/features/observability/types";
 import { LiveStatusBadge, useLiveTopic } from "@/features/observe/live/use-live-topic";
-import { hasCap, useUIContext } from "@/features/session/api";
+import { obsMode, useUIContext } from "@/features/session/api";
 import { fmtNumber, parseUtc } from "@/lib/format";
 
 const route = getRouteApi("/_admin/observe/models/$server/$model");
@@ -40,15 +40,21 @@ const num = (v: number | null | undefined, digits = 0) =>
 
 export function ModelDetailPage() {
   const ctx = useUIContext();
-  const enabled = hasCap(ctx, "observability");
+  const mode = obsMode(ctx);
+  const enabled = mode !== "off";
   const params = route.useParams();
   const server = decodeURIComponent(params.server);
   const model = decodeURIComponent(params.model);
-  const { timeframe } = route.useSearch();
+  const { timeframe: requestedTimeframe } = route.useSearch();
+  // A live-only plan reads the in-memory 1s window; a longer range in the URL falls back to it.
+  const timeframe = effectiveRange(mode, requestedTimeframe);
   const timeframeLabel = timeframeSpan(timeframe);
   const navigate = route.useNavigate();
 
-  const live = useLiveTopic(["models", "servers", "deployments"], { enabled });
+  const live = useLiveTopic(
+    mode === "full" ? ["models", "servers", "deployments"] : ["models", "servers"],
+    { enabled },
+  );
   const hist = useQuery({
     ...historyQuery(timeframe, server, model),
     enabled,
@@ -148,10 +154,11 @@ export function ModelDetailPage() {
           <>
             {row && <Flap word={row.word} status={row.tone} label={`Status ${row.word}`} />}
             <LiveStatusBadge ageSeconds={live.ageSeconds} mode={live.mode} />
-            <Segmented
+            <ProRangePicker
               label="Timeframe"
               value={timeframe}
               options={TIMEFRAMES}
+              mode={mode}
               onChange={(tf) => void navigate({ search: { timeframe: tf }, replace: true })}
             />
           </>
@@ -170,6 +177,12 @@ export function ModelDetailPage() {
           sub={row?.queue != null ? `queue ${num(row.queue)}` : undefined}
         />
       </dl>
+
+      {mode !== "full" && (
+        <LockedInline title="History beyond the last 60 seconds">
+          Longer ranges are stored history and need the Pro plan.
+        </LockedInline>
+      )}
 
       {hist.isError && (
         <p className="text-sm text-down">History could not be loaded. Try another timeframe.</p>

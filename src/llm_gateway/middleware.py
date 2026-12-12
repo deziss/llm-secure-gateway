@@ -109,34 +109,86 @@ class LoginRateLimitMiddleware:
     WINDOW_SECONDS = 300   # 5 minutes
     LOCKOUT_SECONDS = 300  # 5 minute lockout
 
+    # SSO browser routes (GET /auth/sso/{id}/login|callback): failed callbacks
+    # (marked with ``x-sso-result: fail``) get their own failed-login budget of
+    # the same size (a burst of bad SSO callbacks, e.g. a misconfigured IdP,
+    # must not lock password sign-in for the whole office NAT, and vice versa),
+    # and every hit counts against a per-IP request cap so a client cannot make
+    # the gateway hammer an IdP's token endpoint with forged callbacks.
+    SSO_MAX_REQUESTS = 60
+    SSO_WINDOW_SECONDS = 60
+
     def __init__(self, app):
         self.app = app
         # IP -> list of failed-attempt timestamps
         self._attempts: dict[str, list[float]] = defaultdict(list)
+        # IP -> SSO request timestamps
+        self._sso_hits: dict[str, list[float]] = defaultdict(list)
+        # IP -> failed SSO callback timestamps (separate from password failures)
+        self._sso_failures: dict[str, list[float]] = defaultdict(list)
+        # IP -> failed MCP OAuth /oauth/token calls: same budget as logins, own bucket,
+        # so a misbehaving MCP client cannot lock password sign-in for its NAT.
+        self._oauth_failures: dict[str, list[float]] = defaultdict(list)
 
-    def _cleanup(self, ip: str) -> None:
+    @staticmethod
+    def _is_sso_path(method: str, path: str) -> bool:
+        if method != "GET" or not path.startswith("/auth/sso/"):
+            return False
+        return path.endswith("/login") or path.endswith("/callback")
+
+    def _cleanup(self, ip: str, store: "dict | None" = None) -> None:
+        store = self._attempts if store is None else store
         cutoff = time.time() - self.WINDOW_SECONDS
-        self._attempts[ip] = [t for t in self._attempts[ip] if t > cutoff]
-        if not self._attempts[ip]:
-            del self._attempts[ip]
+        store[ip] = [t for t in store[ip] if t > cutoff]
+        if not store[ip]:
+            del store[ip]
 
     async def dispatch(self, scope, receive, send):
         method = scope["method"]
         path = scope["path"]
         is_login = (
             method == "POST"
-            and path in ("/auth/cookie/login", "/auth/cookie-remember/login", "/auth/jwt/login")
+            # /oauth/token (MCP OAuth): failed code/refresh redemptions count like failed logins.
+            and path in ("/auth/cookie/login", "/auth/cookie-remember/login", "/auth/jwt/login", "/oauth/token")
         )
-        if not is_login:
+        is_sso = not is_login and self._is_sso_path(method, path)
+        if not is_login and not is_sso:
             await self.app(scope, receive, send)
             return
 
         client = scope.get("client")
         ip = client[0] if client else "unknown"
-        self._cleanup(ip)
+        is_oauth = path == "/oauth/token"
+        if is_oauth and len(self._oauth_failures) > 10_000:  # bound memory: drop idle IPs
+            cutoff = time.time() - self.WINDOW_SECONDS
+            self._oauth_failures = defaultdict(
+                list, {k: v for k, v in self._oauth_failures.items() if v and v[-1] > cutoff}
+            )
+        failures = self._sso_failures if is_sso else (self._oauth_failures if is_oauth else self._attempts)
+        self._cleanup(ip, failures)
+
+        if is_sso:
+            now = time.time()
+            if len(self._sso_hits) > 10_000:  # bound memory: drop idle IPs
+                cutoff = now - self.SSO_WINDOW_SECONDS
+                self._sso_hits = defaultdict(
+                    list, {k: v for k, v in self._sso_hits.items() if v and v[-1] > cutoff}
+                )
+            hits = [t for t in self._sso_hits.get(ip, []) if t > now - self.SSO_WINDOW_SECONDS]
+            if len(hits) >= self.SSO_MAX_REQUESTS:
+                self._sso_hits[ip] = hits
+                response = Response(
+                    content="Too many sign-in requests. Try again later.",
+                    status_code=429,
+                    headers={"Retry-After": str(self.SSO_WINDOW_SECONDS)},
+                )
+                await response(scope, receive, send)
+                return
+            hits.append(now)
+            self._sso_hits[ip] = hits
 
         # Check if locked out
-        if len(self._attempts.get(ip, [])) >= self.MAX_ATTEMPTS:
+        if len(failures.get(ip, [])) >= self.MAX_ATTEMPTS:
             retry_after = self.LOCKOUT_SECONDS
             response = Response(
                 content="Too many failed login attempts. Try again later.",
@@ -151,19 +203,131 @@ class LoginRateLimitMiddleware:
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 status_holder["status"] = message["status"]
+                for name, value in message.get("headers") or []:
+                    if name.lower() == b"x-sso-result" and value == b"fail":
+                        status_holder["sso_failed"] = True
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
 
+        if is_sso:
+            if status_holder.get("sso_failed"):
+                if len(self._sso_failures) > 10_000:  # bound memory: drop idle IPs
+                    cutoff = time.time() - self.WINDOW_SECONDS
+                    self._sso_failures = defaultdict(
+                        list, {k: v for k, v in self._sso_failures.items() if v and v[-1] > cutoff}
+                    )
+                self._sso_failures[ip].append(time.time())
+            return
+
         # Record failed attempts (status 400 = bad credentials from FastAPI Users)
         if status_holder.get("status") in (400, 401, 422):
-            self._attempts[ip].append(time.time())
+            failures[ip].append(time.time())
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         await self.dispatch(scope, receive, send)
+
+
+# MCP OAuth (2.6.0 M3) endpoints that authenticate on their own (or are public
+# metadata). Exact paths only: anything else under /.well-known or /oauth must
+# not slip past AuthMiddleware into the proxy catch-all.
+_MCP_OAUTH_PATHS = frozenset((
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/oauth/authorize",
+    "/oauth/token",
+    "/oauth/revoke",
+    "/oauth/jwks.json",
+    "/oauth/register",
+))
+
+
+def _is_mcp_oauth_path(path: str) -> bool:
+    if path in _MCP_OAUTH_PATHS:
+        return True
+    prefix = "/.well-known/oauth-protected-resource/mcp/"
+    return path.startswith(prefix) and "/" not in path[len(prefix):]
+
+
+def _mcp_cors_path(path: str) -> bool:
+    return (
+        path == "/mcp" or path.startswith("/mcp/")
+        or path.startswith("/.well-known/oauth-")
+        or path in ("/oauth/token", "/oauth/revoke", "/oauth/register", "/oauth/jwks.json")
+    )
+
+
+class McpCorsMiddleware:
+    """Narrow CORS for browser-based MCP clients (``MCP_CORS_ORIGINS``, empty = off).
+
+    Covers ``/mcp``, the OAuth discovery documents and the token, revocation,
+    registration and JWKS endpoints only. Credentials are never allowed (no
+    ``Access-Control-Allow-Credentials``), so the login cookie cannot ride
+    along; clients authenticate with Bearer tokens. ``WWW-Authenticate`` and
+    ``Mcp-Session-Id`` are exposed so a browser client can start the OAuth
+    flow and keep a legacy session.
+    """
+
+    ALLOW_METHODS = "GET, POST, DELETE, OPTIONS"
+    _BASE_HEADERS = frozenset((
+        "authorization", "content-type", "accept", "x-api-key", "last-event-id",
+        "mcp-protocol-version", "mcp-session-id", "mcp-method", "mcp-name",
+    ))
+    EXPOSE = "WWW-Authenticate, Mcp-Session-Id, Retry-After"
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def _origins() -> set[str]:
+        return {o.strip().rstrip("/") for o in os.getenv("MCP_CORS_ORIGINS", "").split(",") if o.strip()}
+
+    def _allowed_headers(self, requested: str):
+        names = [h.strip().lower() for h in requested.split(",") if h.strip()]
+        for name in names:
+            if name not in self._BASE_HEADERS and not name.startswith("mcp-param-"):
+                return None
+        return ", ".join(names) if names else "authorization, content-type"
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not _mcp_cors_path(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        origin = headers.get(b"origin", b"").decode("latin-1").rstrip("/")
+        if not origin or origin not in self._origins():
+            await self.app(scope, receive, send)
+            return
+
+        if scope["method"] == "OPTIONS" and b"access-control-request-method" in headers:
+            requested = headers.get(b"access-control-request-headers", b"").decode("latin-1")
+            allow_headers = self._allowed_headers(requested)
+            if allow_headers is None:
+                response = Response(status_code=403, content="CORS header not allowed")
+            else:
+                response = Response(status_code=204, headers={
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Methods": self.ALLOW_METHODS,
+                    "Access-Control-Allow-Headers": allow_headers,
+                    "Access-Control-Max-Age": "600",
+                    "Vary": "Origin",
+                })
+            await response(scope, receive, send)
+            return
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                h = MutableHeaders(scope=message)
+                h["Access-Control-Allow-Origin"] = origin
+                h["Access-Control-Expose-Headers"] = self.EXPOSE
+                h.append("Vary", "Origin")
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 class AuthMiddleware:
@@ -189,8 +353,25 @@ class AuthMiddleware:
         if (
             path in ["/", "/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"]
             or path.startswith(("/admin", "/auth", "/static", "/api/v1/bots", "/api/client-snippets", "/api/v1/agents/ingest"))
+            # MCP OAuth: public metadata and the OAuth endpoints, which do their own client auth.
+            or _is_mcp_oauth_path(path)
             or (request.method in ("GET", "HEAD") and is_spa_path(path))
         ):
+            await self.app(scope, receive, send)
+            return
+
+        # MCP gateway: an API key or an MCP OAuth access token only. The
+        # login cookie is never accepted here -- CSRF covers /admin and /auth
+        # only, so a cookie would let any web page drive an admin's MCP tools.
+        from .mcp.auth import authenticate as _mcp_authenticate, is_mcp_path
+
+        if is_mcp_path(path):
+            principal, denied = await _mcp_authenticate(request, _async_session)
+            if denied is not None:
+                await denied(scope, receive, send)
+                return
+            request.state.user = principal
+            request.state.auth_method = getattr(principal, "mcp_auth_method", "api_key")
             await self.app(scope, receive, send)
             return
 
@@ -326,6 +507,7 @@ class PolicyMiddleware:
         if (
             path in ["/health", "/metrics", "/docs", "/openapi.json", "/favicon.ico"]
             or path.startswith(("/admin", "/auth", "/static", "/api/v1/bots", "/api/v1/agents/ingest"))
+            or _is_mcp_oauth_path(path)
             or (request.method in ("GET", "HEAD") and is_spa_path(path))
         ):
             await self.app(scope, receive, send)

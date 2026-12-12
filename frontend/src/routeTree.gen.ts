@@ -17,7 +17,10 @@ import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as AdminIndexRouteImport } from './routes/_admin/index'
 import { Route as AdminAliasesRouteImport } from './routes/_admin/aliases'
 import { Route as AdminAuditRouteImport } from './routes/_admin/audit'
+import { Route as AdminConnectedAppsRouteImport } from './routes/_admin/connected-apps'
 import { Route as AdminDataSourcesRouteImport } from './routes/_admin/data-sources'
+import { Route as AdminMcpClientsRouteImport } from './routes/_admin/mcp-clients'
+import { Route as AdminMcpServersRouteImport } from './routes/_admin/mcp-servers'
 import { Route as AdminObservabilityRouteImport } from './routes/_admin/observability'
 import { Route as AdminProjectsRouteImport } from './routes/_admin/projects'
 import { Route as AdminReportsRouteImport } from './routes/_admin/reports'
@@ -25,6 +28,7 @@ import { Route as AdminServersRouteImport } from './routes/_admin/servers'
 import { Route as AdminSettingsRouteImport } from './routes/_admin/settings'
 import { Route as AdminSpendRouteImport } from './routes/_admin/spend'
 import { Route as AdminUsersRouteImport } from './routes/_admin/users'
+import { Route as OauthConsentRouteImport } from './routes/oauth.consent'
 import { Route as AdminObserveAlertsRouteImport } from './routes/_admin/observe/alerts'
 import { Route as AdminObserveInfrastructureRouteImport } from './routes/_admin/observe/infrastructure'
 import { Route as AdminObserveTracesRouteImport } from './routes/_admin/observe/traces'
@@ -74,9 +78,24 @@ const AdminAuditRoute = AdminAuditRouteImport.update({
   path: '/audit',
   getParentRoute: () => AdminRoute,
 } as any)
+const AdminConnectedAppsRoute = AdminConnectedAppsRouteImport.update({
+  id: '/connected-apps',
+  path: '/connected-apps',
+  getParentRoute: () => AdminRoute,
+} as any)
 const AdminDataSourcesRoute = AdminDataSourcesRouteImport.update({
   id: '/data-sources',
   path: '/data-sources',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminMcpClientsRoute = AdminMcpClientsRouteImport.update({
+  id: '/mcp-clients',
+  path: '/mcp-clients',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminMcpServersRoute = AdminMcpServersRouteImport.update({
+  id: '/mcp-servers',
+  path: '/mcp-servers',
   getParentRoute: () => AdminRoute,
 } as any)
 const AdminObservabilityRoute = AdminObservabilityRouteImport.update({
@@ -113,6 +132,11 @@ const AdminUsersRoute = AdminUsersRouteImport.update({
   id: '/users',
   path: '/users',
   getParentRoute: () => AdminRoute,
+} as any)
+const OauthConsentRoute = OauthConsentRouteImport.update({
+  id: '/oauth/consent',
+  path: '/oauth/consent',
+  getParentRoute: () => rootRouteImport,
 } as any)
 const AdminObserveAlertsRoute = AdminObserveAlertsRouteImport.update({
   id: '/observe/alerts',
@@ -170,7 +194,10 @@ export interface FileRoutesByFullPath {
   '/reset-password': typeof ResetPasswordRoute
   '/aliases': typeof AdminAliasesRoute
   '/audit': typeof AdminAuditRoute
+  '/connected-apps': typeof AdminConnectedAppsRoute
   '/data-sources': typeof AdminDataSourcesRoute
+  '/mcp-clients': typeof AdminMcpClientsRoute
+  '/mcp-servers': typeof AdminMcpServersRoute
   '/observability': typeof AdminObservabilityRoute
   '/projects': typeof AdminProjectsRoute
   '/reports': typeof AdminReportsRoute
@@ -178,6 +205,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof AdminSettingsRoute
   '/spend': typeof AdminSpendRoute
   '/users': typeof AdminUsersRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/observe/alerts': typeof AdminObserveAlertsRoute
   '/observe/infrastructure': typeof AdminObserveInfrastructureRoute
   '/observe/traces': typeof AdminObserveTracesRoute
@@ -195,7 +223,10 @@ export interface FileRoutesByTo {
   '/reset-password': typeof ResetPasswordRoute
   '/aliases': typeof AdminAliasesRoute
   '/audit': typeof AdminAuditRoute
+  '/connected-apps': typeof AdminConnectedAppsRoute
   '/data-sources': typeof AdminDataSourcesRoute
+  '/mcp-clients': typeof AdminMcpClientsRoute
+  '/mcp-servers': typeof AdminMcpServersRoute
   '/observability': typeof AdminObservabilityRoute
   '/projects': typeof AdminProjectsRoute
   '/reports': typeof AdminReportsRoute
@@ -203,6 +234,7 @@ export interface FileRoutesByTo {
   '/settings': typeof AdminSettingsRoute
   '/spend': typeof AdminSpendRoute
   '/users': typeof AdminUsersRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/': typeof AdminIndexRoute
   '/observe/alerts': typeof AdminObserveAlertsRoute
   '/observe/infrastructure': typeof AdminObserveInfrastructureRoute
@@ -223,7 +255,10 @@ export interface FileRoutesById {
   '/reset-password': typeof ResetPasswordRoute
   '/_admin/aliases': typeof AdminAliasesRoute
   '/_admin/audit': typeof AdminAuditRoute
+  '/_admin/connected-apps': typeof AdminConnectedAppsRoute
   '/_admin/data-sources': typeof AdminDataSourcesRoute
+  '/_admin/mcp-clients': typeof AdminMcpClientsRoute
+  '/_admin/mcp-servers': typeof AdminMcpServersRoute
   '/_admin/observability': typeof AdminObservabilityRoute
   '/_admin/projects': typeof AdminProjectsRoute
   '/_admin/reports': typeof AdminReportsRoute
@@ -231,6 +266,7 @@ export interface FileRoutesById {
   '/_admin/settings': typeof AdminSettingsRoute
   '/_admin/spend': typeof AdminSpendRoute
   '/_admin/users': typeof AdminUsersRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/_admin/': typeof AdminIndexRoute
   '/_admin/observe/alerts': typeof AdminObserveAlertsRoute
   '/_admin/observe/infrastructure': typeof AdminObserveInfrastructureRoute
@@ -252,7 +288,10 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/aliases'
     | '/audit'
+    | '/connected-apps'
     | '/data-sources'
+    | '/mcp-clients'
+    | '/mcp-servers'
     | '/observability'
     | '/projects'
     | '/reports'
@@ -260,6 +299,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/spend'
     | '/users'
+    | '/oauth/consent'
     | '/observe/alerts'
     | '/observe/infrastructure'
     | '/observe/traces'
@@ -277,7 +317,10 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/aliases'
     | '/audit'
+    | '/connected-apps'
     | '/data-sources'
+    | '/mcp-clients'
+    | '/mcp-servers'
     | '/observability'
     | '/projects'
     | '/reports'
@@ -285,6 +328,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/spend'
     | '/users'
+    | '/oauth/consent'
     | '/'
     | '/observe/alerts'
     | '/observe/infrastructure'
@@ -304,7 +348,10 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/_admin/aliases'
     | '/_admin/audit'
+    | '/_admin/connected-apps'
     | '/_admin/data-sources'
+    | '/_admin/mcp-clients'
+    | '/_admin/mcp-servers'
     | '/_admin/observability'
     | '/_admin/projects'
     | '/_admin/reports'
@@ -312,6 +359,7 @@ export interface FileRouteTypes {
     | '/_admin/settings'
     | '/_admin/spend'
     | '/_admin/users'
+    | '/oauth/consent'
     | '/_admin/'
     | '/_admin/observe/alerts'
     | '/_admin/observe/infrastructure'
@@ -330,6 +378,7 @@ export interface RootRouteChildren {
   LoginRoute: typeof LoginRoute
   RegisterRoute: typeof RegisterRoute
   ResetPasswordRoute: typeof ResetPasswordRoute
+  OauthConsentRoute: typeof OauthConsentRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -390,11 +439,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminAuditRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/_admin/connected-apps': {
+      id: '/_admin/connected-apps'
+      path: '/connected-apps'
+      fullPath: '/connected-apps'
+      preLoaderRoute: typeof AdminConnectedAppsRouteImport
+      parentRoute: typeof AdminRoute
+    }
     '/_admin/data-sources': {
       id: '/_admin/data-sources'
       path: '/data-sources'
       fullPath: '/data-sources'
       preLoaderRoute: typeof AdminDataSourcesRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/mcp-clients': {
+      id: '/_admin/mcp-clients'
+      path: '/mcp-clients'
+      fullPath: '/mcp-clients'
+      preLoaderRoute: typeof AdminMcpClientsRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/mcp-servers': {
+      id: '/_admin/mcp-servers'
+      path: '/mcp-servers'
+      fullPath: '/mcp-servers'
+      preLoaderRoute: typeof AdminMcpServersRouteImport
       parentRoute: typeof AdminRoute
     }
     '/_admin/observability': {
@@ -445,6 +515,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/users'
       preLoaderRoute: typeof AdminUsersRouteImport
       parentRoute: typeof AdminRoute
+    }
+    '/oauth/consent': {
+      id: '/oauth/consent'
+      path: '/oauth/consent'
+      fullPath: '/oauth/consent'
+      preLoaderRoute: typeof OauthConsentRouteImport
+      parentRoute: typeof rootRouteImport
     }
     '/_admin/observe/alerts': {
       id: '/_admin/observe/alerts'
@@ -515,7 +592,10 @@ declare module '@tanstack/react-router' {
 interface AdminRouteChildren {
   AdminAliasesRoute: typeof AdminAliasesRoute
   AdminAuditRoute: typeof AdminAuditRoute
+  AdminConnectedAppsRoute: typeof AdminConnectedAppsRoute
   AdminDataSourcesRoute: typeof AdminDataSourcesRoute
+  AdminMcpClientsRoute: typeof AdminMcpClientsRoute
+  AdminMcpServersRoute: typeof AdminMcpServersRoute
   AdminObservabilityRoute: typeof AdminObservabilityRoute
   AdminProjectsRoute: typeof AdminProjectsRoute
   AdminReportsRoute: typeof AdminReportsRoute
@@ -538,7 +618,10 @@ interface AdminRouteChildren {
 const AdminRouteChildren: AdminRouteChildren = {
   AdminAliasesRoute: AdminAliasesRoute,
   AdminAuditRoute: AdminAuditRoute,
+  AdminConnectedAppsRoute: AdminConnectedAppsRoute,
   AdminDataSourcesRoute: AdminDataSourcesRoute,
+  AdminMcpClientsRoute: AdminMcpClientsRoute,
+  AdminMcpServersRoute: AdminMcpServersRoute,
   AdminObservabilityRoute: AdminObservabilityRoute,
   AdminProjectsRoute: AdminProjectsRoute,
   AdminReportsRoute: AdminReportsRoute,
@@ -566,6 +649,7 @@ const rootRouteChildren: RootRouteChildren = {
   LoginRoute: LoginRoute,
   RegisterRoute: RegisterRoute,
   ResetPasswordRoute: ResetPasswordRoute,
+  OauthConsentRoute: OauthConsentRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

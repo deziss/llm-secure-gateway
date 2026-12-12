@@ -757,3 +757,49 @@ class TestUpstreamConnectionReset:
 
     def test_upstream_connection_reset_is_importable(self):
         from llm_gateway.proxy_helpers import UpstreamConnectionReset  # noqa: F401
+
+
+class TestGetTargetBackendProviderId:
+    """A ``provider/model`` prefix or ``provider`` argument also matches backend.provider_id."""
+
+    @staticmethod
+    def _setup():
+        from llm_gateway.models import BackendType, LLMBackend
+        from llm_gateway.services import ConfigService
+
+        gpu = LLMBackend(name="gpu-box", base_url="http://gpu:8000", backend_type=BackendType.OPENAI,
+                         models=["m1"], provider_id="mistral")
+        other = LLMBackend(name="other", base_url="http://other:8000", backend_type=BackendType.OPENAI,
+                           models=["m1"], provider_id="groq")
+        service = MagicMock(spec=ConfigService)
+        service.list_backends = AsyncMock(return_value=[other, gpu])
+
+        async def get_setting(_session, key, default=""):
+            return default if key != "ENABLE_EXPERIMENTAL_ROUTING" else "false"
+
+        service.get_setting = AsyncMock(side_effect=get_setting)
+        return gpu, other, service, AsyncMock()
+
+    @pytest.mark.asyncio
+    async def test_model_prefix_matches_provider_id(self):
+        from llm_gateway.proxy_helpers import get_target_backend
+
+        gpu, _other, service, session = self._setup()
+        # "mistral" is neither a backend name nor a backend_type value.
+        assert await get_target_backend("mistral/m1", service, session) is gpu
+
+    @pytest.mark.asyncio
+    async def test_provider_argument_matches_provider_id_case_insensitively(self):
+        from llm_gateway.proxy_helpers import get_target_backend
+
+        gpu, _other, service, session = self._setup()
+        assert await get_target_backend("m1", service, session, provider="MISTRAL") is gpu
+
+    @pytest.mark.asyncio
+    async def test_unknown_provider_argument_still_404(self):
+        from llm_gateway.proxy_helpers import get_target_backend
+
+        _gpu, _other, service, session = self._setup()
+        with pytest.raises(HTTPException) as ei:
+            await get_target_backend("m1", service, session, provider="nope")
+        assert ei.value.status_code == 404

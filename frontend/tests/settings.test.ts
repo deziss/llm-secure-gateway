@@ -61,6 +61,7 @@ test("managers see only the tabs they can use; admins see all", () => {
   expect(visibleTabs("admin")).toEqual([
     "general",
     "access",
+    "sso",
     "routing",
     "caching",
     "compliance",

@@ -15,6 +15,7 @@ import { LicenseTab } from "./license-tab";
 import { type SettingsTab, TAB_LABEL, visibleTabs } from "./logic";
 import { CachingTab, ComplianceTab, RoutingTab } from "./runtime-tabs";
 import { ScopeTab } from "./scope-tab";
+import { SsoTab } from "./sso-tab";
 
 const route = getRouteApi("/_admin/settings");
 
@@ -42,7 +43,11 @@ export function SettingsPage() {
         tabs={tabs.map((t) => ({ value: t, label: TAB_LABEL[t] }))}
       />
       <div className="pt-2">
-        {isAdmin && settings.isPending && current !== "bots" && current !== "access" ? (
+        {isAdmin &&
+        settings.isPending &&
+        current !== "bots" &&
+        current !== "access" &&
+        current !== "sso" ? (
           <Panel className="grid gap-2 p-4">
             <Skeleton className="h-10" />
             <Skeleton className="h-24" />
@@ -51,6 +56,7 @@ export function SettingsPage() {
           settings.isError &&
           current !== "bots" &&
           current !== "access" &&
+          current !== "sso" &&
           current !== "license" ? (
           <Panel className="grid place-items-start gap-3 p-4">
             <p className="text-sm">
@@ -93,6 +99,8 @@ function TabBody({
       return <ScopeTab ctx={ctx} values={values} />;
     case "license":
       return <LicenseTab />;
+    case "sso":
+      return <SsoTab ctx={ctx} />;
     case "bots":
       return <BotsTab />;
   }

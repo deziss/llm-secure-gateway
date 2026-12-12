@@ -106,6 +106,21 @@ class AuthService:
         _key_cache.set(key_hash, key)
         return key
 
+    async def _copy_mcp_key_rules(self, session: AsyncSession, old_key_hash: str, new_key_hash: str) -> None:
+        """The replacement key keeps the old key's MCP tool permissions.
+
+        Runs inside the rotation transaction, in a SAVEPOINT, so a database
+        without the MCP tables (pre-028) rotates exactly as before.
+        """
+        await session.flush()
+        try:
+            from ..mcp.governance import copy_key_rules
+
+            async with session.begin_nested():
+                await copy_key_rules(session, old_key_hash, new_key_hash)
+        except Exception as exc:
+            logger.warning("MCP permission copy on key rotation skipped: %s", exc)
+
     async def rotate_key(self, session: AsyncSession, prefix: str,
                          grace_days: Optional[int] = None) -> tuple[str, APIKey, APIKey] | None:
         """Rotate an API key: issue a replacement and put the old key in a grace window.
@@ -175,6 +190,7 @@ class AuthService:
             elif old.expires_at is None:
                 new.expires_at = None
             session.add(new)
+            await self._copy_mcp_key_rules(session, old_key_hash, new.key_hash)
             await session.commit()
         except Exception:
             await session.rollback()

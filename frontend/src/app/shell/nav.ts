@@ -1,5 +1,6 @@
 import {
   Activity,
+  AppWindow,
   ArrowLeftRight,
   Bell,
   Boxes,
@@ -12,9 +13,11 @@ import {
   FlaskConical,
   FolderKey,
   History,
+  Link2,
   type LucideIcon,
   MessageSquare,
   Network,
+  Plug,
   Server,
   Settings,
   Users,
@@ -28,6 +31,8 @@ export interface NavItem {
   to: string;
   minRole?: Role;
   cap?: string;
+  /** Capability the page needs in full; the item stays visible without it, tagged "Pro". */
+  proCap?: string;
 }
 
 export interface NavGroup {
@@ -49,6 +54,9 @@ export const NAV: NavGroup[] = [
       },
       { label: "Spend", icon: DollarSign, to: "/spend", minRole: "manager" },
       { label: "Aliases", icon: ArrowLeftRight, to: "/aliases", minRole: "manager" },
+      { label: "MCP servers", icon: Plug, to: "/mcp-servers", minRole: "manager" },
+      { label: "MCP clients", icon: AppWindow, to: "/mcp-clients", minRole: "manager" },
+      { label: "Connected apps", icon: Link2, to: "/connected-apps" },
     ],
   },
   {
@@ -59,21 +67,22 @@ export const NAV: NavGroup[] = [
         icon: Boxes,
         to: "/observe/models",
         minRole: "manager",
-        cap: "observability",
+        cap: "observability_live",
       },
       {
         label: "Infrastructure",
         icon: Cpu,
         to: "/observe/infrastructure",
         minRole: "manager",
-        cap: "observability",
+        cap: "observability_live",
       },
       {
         label: "Traces",
         icon: Activity,
         to: "/observe/traces",
         minRole: "manager",
-        cap: "observability",
+        cap: "observability_live",
+        proCap: "observability",
       },
       { label: "Reports", icon: FileBarChart, to: "/reports", minRole: "manager" },
       {

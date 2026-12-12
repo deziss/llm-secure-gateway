@@ -99,6 +99,59 @@ def check_project_quota(current_count: int, state: Optional[LicenseState] = None
             ),
         )
 
+
+def resolve_max_gpu_hosts(state: LicenseState) -> Optional[int]:
+    """Resolve the effective max_gpu_hosts limit (None = unlimited).
+
+    Same shape as ``resolve_max_projects``: Enterprise -> None; an explicit
+    ``features.max_gpu_hosts`` / ``limits.max_gpu_hosts`` wins (0 or negative = unlimited);
+    otherwise Pro -> unlimited and Community -> 1 (the live boards cover one GPU host).
+    """
+    if state.tier == LicenseTier.ENTERPRISE:
+        return None
+    features = state.features if isinstance(state.features, dict) else {}
+    limits = state.limits if isinstance(state.limits, dict) else {}
+    raw_feat = features.get("max_gpu_hosts")
+    if raw_feat is not None and not isinstance(raw_feat, bool):
+        try:
+            v = int(raw_feat)
+            return v if v > 0 else None
+        except (TypeError, ValueError):
+            pass
+    if "max_gpu_hosts" in limits:
+        raw_lim = limits["max_gpu_hosts"]
+        if raw_lim is not None and not isinstance(raw_lim, bool):
+            try:
+                v = int(raw_lim)
+                return v if v > 0 else None
+            except (TypeError, ValueError):
+                return None
+    if state.tier == LicenseTier.PRO:
+        return None
+    return 1
+
+
+def gpu_host_limit(state: Optional[LicenseState] = None) -> Optional[int]:
+    """GPU host quota in force right now (None = unlimited), honouring the community escape hatch."""
+    if state is None and _community_quota_unlimited():
+        return None
+    return resolve_max_gpu_hosts(state or get_licencia_client().state)
+
+
+def check_gpu_host_quota(current_count: int, state: Optional[LicenseState] = None) -> None:
+    """Enforce max_gpu_hosts (1 on Community by default); 402 when adding another would exceed it."""
+    limit = gpu_host_limit(state)
+    if limit is not None and current_count >= limit:
+        tier = (state or get_licencia_client().state).tier.value
+        raise HTTPException(
+            status_code=402,
+            detail=(
+                f"GPU host limit reached ({limit} on {tier} tier). "
+                "Upgrade from Settings › License to monitor more hosts."
+            ),
+        )
+
+
 def require_feature(feature_name: str, state: Optional[LicenseState] = None) -> None:
     """Enforce feature entitlement based on active Licencia tier."""
     client_state = state or get_licencia_client().state

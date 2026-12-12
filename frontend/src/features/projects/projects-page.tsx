@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Bot, KeyRound, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { Bot, KeyRound, Pencil, Plug, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
@@ -10,6 +10,8 @@ import { Badge, EmptyState, Page, PageHeader } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { RowActions } from "@/components/ui/row-actions";
 import { StatusBadge } from "@/components/ui/status";
+import { serversQuery } from "@/features/mcp/api";
+import { PermissionsDialog as McpPermissionsDialog } from "@/features/mcp/permissions-dialog";
 import { atLeast, hasCap, type UIContext, useUIContext } from "@/features/session/api";
 import { tierLabel } from "@/features/settings/logic";
 import { useApiMutation } from "@/lib/mutation";
@@ -26,7 +28,8 @@ type Dialogs =
   | { kind: "form"; owner: Owner | "new" }
   | { kind: "keys"; owner: Owner }
   | { kind: "perms"; owner: Owner }
-  | { kind: "agents"; owner: Owner };
+  | { kind: "agents"; owner: Owner }
+  | { kind: "mcp"; owner: Owner };
 
 export function ProjectsPage() {
   const ctx = useUIContext();
@@ -66,6 +69,7 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
   const owners = useQuery(ownersQuery);
   const users = useQuery({ ...userEmailsQuery, enabled: isManager });
   const [dialogs, setDialogs] = useState<Dialogs>({ kind: "none" });
+  const mcpServers = useQuery({ ...serversQuery, enabled: isManager && dialogs.kind === "mcp" });
   const [issued, setIssued] = useState<IssuedKey | null>(null);
   const [snippets, setSnippets] = useState<{ open: boolean; key: string }>({
     open: false,
@@ -174,6 +178,12 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
               icon: ShieldCheck,
               label: `Permissions for ${o.name}`,
               onClick: () => setDialogs({ kind: "perms", owner: o }),
+            },
+            {
+              icon: Plug,
+              label: `MCP access for ${o.name}`,
+              hidden: !isManager,
+              onClick: () => setDialogs({ kind: "mcp", owner: o }),
             },
             {
               icon: Bot,
@@ -335,6 +345,14 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
         owner={dialogs.kind === "agents" ? dialogs.owner : null}
         onClose={() => setDialogs({ kind: "none" })}
       />
+      {dialogs.kind === "mcp" && (
+        <McpPermissionsDialog
+          open
+          onOpenChange={(o) => !o && setDialogs({ kind: "none" })}
+          servers={mcpServers.data ?? []}
+          ownerId={dialogs.owner.id}
+        />
+      )}
       <KeyRevealDialog
         issued={issued}
         onClose={() => setIssued(null)}

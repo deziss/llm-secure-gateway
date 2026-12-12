@@ -21,6 +21,7 @@ from sqlmodel import SQLModel
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from src.llm_gateway.models import *  # noqa: F401,F403
 from src.llm_gateway.auth.models import *  # noqa: F401,F403
+from src.llm_gateway.mcp.models import *  # noqa: F401,F403
 
 config = context.config
 

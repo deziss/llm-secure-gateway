@@ -60,6 +60,25 @@ def parse_topics(topics: Iterable[str] | str | None) -> tuple[str, ...]:
     return tuple(t for t in VALID_TOPICS if t in selected)
 
 
+#: Topics a live-only (Community) license may read. ``process`` is the gateway's own health
+#: card, which the Infrastructure > Gateway tab shows; nodes, deployments and sinks are Pro.
+LIVE_ONLY_TOPICS: tuple[str, ...] = ("models", "groups", "servers", "gpus", "process")
+
+
+def narrow_topics(topics: tuple[str, ...]) -> tuple[str, ...]:
+    """Drop the topics this license does not serve; unchanged on the full observability plan.
+
+    Narrowing (rather than a 403) keeps one client working on both plans: it asks for
+    what it wants and gets what the plan includes. May return an empty tuple, which
+    ``_slice_payload`` renders as metadata only.
+    """
+    from ..licensing.gate import obs_mode
+
+    if obs_mode() == "full":
+        return topics
+    return tuple(t for t in topics if t in LIVE_ONLY_TOPICS)
+
+
 def _strip_engine_blobs(deployments: Any) -> dict[str, Any]:
     """Ensure ``deployments.engines`` omits large ``model_stats`` blobs."""
     if not isinstance(deployments, dict):
@@ -125,7 +144,9 @@ def compute_patch(
 
     Returns an empty dict when nothing in the requested ``topics`` changed.
     """
-    active = parse_topics(topics)
+    # A tuple is an already-resolved topic set (the hub's): keep it as is, even when narrowing
+    # left it empty, which parse_topics would read as "all topics".
+    active = topics if isinstance(topics, tuple) else parse_topics(topics)
     patches: dict[str, Any] = {}
 
     for topic in active:
@@ -292,7 +313,7 @@ class LiveHub:
         topics: Iterable[str] | str | None = None,
     ) -> dict[str, Any]:
         """Return a topic-filtered snapshot for ``rev``, coalescing concurrent builds."""
-        topics_tuple = parse_topics(topics)
+        topics_tuple = narrow_topics(parse_topics(topics))
         _, sliced, _ = await self._get_full_and_slice(rev, overrides, topics_tuple)
         return sliced
 
@@ -325,7 +346,7 @@ class LiveHub:
         last_event_id: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Yield SSE frames (``retry``, ``snapshot``, ``patch``, and ``: ping``)."""
-        active_topics = parse_topics(topics)
+        active_topics = narrow_topics(parse_topics(topics))
         yield "retry: 2000\n: connected\n\n"
 
         rev = self._rev_fn()

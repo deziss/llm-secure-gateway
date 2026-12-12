@@ -40,7 +40,39 @@ except ImportError:  # pragma: no cover - packaging without the licensing module
     def _capability(name: str) -> bool:
         return True
 
+try:
+    from ...licensing.entitlements import gpu_host_limit as _gpu_host_limit
+except ImportError:  # pragma: no cover
+    def _gpu_host_limit(state=None):
+        return None
+
 logger = logging.getLogger(__name__)
+
+
+def _obs_mode() -> str:
+    """``full`` | ``live`` | ``off``; mirrors ``licensing.gate.obs_mode`` through ``_capability``
+    (the seam tests and the no-licensing fallback share).
+
+    Only ``full`` persists anything. ``live`` keeps the in-memory boards fresh (servers and the
+    first N GPU hosts; no nodes, traces, agent records, rollups or k8s) so routing still gets
+    poller data on every tier; ``off`` does not poll.
+    """
+    if _capability("observability"):
+        return "full"
+    if _capability("observability_live"):
+        return "live"
+    return "off"
+
+
+def allowed_gpu_hosts(rows: list[dict], limit: int | None) -> set[str]:
+    """Names of the GPU hosts the plan covers: the ``limit`` oldest (name breaks ties).
+
+    ``None`` means unlimited. Hosts outside this set are reported ``plan_limit`` and are neither
+    polled nor accepted by push ingest, so the host that works never flips after a downgrade.
+    """
+    ordered = sorted(rows, key=lambda r: (str(r.get("created_at") or ""), str(r.get("name"))))
+    names = [str(r["name"]) for r in ordered]
+    return set(names if limit is None else names[: max(0, limit)])
 
 MAX_CONCURRENCY = 8
 MAX_BACKOFF_S = 30.0
@@ -189,7 +221,8 @@ async def _read_config() -> tuple[list[dict], list[dict], dict[str, list[str]], 
         ]
         host_rows = [
             {"name": h.name, "url": h.url, "source": h.source, "enabled": bool(h.enabled),
-             "mode": getattr(h, "mode", "pull") or "pull"}
+             "mode": getattr(h, "mode", "pull") or "pull",
+             "created_at": getattr(h, "created_at", None)}
             for h in hosts
         ]
         node_rows = [
@@ -410,6 +443,18 @@ async def poll_once(
     _gpu_targets = hosts
     _overrides = overrides
 
+    mode = _obs_mode()
+    if mode != "full":
+        # Live-only plan: model servers and GPU hosts feed the in-memory boards and routing;
+        # node hosts are a full-plan feature, so they are not polled and none is kept.
+        want = want - {"node"}
+        node_rows = []
+    # GPU hosts beyond the plan's quota are not polled (reported "plan_limit" below).
+    over_hosts: set[str] = set()
+    host_limit = _gpu_host_limit()
+    if host_limit is not None:
+        over_hosts = {h["name"] for h in hosts} - allowed_gpu_hosts(hosts, host_limit)
+
     if isinstance(shared, dict):
         if shared != _shared:
             _revision += 1
@@ -458,6 +503,21 @@ async def poll_once(
                 )))
         if "gpu" in want:
             for h in hosts:
+                if h["name"] in over_hosts:
+                    _backoff.pop(f"gpu:{h['name']}", None)
+                    state = {
+                        "name": h["name"], "source": h["source"], "url": h["url"],
+                        "enabled": h["enabled"], "mode": h.get("mode", "pull"),
+                        "status": "plan_limit",
+                        "error": "GPU host limit for this plan reached",
+                        "gpus": [],
+                    }
+                    prev_state = _hosts.get(h["name"]) or {}
+                    # Rewrite only on change, so an idle over-limit host does not bump the
+                    # live revision (and push an SSE patch) on every tick.
+                    if {k: v for k, v in prev_state.items() if k != "fetched_at"} != state:
+                        _hosts[h["name"]] = {**state, "fetched_at": _iso()}
+                    continue
                 if h.get("mode", "pull") == "push":
                     continue
                 base = {"name": h["name"], "source": h["source"], "url": h["url"], "enabled": h["enabled"],
@@ -505,7 +565,7 @@ async def poll_once(
     gpu_mod.publish_deploy_flags(targets, list(_servers.values()))
     if "server" in want:
         record_poll_metrics()
-    if is_ldr and ("gpu" in want or "node" in want):
+    if is_ldr and mode == "full" and ("gpu" in want or "node" in want):
         from ..store import get_hardware_stats
 
         hw = get_hardware_stats()
@@ -626,6 +686,11 @@ async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
     (LiveStats.take/confirm/release), so a failed write — aborted transaction,
     unmigrated schema, DB down, container killed — is retried by the next
     flush instead of silently destroying that minute's telemetry.
+
+    Only the full observability plan persists. On a live-only plan the same
+    take/confirm cycle runs without the write, so the open minute buckets are
+    credited as stored and evicted once closed: memory stays bounded and
+    nothing reaches the database.
     """
     from ..store import get_live_stats
     from ...services.telemetry_rollup import flush_1m_batch
@@ -633,6 +698,10 @@ async def flush_telemetry_rollups(session: AsyncSession | None = None) -> int:
     stats = get_live_stats()
     rollups = stats.take_minute_rollups()
     if not rollups:
+        return 0
+
+    if _obs_mode() != "full":
+        stats.confirm_minute_rollups(rollups)
         return 0
 
     try:
@@ -660,6 +729,10 @@ async def flush_hardware_rollups(session: AsyncSession | None = None) -> int:
     hw = get_hardware_stats()
     gpu_rows, node_rows = hw.take_hw_rollups()
     if not gpu_rows and not node_rows:
+        return 0
+
+    if _obs_mode() != "full":  # live-only plan: take + confirm + discard, nothing is written
+        hw.confirm_hw_rollups(gpu_rows, node_rows)
         return 0
 
     async def _do(sess: AsyncSession) -> int:
@@ -968,10 +1041,14 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     GPU/node upserts merge weighted averages, so concurrent writers are safe),
     and watch shared Redis state for changes. Only the cluster leader
     publishes scraped target snapshots, evaluates alerts, and runs 1h/1d rollups.
+
+    On a live-only plan the flush_* calls below discard instead of writing (see their
+    docstrings), traces are not shared and the 1h/1d rollups do not run.
     """
     global _last_rollup, _last_rollup_flush_warn
     from .. import leader
 
+    persist = _obs_mode() == "full"
     try:
         await publish_replica()
     except asyncio.CancelledError:
@@ -979,7 +1056,8 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     except Exception as e:
         logger.debug("observability: replica publish skipped: %s", e)
     try:
-        await publish_traces()
+        if persist:  # traces are a full-plan page; the ring buffer itself is bounded
+            await publish_traces()
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -1044,7 +1122,7 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
     except Exception as e:
         logger.debug("observability: alert tick skipped: %s", e)
 
-    if _clock() - _last_rollup >= ROLLUP_INTERVAL_S:
+    if persist and _clock() - _last_rollup >= ROLLUP_INTERVAL_S:
         _last_rollup = _clock()
         try:
             from ...services.telemetry_rollup import run_rollup_once
@@ -1054,6 +1132,21 @@ async def _full_tail(client: httpx.AsyncClient, gpu_fast: bool) -> None:
             raise
         except Exception as e:
             logger.warning("observability: tiered rollup skipped: %s", e)
+
+
+async def _drain_idle_buffers() -> None:
+    """Observability off: nothing is polled or stored, but request counters still pile up in
+    memory. The flush_* calls discard (rather than write) when the mode is not ``full``, so
+    running them here keeps those buffers bounded."""
+    from ..agents import flush_agent_records
+
+    for flush in (flush_telemetry_rollups, flush_hardware_rollups, flush_agent_records):
+        try:
+            await flush()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("observability: idle buffer drain skipped: %s", e)
 
 
 async def poller_loop() -> None:
@@ -1073,7 +1166,10 @@ async def poller_loop() -> None:
         while True:
             # License gate, re-checked every tick so a key upgrade activates collection
             # (and a downgrade stops it) without a restart. The task itself keeps running.
-            if not _capability("observability"):
+            # "full" persists history; "live" (Community) polls the same targets for the
+            # in-memory boards and routing but writes nothing; "off" does not poll.
+            if _obs_mode() == "off":
+                await _drain_idle_buffers()
                 await asyncio.sleep(interval)
                 continue
             started = _clock()
@@ -1083,6 +1179,8 @@ async def poller_loop() -> None:
                 step = min(server_due, gpu_due) - _clock()
                 if step > 0:
                     await asyncio.sleep(step)
+                if _obs_mode() == "off":  # switched off mid-run: idle in the outer loop
+                    break
                 now = _clock()
                 do_server = now >= server_due - 0.01
                 do_gpu = fast_gpu and now >= gpu_due - 0.01 and (not do_server)

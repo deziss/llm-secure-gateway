@@ -8,7 +8,7 @@ import { Field, Textarea } from "@/components/ui/field";
 import { EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { StatusBadge } from "@/components/ui/status";
-import { atLeast, useUIContext } from "@/features/session/api";
+import { atLeast, obsMode, useUIContext } from "@/features/session/api";
 import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
 import { groupsQuery, obsLiveQuery } from "./api";
@@ -207,7 +207,8 @@ export function GatewayTab({ live }: { live: ObsPayload }) {
         </Panel>
       </div>
 
-      <TracemallocPanel process={p} isAdmin={isAdmin} />
+      {/* Toggling allocation tracing is a full-plan action; a live-only plan still sees its state. */}
+      <TracemallocPanel process={p} isAdmin={isAdmin && obsMode(ctx) === "full"} />
       <GroupOverrides isAdmin={isAdmin} />
     </div>
   );

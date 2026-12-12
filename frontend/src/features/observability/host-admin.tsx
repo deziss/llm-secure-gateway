@@ -90,12 +90,20 @@ function TokenRevealDialog({
   );
 }
 
+/** GPU host allowance on the current plan; `max: null` is unlimited. */
+export interface GpuHostQuota {
+  used: number;
+  max: number | null;
+}
+
 export function GpuHostAdmin({
   serverNames,
   readOnly = false,
+  quota,
 }: {
   serverNames: string[];
   readOnly?: boolean;
+  quota?: GpuHostQuota;
 }) {
   const q = useQueryClient();
   const confirm = useConfirm();
@@ -105,6 +113,10 @@ export function GpuHostAdmin({
   const [revealed, setRevealed] = useState<RevealedToken | null>(null);
   const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled">("all");
   const [modeFilter, setModeFilter] = useState<"all" | "pull" | "push">("all");
+  // The list is the live count (the UI context is cached for a minute); fall back to it while loading.
+  const used = hosts.data?.length ?? quota?.used ?? 0;
+  const limit = quota?.max ?? null;
+  const atLimit = limit !== null && used >= limit;
   const filtered = useMemo(
     () =>
       hosts.data?.filter(
@@ -235,21 +247,28 @@ export function GpuHostAdmin({
         title="GPU hosts"
         description="Machines that report GPU utilisation, memory and processes."
         actions={
-          !readOnly && (
-            <>
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setLinking(true)}
-                disabled={!serverNames.length || !hosts.data?.length}
-              >
-                Link a model server
-              </Button>
-              <Button size="sm" onClick={() => setEditing("new")}>
-                <Plus className="size-4" aria-hidden /> Add host
-              </Button>
-            </>
-          )
+          <>
+            {limit !== null && (
+              <span className="text-caption text-ink-muted" role="status">
+                {used} of {limit} GPU hosts{atLimit ? " · more need Pro" : ""}
+              </span>
+            )}
+            {!readOnly && (
+              <>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setLinking(true)}
+                  disabled={!serverNames.length || !hosts.data?.length}
+                >
+                  Link a model server
+                </Button>
+                <Button size="sm" onClick={() => setEditing("new")} disabled={atLimit}>
+                  <Plus className="size-4" aria-hidden /> Add host
+                </Button>
+              </>
+            )}
+          </>
         }
       />
       <DataTable<GpuHostRow>

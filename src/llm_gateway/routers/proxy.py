@@ -371,12 +371,13 @@ async def anthropic_messages_endpoint(
                 except Exception as e:
                     logger.warning("Failed to record spend: %s", e)
 
-        client = _get_client(backend.base_url)
+        client = _get_client(backend.base_url, backend)
         all_urls = _get_all_urls(backend)
+        from ..providers.runtime import rewrite_path as _rewrite_path
 
         last_err = None
         for u in all_urls:
-            dest_url = clean_target_url(u, target_path)
+            dest_url = clean_target_url(u, _rewrite_path(backend, target_path))
             record_routed_url(dest_url, request=request, api_key_hash=api_key_hash,
                               owner_id=owner_id, model=model)
             try:
@@ -633,7 +634,7 @@ async def audio_speech_endpoint(
         owner_id=owner_id if not is_admin_ui else None,
         messages=body.get("messages", []) if isinstance(body, dict) else None,
     )
-    client = _get_client(backend.base_url)
+    client = _get_client(backend.base_url, backend)
     headers = await build_backend_auth_headers(request, backend, session, owner_id, backend.name)
     headers["Content-Type"] = "application/json"
 
@@ -796,7 +797,21 @@ async def _proxy_request_core(
             raise HTTPException(status_code=400,
                                 detail=f"Semantic prompt validation: {verdict.get('reason', 'blocked')}")
 
+    # vLLM prefix-cache isolation salt, computed before routing so prefix_aware
+    # affinity keys are partitioned exactly like vLLM's cache (only when on).
+    from ..services import cache_service
+    _key_hash = getattr(getattr(request.state, "user", None), "key_hash", None)
+    _key_hash = _key_hash if isinstance(_key_hash, str) else None
+    _vllm_salt = None
+    if (isinstance(body, dict) and "cache_salt" not in body
+            and str(await config_service.get_setting(session, "VLLM_CACHE_SALT", "false")).lower() == "true"):
+        _vllm_salt = cache_service.upstream_salt(owner_id, _key_hash,
+                                                 await cache_service.scope_setting(session, config_service))
+
     # Resolve backend
+    from ..routing import decision as route_decision
+    from ..routing.prefix_aware import AffinityRequest, session_from_headers
+    route_decision.begin()
     backend = await get_target_backend(
         model,
         config_service,
@@ -804,6 +819,11 @@ async def _proxy_request_core(
         provider,
         owner_id=owner_id if not is_admin_ui else None,
         messages=body.get("messages", []) if isinstance(body, dict) else None,
+        body=body if isinstance(body, dict) else None,
+        affinity=AffinityRequest(
+            salt=(body.get("cache_salt") if isinstance(body, dict) else None) or _vllm_salt,
+            session_id=session_from_headers(request.headers),
+            tenant=str(owner_id or "")),
     )
 
     if not is_admin_ui:
@@ -825,20 +845,12 @@ async def _proxy_request_core(
     # Cache lookup (exact + semantic). Only after the caller is allowed this
     # model and endpoint, and scoped to the caller's project, so one project
     # never reads another's answers.
-    from ..services import cache_service
-    _key_hash = getattr(getattr(request.state, "user", None), "key_hash", None)
-    _key_hash = _key_hash if isinstance(_key_hash, str) else None
     cache_lookup = await cache_service.lookup(
         body, model, owner_id, session, config_service,
         key_hash=_key_hash, namespace=cache_service.namespace_from(request.headers))
     # vLLM prefix-cache isolation: blocks are reused only within one cache partition.
-    if (isinstance(body, dict) and "cache_salt" not in body
-            and backend_type_name(backend) == "vllm"
-            and str(await config_service.get_setting(session, "VLLM_CACHE_SALT", "false")).lower() == "true"):
-        _salt = cache_service.upstream_salt(owner_id, _key_hash,
-                                            await cache_service.scope_setting(session, config_service))
-        if _salt:
-            body = {**body, "cache_salt": _salt}
+    if _vllm_salt and isinstance(body, dict) and backend_type_name(backend) == "vllm":
+        body = {**body, "cache_salt": _vllm_salt}
     if cache_lookup.hit is not None:
         await release_rate_limit_concurrency(request)
         return JSONResponse(content=cache_lookup.hit, headers=cache_lookup.headers)
@@ -983,6 +995,7 @@ async def _proxy_request_core(
                                  run_ctx=run_ctx, capture_body=body if isinstance(body, dict) else None)
 
         _replayed = False  # set when a recovery hook re-sent a different body
+        _empty_replayed = False  # empty-reply replay used a fresh cache_salt: do not learn affinity
         try:
             _primary_backend = backend
             r, used_url, backend, client = await try_with_cross_provider_fallback(
@@ -991,7 +1004,7 @@ async def _proxy_request_core(
             )
             if backend is not _primary_backend:
                 # A chain target answered: replays below must carry its key, not the primary's.
-                headers = await with_backend_auth(headers, backend, session, owner_id, backend.name)
+                headers = await with_backend_auth(headers, backend, session, owner_id, backend_type_name(backend))
             # Upstream answered "too big"? Compress and replay once, here, before
             # the rejection reaches the client. The hook only ever buffers the
             # small error envelope of a 400/413/422 and hands back a streamable
@@ -1029,11 +1042,15 @@ async def _proxy_request_core(
                     backend=backend, headers=headers,
                 )
                 if empty_retry is not None:
+                    _empty_replayed = True
                     r, used_url, client = empty_retry.response, empty_retry.used_url, empty_retry.client
                     recovery_headers.update(empty_retry.headers)
                     if empty_retry.recovered:
                         span.set_attribute("response.empty_retry", empty_retry.headers.get(
                             empty_reply_recovery.RESPONSE_HEADER, "1"))
+            # prefix_aware: remember which backend (fallback-aware) now holds this prefix.
+            if r.status_code < 400 and not (_replayed or body_compressed or _empty_replayed):
+                route_decision.learn(backend.name)
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)
@@ -1105,6 +1122,9 @@ async def _proxy_request_core(
             from ..proxy_helpers import output_guardrail_kwargs, output_pii_kwargs
             response_headers = passthrough_response_headers(r.headers)
             response_headers.update(recovery_headers)
+            _route_reason = route_decision.header_value(admin_ui=is_admin_ui)
+            if _route_reason:
+                response_headers[route_decision.ROUTE_REASON_HEADER] = _route_reason
             _gen = stream_with_telemetry(
                 r, start_time, used_url, served_model, path, owner_id, span, client,
                 normalize_thinking=_norm_thinking, strip_thinking=_strip_thinking,

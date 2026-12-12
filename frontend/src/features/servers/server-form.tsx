@@ -1,4 +1,6 @@
-import { type FormEvent, useState } from "react";
+import { queryOptions, useQuery } from "@tanstack/react-query";
+import { Plus, Trash2 } from "lucide-react";
+import { type FormEvent, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Checkbox, Field, Select, Textarea } from "@/components/ui/field";
@@ -7,16 +9,34 @@ import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
 import { enc, type ModelServer, serversKeys } from "./api";
 import {
+  AUTH_STYLE_LABELS,
+  applyProvider,
+  type DeploymentRow,
   EMPTY_FORM,
   formFromServer,
+  groupProviders,
+  type ProviderCatalog,
+  type ProviderField,
+  type ProviderSpec,
+  renderProviderUrl,
   SERVER_TYPE_GROUPS,
   type ServerFormErrors,
   type ServerFormValues,
+  type ServerProviderFields,
+  storedSecretNames,
   TRANSLATION_OPTIONS,
   toCreatePayload,
   toUpdatePayload,
+  usesApiKey,
   validateServerForm,
+  visibleProviderFields,
 } from "./logic";
+
+const providersQuery = queryOptions({
+  queryKey: ["servers", "providers"] as const,
+  queryFn: () => api<ProviderCatalog>("/admin/servers/providers"),
+  staleTime: 3_600_000,
+});
 
 /**
  * Add or edit a model server. `server` set = edit (name is fixed; backend type
@@ -36,17 +56,39 @@ export function ServerFormDialog({
     server ? formFromServer(server) : EMPTY_FORM,
   );
   const [errors, setErrors] = useState<ServerFormErrors>({});
+  const [search, setSearch] = useState("");
+  const catalog = useQuery(providersQuery);
+  const spec = catalog.data?.providers.find((p) => p.id === values.providerId);
+  const groups = useMemo(() => groupProviders(catalog.data, search), [catalog.data, search]);
+  const authStyle = values.authStyle || spec?.auth_style || "bearer";
+  const storedSecrets = storedSecretNames(
+    server as (ModelServer & ServerProviderFields) | undefined,
+  );
 
   const set = <K extends keyof ServerFormValues>(k: K, v: ServerFormValues[K]) =>
     setValues((prev) => ({ ...prev, [k]: v }));
+  const setConfig = (name: string, v: string) =>
+    setValues((prev) => ({ ...prev, providerConfig: { ...prev.providerConfig, [name]: v } }));
+  const setSecret = (name: string, v: string) =>
+    setValues((prev) => ({ ...prev, providerSecrets: { ...prev.providerSecrets, [name]: v } }));
+  const pickProvider = (id: string) =>
+    setValues((prev) =>
+      applyProvider(
+        prev,
+        catalog.data?.providers.find((p) => p.id === id),
+      ),
+    );
 
   const save = useApiMutation(
     () =>
       mode === "create"
-        ? api<ModelServer>("/admin/servers", { method: "POST", body: toCreatePayload(values) })
+        ? api<ModelServer>("/admin/servers", {
+            method: "POST",
+            body: toCreatePayload(values, spec),
+          })
         : api<ModelServer>(`/admin/servers/${enc(values.name)}`, {
             method: "PATCH",
-            body: toUpdatePayload(values),
+            body: toUpdatePayload(values, spec),
           }),
     {
       success:
@@ -60,7 +102,7 @@ export function ServerFormDialog({
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    const found = validateServerForm(values, mode);
+    const found = validateServerForm(values, mode, spec);
     setErrors(found);
     if (Object.keys(found).length === 0) save.mutate(undefined);
   };
@@ -86,6 +128,15 @@ export function ServerFormDialog({
       }
     >
       <form id="server-form" onSubmit={submit} noValidate className="grid gap-4">
+        <ProviderPicker
+          catalog={catalog.data}
+          loading={catalog.isLoading}
+          groups={groups}
+          search={search}
+          onSearch={setSearch}
+          value={values.providerId}
+          onChange={pickProvider}
+        />
         <div className={mode === "edit" ? "grid gap-4 sm:grid-cols-2" : "grid gap-4"}>
           {mode === "create" ? (
             <Field
@@ -106,11 +157,12 @@ export function ServerFormDialog({
           ) : (
             <Field label="Name">{(p) => <Input {...p} value={values.name} disabled />}</Field>
           )}
-          <Field label="Type">
+          <Field label="Type" hint={spec ? `Set by the ${spec.label} preset.` : undefined}>
             {(p) => (
               <Select
                 {...p}
                 value={values.backendType}
+                disabled={!!spec}
                 onChange={(e) => set("backendType", e.target.value)}
               >
                 {SERVER_TYPE_GROUPS.map((g) => (
@@ -127,10 +179,28 @@ export function ServerFormDialog({
           </Field>
         </div>
 
+        {spec && (
+          <ProviderFields
+            spec={spec}
+            values={values}
+            authStyle={authStyle}
+            errors={errors.fields}
+            storedSecrets={storedSecrets}
+            onAuthStyle={(v) => set("authStyle", v)}
+            onConfig={setConfig}
+            onSecret={setSecret}
+            onDeployments={(rows) => set("deployments", rows)}
+          />
+        )}
+
         <Field
           label="Base URL"
           error={errors.baseUrl}
-          hint="http:// is added when missing. Trailing slashes are removed."
+          hint={
+            spec
+              ? "Leave blank to use the preset's URL. Set it for a proxy or private endpoint."
+              : "http:// is added when missing. Trailing slashes are removed."
+          }
         >
           {(p) => (
             <Input
@@ -138,32 +208,38 @@ export function ServerFormDialog({
               className="readout"
               value={values.baseUrl}
               onChange={(e) => set("baseUrl", e.target.value)}
-              placeholder="http://gpu-01:8000"
+              placeholder={
+                spec
+                  ? renderProviderUrl(spec, values.providerConfig) || spec.base_url
+                  : "http://gpu-01:8000"
+              }
               inputMode="url"
               autoComplete="off"
             />
           )}
         </Field>
 
-        <Field
-          label="API key"
-          hint={
-            mode === "edit" && server?.api_key
-              ? `Stored as ${server.api_key}. Leave blank to keep it.`
-              : "Optional. Stored encrypted."
-          }
-        >
-          {(p) => (
-            <Input
-              {...p}
-              type="password"
-              value={values.apiKey}
-              onChange={(e) => set("apiKey", e.target.value)}
-              autoComplete="new-password"
-              placeholder={mode === "edit" ? "Unchanged" : ""}
-            />
-          )}
-        </Field>
+        {(!spec || usesApiKey(authStyle)) && (
+          <Field
+            label="API key"
+            hint={
+              mode === "edit" && server?.api_key
+                ? `Stored as ${server.api_key}. Leave blank to keep it.`
+                : "Optional. Stored encrypted."
+            }
+          >
+            {(p) => (
+              <Input
+                {...p}
+                type="password"
+                value={values.apiKey}
+                onChange={(e) => set("apiKey", e.target.value)}
+                autoComplete="new-password"
+                placeholder={mode === "edit" ? "Unchanged" : ""}
+              />
+            )}
+          </Field>
+        )}
 
         <details
           className="rounded-control border border-hairline px-4 py-3"
@@ -248,5 +324,245 @@ export function ServerFormDialog({
         )}
       </form>
     </Dialog>
+  );
+}
+
+/** Searchable, grouped preset picker. "None" keeps the classic engine form. */
+function ProviderPicker({
+  catalog,
+  loading,
+  groups,
+  search,
+  onSearch,
+  value,
+  onChange,
+}: {
+  catalog?: ProviderCatalog;
+  loading: boolean;
+  groups: { label: string; providers: ProviderSpec[] }[];
+  search: string;
+  onSearch: (v: string) => void;
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  const count = groups.reduce((n, g) => n + g.providers.length, 0);
+  return (
+    <div className="grid gap-4 sm:grid-cols-2">
+      <Field
+        label="Find a provider"
+        hint={
+          catalog
+            ? `${count} of ${catalog.providers.length} presets match.`
+            : loading
+              ? "Loading the provider catalog..."
+              : "Provider catalog unavailable."
+        }
+      >
+        {(p) => (
+          <Input
+            {...p}
+            type="search"
+            value={search}
+            onChange={(e) => onSearch(e.target.value)}
+            placeholder="Mistral, Bedrock, OpenRouter..."
+            autoComplete="off"
+          />
+        )}
+      </Field>
+      <Field label="Provider preset">
+        {(p) => (
+          <Select {...p} value={value} onChange={(e) => onChange(e.target.value)}>
+            <option value="">None (self-hosted or custom server)</option>
+            {groups.map((g) => (
+              <optgroup key={g.label} label={g.label}>
+                {g.providers.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.label}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </Select>
+        )}
+      </Field>
+    </div>
+  );
+}
+
+/** Fields of the chosen preset, driven by its spec. */
+function ProviderFields({
+  spec,
+  values,
+  authStyle,
+  errors,
+  storedSecrets,
+  onAuthStyle,
+  onConfig,
+  onSecret,
+  onDeployments,
+}: {
+  spec: ProviderSpec;
+  values: ServerFormValues;
+  authStyle: string;
+  errors?: Record<string, string>;
+  storedSecrets: string[];
+  onAuthStyle: (v: string) => void;
+  onConfig: (name: string, v: string) => void;
+  onSecret: (name: string, v: string) => void;
+  onDeployments: (rows: DeploymentRow[]) => void;
+}) {
+  const fields = visibleProviderFields(spec, authStyle, values.providerConfig);
+  return (
+    <fieldset className="grid gap-4 rounded-control border border-hairline px-4 py-3">
+      <legend className="px-1 text-caption font-medium text-ink-muted">
+        {spec.label}
+        {spec.docs_url && (
+          <>
+            {" "}
+            <a className="underline" href={spec.docs_url} target="_blank" rel="noreferrer">
+              docs
+            </a>
+          </>
+        )}
+      </legend>
+      {spec.notes && <p className="text-caption text-ink-faint">{spec.notes}</p>}
+      {spec.auth_styles.length > 1 && (
+        <Field label="Authentication">
+          {(p) => (
+            <Select {...p} value={authStyle} onChange={(e) => onAuthStyle(e.target.value)}>
+              {spec.auth_styles.map((s) => (
+                <option key={s} value={s}>
+                  {AUTH_STYLE_LABELS[s] ?? s}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+      )}
+      {fields.map((f) =>
+        f.kind === "json-map" ? (
+          <DeploymentMapEditor
+            key={f.name}
+            field={f}
+            rows={values.deployments}
+            onChange={onDeployments}
+          />
+        ) : (
+          <SpecField
+            key={f.name}
+            field={f}
+            error={errors?.[f.name]}
+            stored={storedSecrets.includes(f.name)}
+            value={
+              f.target === "secret"
+                ? (values.providerSecrets[f.name] ?? "")
+                : (values.providerConfig[f.name] ?? "")
+            }
+            onChange={(v) => (f.target === "secret" ? onSecret(f.name, v) : onConfig(f.name, v))}
+          />
+        ),
+      )}
+    </fieldset>
+  );
+}
+
+function SpecField({
+  field: f,
+  value,
+  error,
+  stored,
+  onChange,
+}: {
+  field: ProviderField;
+  value: string;
+  error?: string;
+  stored: boolean;
+  onChange: (v: string) => void;
+}) {
+  const hint =
+    f.target === "secret" && stored
+      ? `${f.help ? `${f.help} ` : ""}Stored encrypted. Leave blank to keep it.`
+      : f.help || undefined;
+  return (
+    <Field label={f.required ? `${f.label} *` : f.label} hint={hint} error={error}>
+      {(p) =>
+        f.kind === "select" ? (
+          <Select {...p} value={value || f.default} onChange={(e) => onChange(e.target.value)}>
+            {f.options.map((o) => (
+              <option key={o} value={o}>
+                {o}
+              </option>
+            ))}
+          </Select>
+        ) : f.kind === "textarea" ? (
+          <Textarea
+            {...p}
+            className="readout"
+            rows={6}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder={stored ? "Unchanged" : '{"type": "service_account", ...}'}
+            spellCheck={false}
+          />
+        ) : (
+          <Input
+            {...p}
+            type={f.kind === "password" ? "password" : "text"}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder={stored ? "Unchanged" : f.placeholder || f.default}
+            autoComplete={f.kind === "password" ? "new-password" : "off"}
+          />
+        )
+      }
+    </Field>
+  );
+}
+
+/** Model name -> deployment name rows (Azure OpenAI deployment mode). */
+function DeploymentMapEditor({
+  field,
+  rows,
+  onChange,
+}: {
+  field: ProviderField;
+  rows: DeploymentRow[];
+  onChange: (rows: DeploymentRow[]) => void;
+}) {
+  const update = (i: number, patch: Partial<DeploymentRow>) =>
+    onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  return (
+    <div className="grid gap-2">
+      <span className="text-caption font-medium">{field.label}</span>
+      {field.help && <p className="text-caption text-ink-faint">{field.help}</p>}
+      {rows.map((r, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: rows have no stable id while being typed
+        <div key={i} className="flex gap-2">
+          <Input
+            aria-label={`Model ${i + 1}`}
+            value={r.model}
+            onChange={(e) => update(i, { model: e.target.value })}
+            placeholder="gpt-4o"
+          />
+          <Input
+            aria-label={`Deployment ${i + 1}`}
+            value={r.deployment}
+            onChange={(e) => update(i, { deployment: e.target.value })}
+            placeholder="prod-gpt-4o"
+          />
+          <Button
+            aria-label={`Remove mapping ${i + 1}`}
+            onClick={() => onChange(rows.filter((_, j) => j !== i))}
+          >
+            <Trash2 className="size-4" />
+          </Button>
+        </div>
+      ))}
+      <div>
+        <Button onClick={() => onChange([...rows, { model: "", deployment: "" }])}>
+          <Plus className="size-4" /> Add mapping
+        </Button>
+      </div>
+    </div>
   );
 }

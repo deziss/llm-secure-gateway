@@ -3,7 +3,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
-import { Field } from "@/components/ui/field";
+import { Field, Select } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Segmented } from "@/components/ui/segmented";
@@ -44,9 +44,160 @@ const ROUTING = [
   },
 ] as const;
 
+const STRATEGIES = [
+  {
+    value: "",
+    label: "Default",
+    hint: "First server that lists the model, or least busy when predictive load balancing is on.",
+  },
+  {
+    value: "least_busy",
+    label: "Least busy",
+    hint: "Fewest requests in flight, adjusted by weight and latency.",
+  },
+  {
+    value: "weighted_random",
+    label: "Weighted random",
+    hint: "Random pick, weighted by server weight and recent latency.",
+  },
+  {
+    value: "gpu_aware",
+    label: "GPU aware",
+    hint: "Scores KV cache, queue depth, free GPU memory and latency from live metrics.",
+  },
+  {
+    value: "cost_aware",
+    label: "Cost aware",
+    hint: "Cheapest healthy server for the model, with a latency and queue tiebreak.",
+  },
+  {
+    value: "prefix_aware",
+    label: "Prefix-cache aware",
+    hint: "Keeps each conversation on the vLLM or SGLang replica that already holds its prompt cache, and moves it when that replica is overloaded.",
+  },
+] as const;
+
+function strategyOf(stored: string | undefined): string {
+  const v = (stored ?? "").trim().toLowerCase().replace(/-/g, "_");
+  if (v === "queue_aware") return "least_busy";
+  if (v === "random") return "weighted_random";
+  if (v === "infra_aware") return "gpu_aware";
+  return STRATEGIES.some((s) => s.value === v) ? v : "";
+}
+
+function AffinityNumber({
+  settingKey,
+  values,
+  label,
+  hint,
+  fallback,
+  min,
+  max,
+}: {
+  settingKey: string;
+  values: SettingValues;
+  label: string;
+  hint: string;
+  fallback: string;
+  min: number;
+  max: number;
+}) {
+  const save = useSaveSetting();
+  const stored = values.get(settingKey) ?? fallback;
+  const [draft, setDraft] = useState(stored);
+  const [error, setError] = useState<string | null>(null);
+  const commit = () => {
+    const n = Number(draft);
+    if (draft.trim() === "" || !Number.isFinite(n) || n < min || n > max) {
+      setError(`Enter a number from ${min} to ${max}.`);
+      return;
+    }
+    setError(null);
+    if (String(n) !== stored) save.mutate({ key: settingKey, value: String(n) });
+  };
+  return (
+    <Field label={label} hint={hint} error={error ?? undefined}>
+      {(p) => (
+        <Input
+          {...p}
+          type="number"
+          min={min}
+          max={max}
+          className="readout max-w-32"
+          value={draft}
+          disabled={save.isPending}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => e.key === "Enter" && commit()}
+        />
+      )}
+    </Field>
+  );
+}
+
+function RoutingStrategy({ values }: { values: SettingValues }) {
+  const save = useSaveSetting("Routing strategy saved");
+  const strategy = strategyOf(values.get("ROUTING_STRATEGY"));
+  const hint = STRATEGIES.find((s) => s.value === strategy)?.hint ?? "";
+  return (
+    <div className="grid gap-4">
+      <Field label="Routing strategy" hint={hint}>
+        {(p) => (
+          <Select
+            {...p}
+            value={strategy || "default"}
+            disabled={save.isPending}
+            onChange={(e) => {
+              const v = e.target.value === "default" ? "" : e.target.value;
+              if (v !== strategy) save.mutate({ key: "ROUTING_STRATEGY", value: v });
+            }}
+          >
+            {STRATEGIES.map((s) => (
+              <option key={s.value || "default"} value={s.value || "default"}>
+                {s.label}
+              </option>
+            ))}
+          </Select>
+        )}
+      </Field>
+      {strategy === "prefix_aware" && (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <AffinityNumber
+            settingKey="PREFIX_AFFINITY_TTL_S"
+            values={values}
+            label="Affinity memory, seconds"
+            hint="How long a conversation stays pinned after its last request. 10 to 86400."
+            fallback="600"
+            min={10}
+            max={86400}
+          />
+          <AffinityNumber
+            settingKey="PREFIX_AFFINITY_MAX_KV_PCT"
+            values={values}
+            label="Move when KV cache reaches, %"
+            hint="Above this, or with a queue over twice the quietest replica's, the request goes to the next replica."
+            fallback="90"
+            min={1}
+            max={100}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function RoutingTab({ values }: { values: SettingValues }) {
   return (
     <div className="grid gap-4">
+      <Panel>
+        <PanelHeader
+          title="Routing strategy"
+          description="How the gateway picks a server when several serve the same model."
+        />
+        <div className="p-4">
+          <RoutingStrategy values={values} />
+        </div>
+      </Panel>
       <Panel>
         <PanelHeader
           title="Discovery and routing"

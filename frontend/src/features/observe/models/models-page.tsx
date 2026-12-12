@@ -11,11 +11,12 @@ import { modelRows } from "@/features/dashboard/fleet";
 import { historyQuery } from "@/features/observability/api";
 import { fmtFixed } from "@/features/observability/fmt";
 import { LockedPanel } from "@/features/observability/locked";
+import { effectiveRange, ProRangePicker } from "@/features/observability/pro-gate";
 import { type SortColumn, SortTable } from "@/features/observability/sort-table";
 import { GroupsTab } from "@/features/observability/tab-hardware";
 import type { LiveModel } from "@/features/observability/types";
 import { LiveStatusBadge, useLiveTopic } from "@/features/observe/live/use-live-topic";
-import { hasCap, useUIContext } from "@/features/session/api";
+import { obsMode, useUIContext } from "@/features/session/api";
 import { fmtNumber } from "@/lib/format";
 
 const route = getRouteApi("/_admin/observe/models/");
@@ -45,11 +46,19 @@ const num = (v: number | null | undefined, digits = 0) =>
 
 export function ModelsPage() {
   const ctx = useUIContext();
-  const enabled = hasCap(ctx, "observability");
-  const { view, range } = route.useSearch();
+  const mode = obsMode(ctx);
+  const enabled = mode !== "off";
+  const { view, range: requestedRange } = route.useSearch();
+  // A live-only plan reads the in-memory 1s window; any other range in the URL falls back to it.
+  const range = effectiveRange(mode, requestedRange);
   const navigate = route.useNavigate();
 
-  const live = useLiveTopic(["models", "servers", "groups", "deployments"], { enabled });
+  const live = useLiveTopic(
+    mode === "full"
+      ? ["models", "servers", "groups", "deployments"]
+      : ["models", "servers", "groups"],
+    { enabled },
+  );
   const hist = useQuery({
     ...historyQuery(range),
     enabled,
@@ -415,7 +424,13 @@ export function ModelsPage() {
             {data?.instance && <Badge>instance {data.instance}</Badge>}
             {data && data.replicas.length > 1 && <Badge>{data.replicas.length} replicas</Badge>}
             <LiveStatusBadge ageSeconds={live.ageSeconds} mode={live.mode} />
-            <Segmented label="Time range" value={range} options={RANGES} onChange={setRange} />
+            <ProRangePicker
+              label="Time range"
+              value={range}
+              options={RANGES}
+              mode={mode}
+              onChange={setRange}
+            />
           </>
         }
       />

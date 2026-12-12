@@ -228,6 +228,17 @@ async def lifespan(app: FastAPI):
             if t is not None:
                 t.cancel()
         await flush_all_buffers()
+        # Batched audit writer: persist what is still queued before exit.
+        try:
+            from .audit import get_audit_logger
+            await asyncio.wait_for(get_audit_logger().flush(), timeout=5)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("audit shutdown flush skipped: %s", exc)
+        try:
+            from .mcp.client import close_upstream_client
+            await close_upstream_client()
+        except Exception as exc:
+            logging.getLogger(__name__).debug("MCP upstream client close error: %s", exc)
         if lic_task is not None:
             lic_task.cancel()
         try:
@@ -259,6 +270,11 @@ app.add_middleware(LoginRateLimitMiddleware)
 app.add_middleware(BackpressureMiddleware)
 app.add_middleware(PolicyMiddleware)
 app.add_middleware(AuthMiddleware)
+# Outside AuthMiddleware so a browser MCP client's preflight and its 401
+# (WWW-Authenticate) carry CORS headers. Only /mcp, /.well-known/* and the
+# token/revoke endpoints, only for origins in MCP_CORS_ORIGINS (empty = none).
+from .middleware import McpCorsMiddleware  # noqa: E402
+app.add_middleware(McpCorsMiddleware)
 # added last => outermost: oversized bodies are answered here before auth, policy
 # or the proxy touch them (RequestBodyLimitMiddleware docstring explains why the
 # gateway, not nginx, owns this answer).
@@ -347,6 +363,30 @@ app.include_router(spend_router)
 _alert_center_gate = [Depends(_require_gate("alert_center"))]
 app.include_router(alerts_router, dependencies=_alert_center_gate)
 app.include_router(notifications_router, dependencies=_alert_center_gate)
+# OIDC single sign-on (capability "sso"): browser flow + admin provider API.
+from .auth.sso.router import public_router as sso_public_router, admin_router as sso_admin_router  # noqa: E402
+app.include_router(sso_public_router)
+app.include_router(sso_admin_router)
+# MCP gateway: admin API plus the /mcp endpoints. Must precede the proxy
+# catch-all below, which would otherwise swallow POST /mcp.
+from .routers.mcp_admin import router as mcp_admin_router, permissions_router as mcp_permissions_router  # noqa: E402
+from .mcp.proxy import router as mcp_proxy_router  # noqa: E402
+app.include_router(mcp_admin_router)
+app.include_router(mcp_permissions_router)
+app.include_router(mcp_proxy_router)
+# MCP OAuth (M3): discovery, /oauth/*, the consent API and its admin pages.
+# Importing oauth_server also installs the /mcp access-token validator.
+from .mcp.oauth_server import router as mcp_oauth_router, consent_router as mcp_consent_router  # noqa: E402
+from .routers.mcp_oauth_admin import (  # noqa: E402
+    clients_router as mcp_clients_router,
+    grants_router as mcp_grants_router,
+    me_router as mcp_me_router,
+)
+app.include_router(mcp_oauth_router)
+app.include_router(mcp_consent_router)
+app.include_router(mcp_clients_router)
+app.include_router(mcp_grants_router)
+app.include_router(mcp_me_router)
 
 app.mount("/static", StaticFiles(directory=str(pathlib.Path(__file__).resolve().parent / "static")), name="static")
 
@@ -379,20 +419,22 @@ async def favicon_ico() -> Response:
 # so a missing optional package never stops the gateway from booting.
 # Prometheus pull scraping is intentionally NEVER license-gated: /metrics above,
 # plus the gateway-metrics card in the integrations UI (see observability/api.py).
-from .licensing.gate import require_gate as _require_gate_obs  # noqa: E402
+from .licensing.gate import require_any_gate as _require_any_gate_obs  # noqa: E402
 from .observability.export.prometheus import router as metrics_router  # noqa: E402
 
 app.include_router(metrics_router)
 try:
     from .observability.api import router as observability_router
+    # Community gets the live-only subset (observability_live); the Pro-only routes carry their
+    # own Depends(require_gate("observability")) in observability/api.py.
     app.include_router(
         observability_router,
-        dependencies=[Depends(_require_gate_obs("observability"))],
+        dependencies=[Depends(_require_any_gate_obs("observability", "observability_live"))],
     )
     from .observability.ingest import router as ingest_router
     app.include_router(
         ingest_router,
-        dependencies=[Depends(_require_gate_obs("observability"))],
+        dependencies=[Depends(_require_any_gate_obs("observability", "observability_live"))],
     )
 except ImportError as exc:
     logging.getLogger(__name__).warning("observability admin API unavailable: %s", exc)

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 
 import httpx
@@ -28,7 +29,74 @@ def _masked(backend: LLMBackend) -> LLMBackend:
     """
     if backend is None:
         return backend
-    return backend.model_copy(update={"api_key": mask_secret(backend.api_key)})
+    return backend.model_copy(update={
+        "api_key": mask_secret(backend.api_key),
+        "provider_secrets": _mask_provider_secrets(getattr(backend, "provider_secrets", None)),
+    })
+
+
+_SECRET_MASK = "********"
+
+
+def _mask_provider_secrets(raw) -> Optional[str]:
+    """provider_secrets as returned by the API: the key names, every value masked."""
+    from ..providers.auth import parse_secrets
+
+    names = sorted(parse_secrets(raw))
+    return json.dumps({k: _SECRET_MASK for k in names}) if names else None
+
+
+def _merge_provider_secrets(existing_raw, incoming) -> Optional[str]:
+    """Apply an update to the stored secrets: masked values keep the stored one,
+    empty values delete it, anything else replaces it."""
+    from ..providers.auth import parse_secrets
+
+    current = parse_secrets(existing_raw)
+    if isinstance(incoming, str):
+        try:
+            incoming = json.loads(incoming) if incoming.strip() else {}
+        except ValueError:
+            raise HTTPException(status_code=422, detail="provider_secrets must be a JSON object")
+    if not isinstance(incoming, dict):
+        raise HTTPException(status_code=422, detail="provider_secrets must be a JSON object")
+    for k, v in incoming.items():
+        if v is None or (isinstance(v, str) and not v.strip()):
+            current.pop(k, None)
+        elif isinstance(v, str) and (v == _SECRET_MASK or is_masked(v)):
+            continue
+        else:
+            current[k] = v if isinstance(v, str) else json.dumps(v)
+    return json.dumps(current) if current else None
+
+
+def _apply_provider(spec, config: dict, secrets_raw: Optional[str], base_url: Optional[str]):
+    """Validate provider settings against ``spec``; move secret fields out of config.
+
+    Returns (config, secrets_raw, base_url). ``base_url`` is rendered from the
+    spec template when blank.
+    """
+    from ..providers.auth import parse_secrets
+    from ..providers.catalog import AUTH_STYLES
+
+    config = dict(config or {})
+    secrets = parse_secrets(secrets_raw)
+    for f in spec.fields:
+        if f.target == "secret" and f.name in config:
+            val = config.pop(f.name)
+            if val:
+                secrets[f.name] = val
+    style = config.get("auth_style")
+    if style is not None and (style not in AUTH_STYLES or style not in spec.all_auth_styles()):
+        raise HTTPException(status_code=422, detail=f"auth_style must be one of {list(spec.all_auth_styles())}")
+    deps = config.get("deployments")
+    if deps is not None and not (isinstance(deps, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in deps.items())):
+        raise HTTPException(status_code=422, detail="deployments must map model names to deployment names")
+    if not (base_url or "").strip():
+        try:
+            base_url = spec.render_base_url(config)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    return config, (json.dumps(secrets) if secrets else None), base_url
 
 router = APIRouter(prefix="/admin/backends", tags=["admin-backends"])
 
@@ -45,6 +113,10 @@ class BackendUpdate(BaseModel):
     # Sent by the edit form all along but silently dropped until these were declared.
     translation_mode: Optional[str] = None
     normalize_thinking: Optional[bool] = None
+    # Provider catalog (2.7.0). provider_secrets is an object; masked values keep the stored ones.
+    provider_id: Optional[str] = None
+    provider_config: Optional[dict] = None
+    provider_secrets: Optional[dict] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -81,6 +153,19 @@ async def register_backend(
         backend_count = count_res.scalar() or 0
         check_backend_quota(backend_count)
 
+        # Provider catalog preset: validate, render the base URL, keep secrets out of config.
+        if backend.provider_id:
+            from ..providers.catalog import get_spec
+            spec = get_spec(backend.provider_id)
+            if spec is None:
+                raise HTTPException(status_code=422, detail=f"Unknown provider_id '{backend.provider_id}'")
+            backend.provider_id = spec.id
+            backend.backend_type = BackendType(spec.backend_type)
+            backend.provider_config, backend.provider_secrets, backend.base_url = _apply_provider(
+                spec, backend.provider_config or {}, backend.provider_secrets, backend.base_url)
+        else:
+            backend.provider_id = None
+
         # Sanitize inputs
         backend.name = backend.name.strip()
         backend.base_url = backend.base_url.strip().rstrip("/")
@@ -106,10 +191,15 @@ async def register_backend(
         if not new_backend.models:
             try:
                 from ..services.federation_service import fetch_models_from_backend
-                async with httpx.AsyncClient() as client:
-                    models_found = await fetch_models_from_backend(
-                        client, new_backend.base_url, new_backend.backend_type, new_backend.api_key,
-                    )
+                from ..providers.auth import backend_spec
+                if backend_spec(new_backend) is not None:
+                    from ..providers.runtime import list_models as provider_list_models
+                    models_found, _ = await provider_list_models(new_backend)
+                else:
+                    async with httpx.AsyncClient() as client:
+                        models_found = await fetch_models_from_backend(
+                            client, new_backend.base_url, new_backend.backend_type, new_backend.api_key,
+                        )
                 if models_found:
                     new_backend.models = models_found
                     session.add(new_backend)
@@ -122,7 +212,7 @@ async def register_backend(
         try:
             from ..services.pricing_catalog import auto_seed_pricing_for_provider
             b_type = new_backend.backend_type.value if hasattr(new_backend.backend_type, "value") else str(new_backend.backend_type)
-            await auto_seed_pricing_for_provider(session, b_type)
+            await auto_seed_pricing_for_provider(session, new_backend.provider_id or b_type)
         except Exception as fe:
             logger.debug("Auto-seeding pricing for backend skipped: %s", fe)
 
@@ -146,6 +236,14 @@ async def register_backend(
         await session.rollback()
         logger.error("Error registering backend %s: %s", backend.name, e)
         raise HTTPException(status_code=500, detail=f"Error registering backend: {str(e)}")
+
+@router.get("/providers")
+async def list_providers(user=Depends(current_active_user)) -> dict:
+    """The provider catalog: presets, their fields and auth styles (no secrets)."""
+    from ..providers.catalog import GROUPS, public_catalog
+
+    return {"groups": list(GROUPS), "providers": public_catalog()}
+
 
 @router.get("", response_model=List[LLMBackend])
 async def list_backends(
@@ -183,6 +281,29 @@ async def update_backend(
     existing = await service.get_backend(session, name)
     if not existing:
         raise HTTPException(status_code=404, detail="Backend not found")
+    if any(k in updates for k in ("provider_id", "provider_config", "provider_secrets")):
+        from ..providers.catalog import get_spec
+        pid = updates.get("provider_id", existing.provider_id)
+        secrets_raw = existing.provider_secrets
+        if "provider_secrets" in updates:
+            secrets_raw = _merge_provider_secrets(existing.provider_secrets, updates["provider_secrets"] or {})
+        if pid:
+            spec = get_spec(pid)
+            if spec is None:
+                raise HTTPException(status_code=422, detail=f"Unknown provider_id '{pid}'")
+            config = updates.get("provider_config")
+            if config is None:
+                config = existing.provider_config or {}
+            config, secrets_raw, base_url = _apply_provider(
+                spec, config, secrets_raw, updates.get("base_url", existing.base_url))
+            updates.update(provider_id=spec.id, provider_config=config, provider_secrets=secrets_raw)
+            if base_url:
+                updates["base_url"] = base_url.strip().rstrip("/")
+            if "provider_id" in updates and "backend_type" not in updates:
+                updates["backend_type"] = BackendType(spec.backend_type)
+        else:
+            updates.update(provider_id=None, provider_secrets=secrets_raw,
+                           provider_config=updates.get("provider_config") or {})
     old_type = getattr(existing.backend_type, "value", str(existing.backend_type))
     type_changed = False
     if "backend_type" in updates:
@@ -304,7 +425,14 @@ async def backend_health(
     base_url = backend.base_url
     backend_type = backend.backend_type.value
     models = backend.models
+    snapshot = backend.model_copy()
     await session.close()
+
+    from ..providers.runtime import health as provider_health
+    adapter_result = await provider_health(snapshot)
+    if adapter_result is not None:
+        return {"backend": name, "base_url": base_url, "backend_type": backend_type,
+                "models": adapter_result.pop("models", None) or models, **adapter_result}
 
     result = await _probe_backend(base_url.rstrip("/"))
 
@@ -345,6 +473,21 @@ async def sync_backend_models(
     tried = ""
 
     btype = backend.backend_type if isinstance(backend.backend_type, BackendType) else BackendType(backend.backend_type)
+    from ..providers.auth import backend_spec
+    if backend_spec(backend) is not None:
+        from ..providers.runtime import list_models as provider_list_models
+        try:
+            models_found, tried = await provider_list_models(backend)
+        except Exception as e:
+            logger.error("Provider model list failed for %s: %s", name, e)
+            raise HTTPException(status_code=502, detail=f"Backend '{name}' model list failed: {str(e)[:300]}")
+        if not models_found:
+            return {"backend": name, "synced": False, "skipped": True,
+                    "models": list(backend.models or []), "count": len(backend.models or []),
+                    "reason": f"{tried}: no model list; configured models kept"}
+        await service.update_backend(session, name, {"models": models_found})
+        await session.commit()
+        return {"backend": name, "synced": True, "models": models_found, "count": len(models_found)}
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             if btype == BackendType.OLLAMA:

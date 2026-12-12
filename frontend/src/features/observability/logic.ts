@@ -1,5 +1,5 @@
 import type { Health } from "@/components/ui/status";
-import { atLeast, hasCap, type UIContext } from "@/features/session/api";
+import { atLeast, hasCap, obsMode, type UIContext } from "@/features/session/api";
 import type { Incident, Integration, Trace } from "./types";
 
 export const OBS_TABS = [
@@ -20,9 +20,14 @@ export type ObsTab = (typeof OBS_TABS)[number]["value"];
 
 export const TAB_VALUES = OBS_TABS.map((t) => t.value) as ObsTab[];
 
+/** Tabs a live-only plan (Community) can read: the in-memory boards, not history, nodes or traces. */
+const LIVE_TABS: readonly ObsTab[] = ["models", "groups", "gpus", "gateway", "port-access"];
+
 /** Tabs this user may see. Alert Center is admin-only on the server; port access and the rest need manager. */
 export function visibleTabs(ctx: UIContext): ObsTab[] {
+  const live = obsMode(ctx) !== "full";
   return OBS_TABS.filter((t) => {
+    if (live && t.value !== "alerts" && !LIVE_TABS.includes(t.value)) return false;
     if (t.value === "alerts") return ctx.user?.role === "admin" && hasCap(ctx, "alert_center");
     if (t.value === "agents") return atLeast(ctx, "manager");
     return atLeast(ctx, "manager");

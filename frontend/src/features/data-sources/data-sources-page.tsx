@@ -6,11 +6,12 @@ import { Tabs } from "@/components/ui/tabs";
 import { obsSinksQuery } from "@/features/observability/api";
 import { GpuHostAdmin, K8sAdmin, NodeHostAdmin } from "@/features/observability/host-admin";
 import { LockedPanel } from "@/features/observability/locked";
+import { LockedInline } from "@/features/observability/pro-gate";
 import { PortAccessTab } from "@/features/observability/tab-alerts";
 import { IntegrationsTab } from "@/features/observability/tab-ops";
 import type { ObsPayload } from "@/features/observability/types";
 import { serversQuery } from "@/features/servers/api";
-import { atLeast, hasCap, useUIContext } from "@/features/session/api";
+import { atLeast, obsMode, useUIContext } from "@/features/session/api";
 
 const route = getRouteApi("/_admin/data-sources");
 
@@ -41,7 +42,13 @@ const EMPTY_OBS: ObsPayload = {
 export function DataSourcesPage() {
   const ctx = useUIContext();
   const isAdmin = atLeast(ctx, "admin");
-  const hasObs = hasCap(ctx, "observability");
+  // "live" (Community) keeps GPU hosts and port access; nodes, clusters and export sinks are Pro.
+  const mode = obsMode(ctx);
+  const hasObs = mode === "full";
+  const hasLive = mode !== "off";
+  const gpuLimit = ctx.limits?.max_gpu_hosts;
+  const gpuQuota =
+    gpuLimit === undefined ? undefined : { used: ctx.usage?.gpu_hosts ?? 0, max: gpuLimit };
   const { tab } = route.useSearch();
   const navigate = route.useNavigate();
 
@@ -61,6 +68,8 @@ export function DataSourcesPage() {
   const serverNames = (servers.data ?? []).map((s) => s.name);
   const obsData: ObsPayload = { ...EMPTY_OBS, ...(live.data ?? {}) };
   const locked = <LockedPanel tier={ctx.tier} />;
+  const proOnly = (title: string, body: string) =>
+    mode === "off" ? locked : <LockedInline title={title}>{body}</LockedInline>;
 
   return (
     <Page>
@@ -79,11 +88,26 @@ export function DataSourcesPage() {
 
       <div role="tabpanel" aria-label={DATA_SOURCE_TABS.find((t) => t.value === tab)?.label}>
         {tab === "gpu-hosts" &&
-          (hasObs ? <GpuHostAdmin serverNames={serverNames} readOnly={!isAdmin} /> : locked)}
-        {tab === "nodes" && (hasObs ? <NodeHostAdmin readOnly={!isAdmin} /> : locked)}
-        {tab === "clusters" && (hasObs ? <K8sAdmin readOnly={!isAdmin} /> : locked)}
-        {tab === "integrations" && <IntegrationsTab live={obsData} readOnly={!isAdmin} />}
-        {tab === "port-access" && (hasObs ? <PortAccessTab /> : locked)}
+          (hasLive ? (
+            <GpuHostAdmin serverNames={serverNames} readOnly={!isAdmin} quota={gpuQuota} />
+          ) : (
+            locked
+          ))}
+        {tab === "nodes" &&
+          (hasObs ? (
+            <NodeHostAdmin readOnly={!isAdmin} />
+          ) : (
+            proOnly("Node hosts", "CPU, memory and disk per host need the Pro plan.")
+          ))}
+        {tab === "clusters" &&
+          (hasObs ? (
+            <K8sAdmin readOnly={!isAdmin} />
+          ) : (
+            proOnly("Kubernetes clusters", "Cluster workloads need the Pro plan.")
+          ))}
+        {tab === "integrations" &&
+          (hasLive ? <IntegrationsTab live={obsData} readOnly={!isAdmin} /> : locked)}
+        {tab === "port-access" && (hasLive ? <PortAccessTab /> : locked)}
       </div>
     </Page>
   );

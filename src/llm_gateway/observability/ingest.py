@@ -28,6 +28,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from ..database import get_session
+from ..licensing.entitlements import gpu_host_limit
+from ..licensing.gate import obs_mode
 from ..models import GpuHost, NodeHost
 from . import store as store_mod
 from .collect import gpu as gpu_mod
@@ -346,6 +348,21 @@ async def _publish_push_host(host_name: str, host_state: dict[str, Any], *, kind
         logger.debug("failed publishing push host %s to Redis", host_name, exc_info=True)
 
 
+async def _over_gpu_quota(session: AsyncSession, name: str) -> bool:
+    """True when ``name`` sits beyond the plan's GPU host quota (oldest hosts keep working).
+
+    Mirrors the poller's pull-side rule (``poller.allowed_gpu_hosts``) so a push host over
+    the limit is refused here and shows ``plan_limit`` on the boards. Unlimited plans skip
+    the query entirely.
+    """
+    limit = gpu_host_limit()
+    if limit is None:
+        return False
+    rows = (await session.execute(select(GpuHost.name, GpuHost.created_at))).all()
+    allowed = poller.allowed_gpu_hosts([{"name": n, "created_at": c} for n, c in rows], limit)
+    return name not in allowed
+
+
 # --------------------------------------------------------------------------- #
 # Route
 # --------------------------------------------------------------------------- #
@@ -361,8 +378,11 @@ async def ingest_agent_push(
         raise HTTPException(status_code=401, detail="Invalid agent token")
 
     token_hash = hash_agent_token(token)
+    over_quota = False
     try:
         host_record = await _lookup_host_by_token_hash(session, token_hash)
+        if host_record is not None and host_record["kind"] == "gpu":
+            over_quota = await _over_gpu_quota(session, host_record["name"])
     finally:
         await session.close()
 
@@ -370,6 +390,17 @@ async def ingest_agent_push(
         raise HTTPException(status_code=401, detail="Invalid agent token")
     if not host_record.get("enabled", True):
         raise HTTPException(status_code=403, detail="Host is disabled")
+    if host_record["kind"] == "node" and obs_mode() != "full":
+        # Community's live boards cover model servers and GPU hosts; node telemetry is Pro.
+        raise HTTPException(
+            status_code=403,
+            detail="Node monitoring requires a Licencia license upgrade on this gateway",
+        )
+    if over_quota:
+        raise HTTPException(
+            status_code=403,
+            detail="GPU host limit for this plan reached; this host is not monitored",
+        )
 
     if not _rate_limiter.allow(token_hash):
         raise HTTPException(

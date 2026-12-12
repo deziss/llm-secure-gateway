@@ -5,7 +5,7 @@ import { Badge, EmptyState, Page, PageHeader } from "@/components/ui/page";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs } from "@/components/ui/tabs";
 import { obsLiveQuery } from "@/features/dashboard/fleet";
-import { hasCap, useUIContext } from "@/features/session/api";
+import { obsMode, useUIContext } from "@/features/session/api";
 import { LockedPanel } from "./locked";
 import { OBS_TABS, type ObsTab, resolveTab, visibleTabs } from "./logic";
 import { AgentsTab } from "./tab-agents";
@@ -29,7 +29,7 @@ const LIVE_LABEL: Record<ObsTransport, string> = {
 
 export function ObservabilityPage() {
   const ctx = useUIContext();
-  const enabled = hasCap(ctx, "observability");
+  const enabled = obsMode(ctx) !== "off";
   const { tab } = route.useSearch();
   const navigate = route.useNavigate();
   const visible = visibleTabs(ctx);

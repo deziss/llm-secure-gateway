@@ -54,6 +54,8 @@ _BACKEND_TYPE_ALIASES = {
     "textgenerationinference": "tgi", "huggingfacetgi": "tgi",
     "tritonserver": "triton", "tensorrt": "triton", "tensorrtllm": "triton", "trtllm": "triton",
     "trtllmserve": "triton", "nvidianim": "nim", "xorbits": "xinference",
+    "azure": "azure-openai", "azureopenai": "azure-openai", "awsbedrock": "bedrock",
+    "amazonbedrock": "bedrock", "vertexai": "vertex", "googlevertex": "vertex",
 }
 
 
@@ -77,6 +79,11 @@ class BackendType(str, Enum):
     GOOGLE = "google"
     GROQ = "groq"
     CUSTOM = "custom"
+    # Native adapters (providers/adapters.py): the gateway rewrites the OpenAI
+    # request for these APIs instead of forwarding it as-is.
+    AZURE_OPENAI = "azure-openai"
+    BEDROCK = "bedrock"
+    VERTEX = "vertex"
 
     @classmethod
     def _missing_(cls, value: object):
@@ -103,6 +110,12 @@ class ModelServer(SQLModel, table=True):
     def _accept_server_type(cls, data):
         if isinstance(data, dict) and "server_type" in data and "backend_type" not in data:
             data = {**data, "backend_type": data["server_type"]}
+        if isinstance(data, dict) and isinstance(data.get("provider_secrets"), dict):
+            # The API takes provider secrets as an object; the column stores it
+            # as one encrypted JSON string.
+            secrets = {k: v for k, v in data["provider_secrets"].items() if v not in (None, "")}
+            import json as _json
+            data = {**data, "provider_secrets": _json.dumps(secrets) if secrets else None}
         return data
 
     @computed_field  # type: ignore[prop-decorator]
@@ -131,6 +144,13 @@ class ModelServer(SQLModel, table=True):
     gpu_indices: Optional[List[int]] = Field(default=None, sa_column=Column(JSON), description="Pinned GPU indices on gpu_host (null = attribute automatically)")
     metrics_url: Optional[str] = Field(default=None, description="Prometheus endpoint when it is not <server root>/metrics (Ray metrics export port, Triton :8002)")
     dashboard_url: Optional[str] = Field(default=None, description="Ray dashboard URL, read for Serve application/deployment status")
+    # Provider catalog (2.7.0, migration 029). provider_id names a ProviderSpec in
+    # providers/catalog.py; provider_config holds its non-secret settings (region,
+    # deployment map, auth_style...) and provider_secrets a JSON object of the
+    # secret ones (AWS secret key, service-account JSON...), encrypted at rest.
+    provider_id: Optional[str] = Field(default=None, max_length=64, index=True, description="Provider catalog id (null = plain server)")
+    provider_config: Optional[Dict] = Field(default_factory=dict, sa_column=Column(JSON), description="Non-secret provider settings")
+    provider_secrets: Optional[str] = Field(default=None, sa_column=Column(EncryptedString(), nullable=True), description="Provider secrets: a JSON object, encrypted at rest; masked in responses")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
 
@@ -174,6 +194,9 @@ class APIKeyScope(str, Enum):
     LLM_EMBED = "llm:embed"
     LLM_READ = "llm:read"
     LLM_ALL = "llm:*"
+    # MCP gateway (/mcp): list and call tools of registered MCP servers.
+    MCP_TOOLS = "mcp:tools"
+    MCP_ALL = "mcp:*"
     ADMIN_ALL = "admin:*"
     WILDCARD = "*"
 

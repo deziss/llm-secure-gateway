@@ -204,6 +204,24 @@ async def _cleanup_with_session(session: AsyncSession, now: datetime) -> dict[st
                 pass
             logger.exception("retention: cleanup failed for %s", name)
             counts[name] = 0
+    # MCP OAuth (2.6.0): one-time values and refresh tokens a day past expiry
+    # (kept that long so a replayed code / rotated token is still recognised).
+    # Always on; reported only when something was deleted.
+    try:
+        from ..mcp.models import McpOAuthRefreshToken, McpOAuthTransient
+
+        cutoff = now - timedelta(days=1)
+        for name, model in (("mcp_oauth_transients", McpOAuthTransient),
+                            ("mcp_oauth_refresh_tokens", McpOAuthRefreshToken)):
+            n = await _delete_older_than(session, model, model.expires_at, cutoff)
+            if n:
+                counts[name] = n
+    except Exception:
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        logger.exception("retention: MCP OAuth cleanup failed")
     return counts
 
 

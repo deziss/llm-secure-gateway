@@ -272,12 +272,32 @@ PROVIDER_PRICING_CATALOG: Dict[str, Dict[str, Dict[str, Optional[float]]]] = {
 }
 
 
+def _provider_spec(provider_id: str):
+    try:
+        from ..providers.catalog import get_spec
+    except Exception:  # pragma: no cover - catalog import never fails in practice
+        return None
+    return get_spec(provider_id)
+
+
+def _with_defaults(rate: Dict) -> Dict:
+    return {"cached_input_cost_per_1m": None, "description": None, **rate}
+
+
 def lookup_catalog_rate(model: str, provider: str) -> Optional[Dict]:
     """Look up default benchmark pricing from catalog."""
     p_clean = (provider or "").lower().strip()
     # Normalize aliases
     if p_clean == "google":
         p_clean = "gemini"
+
+    # Provider catalog ids (2.7.0): the preset's own hints, then the pricing
+    # table it maps to (azure-openai -> openai, vertex -> gemini, ...).
+    spec = _provider_spec(p_clean)
+    if spec is not None:
+        if model in spec.pricing_hints:
+            return _with_defaults(spec.pricing_hints[model])
+        p_clean = spec.pricing_key or p_clean
 
     catalog = PROVIDER_PRICING_CATALOG.get(p_clean, {})
     if model in catalog:
@@ -308,6 +328,12 @@ async def auto_seed_pricing_for_provider(session: AsyncSession, provider: str) -
         p_clean = "gemini"
 
     catalog = PROVIDER_PRICING_CATALOG.get(p_clean)
+    spec = _provider_spec(p_clean)
+    if spec is not None and spec.id not in PROVIDER_PRICING_CATALOG:
+        # A catalog preset: seed its own hints plus the table it maps to, under its id.
+        merged: Dict[str, Dict] = dict(PROVIDER_PRICING_CATALOG.get(spec.pricing_key or "", {}))
+        merged.update({m: _with_defaults(r) for m, r in spec.pricing_hints.items()})
+        catalog = merged or None
     if not catalog:
         logger.info("No standard pricing catalog found for provider: %s", provider)
         return []

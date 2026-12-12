@@ -76,7 +76,9 @@ export function AlertsPage() {
           title="Alerts"
           description="Threshold rules, active incidents and Com0 inbox."
         />
-        <LockedPanel tier={ctx.tier} />
+        <LockedPanel tier={ctx.tier} title="Alert Center">
+          Alert rules, incidents and notification delivery are part of the Pro plan.
+        </LockedPanel>
       </Page>
     );
   }

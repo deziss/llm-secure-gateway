@@ -10,8 +10,15 @@ import pytest
 from httpx import AsyncClient
 
 from llm_gateway.auth.models import Role
+from fastapi import HTTPException
+
 from llm_gateway.licensing import gate
 from llm_gateway.licensing.client import get_licencia_client
+from llm_gateway.licensing.entitlements import (
+    check_gpu_host_quota,
+    gpu_host_limit,
+    resolve_max_gpu_hosts,
+)
 from llm_gateway.licensing.models import LicenseState, LicenseTier
 
 from test_observability_api import _app, _client  # noqa: F401  (tests/ is on sys.path; it is not a package)
@@ -49,7 +56,9 @@ class RowsSession:
 # --------------------------------------------------------------------------- #
 # HTTP behaviour on a community license
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("path", ["/admin/observability/groups", "/admin/alerts/rules"])
+# /admin/observability/groups is deliberately absent: the live boards (groups included) are open on
+# community. /traces is a full-plan route that carries its own observability gate.
+@pytest.mark.parametrize("path", ["/admin/observability/traces", "/admin/alerts/rules"])
 async def test_gated_admin_apis_locked_on_community(client: AsyncClient, path: str):
     set_community()
     r = await client.get(path)
@@ -250,3 +259,169 @@ def test_poller_capability_shim_resolves():
     assert poller._capability("observability") is True  # autouse enterprise
     set_community()
     assert poller._capability("observability") is False
+
+
+# --------------------------------------------------------------------------- #
+# Tier matrix: every capability on every tier (2.3.0 adds observability_live + sso)
+# --------------------------------------------------------------------------- #
+_ALL = set(gate.GATED_FEATURES)
+_COMMUNITY_ON = {"projects", "observability_live"}
+
+
+def test_gated_feature_names_cover_the_2_3_0_capabilities():
+    assert {"observability", "observability_live", "sso"} <= _ALL
+
+
+@pytest.mark.parametrize("name", sorted(_ALL))
+def test_tier_matrix_default_per_capability(monkeypatch, name):
+    _stub(monkeypatch, LicenseTier.COMMUNITY)
+    assert gate.capability(name) is (name in _COMMUNITY_ON)
+    _stub(monkeypatch, LicenseTier.PRO)
+    assert gate.capability(name) is True
+    _stub(monkeypatch, LicenseTier.ENTERPRISE)
+    assert gate.capability(name) is True
+
+
+def test_community_defaults_are_exactly_projects_and_live_boards(monkeypatch):
+    _stub(monkeypatch, LicenseTier.COMMUNITY)
+    assert {n for n, on in gate.capabilities().items() if on} == _COMMUNITY_ON
+
+
+def test_sso_is_off_on_community_and_on_for_paid_tiers(monkeypatch):
+    _stub(monkeypatch, LicenseTier.COMMUNITY)
+    assert gate.capability("sso") is False
+    _stub(monkeypatch, LicenseTier.COMMUNITY, {"sso": True})  # licence blob can still grant it
+    assert gate.capability("sso") is True
+    _stub(monkeypatch, LicenseTier.PRO, {"sso": False})
+    assert gate.capability("sso") is False
+
+
+def test_enterprise_ignores_a_stale_features_blob(monkeypatch):
+    _stub(monkeypatch, LicenseTier.ENTERPRISE, {"observability": False, "observability_live": False})
+    assert gate.obs_mode() == "full"
+
+
+@pytest.mark.parametrize(
+    ("tier", "features", "mode"),
+    [
+        (LicenseTier.COMMUNITY, {}, "live"),
+        (LicenseTier.COMMUNITY, {"observability": True}, "full"),
+        (LicenseTier.COMMUNITY, {"observability_live": False}, "off"),
+        (LicenseTier.PRO, {}, "full"),
+        (LicenseTier.PRO, {"observability": False}, "live"),
+        (LicenseTier.PRO, {"observability": False, "observability_live": False}, "off"),
+        (LicenseTier.ENTERPRISE, {}, "full"),
+    ],
+)
+def test_obs_mode_resolution(monkeypatch, tier, features, mode):
+    _stub(monkeypatch, tier, features)
+    assert gate.obs_mode() == mode
+
+
+def test_obs_mode_fails_closed_when_licensing_is_down(monkeypatch):
+    def boom():
+        raise RuntimeError("licensing is down")
+
+    monkeypatch.setattr(gate, "get_licencia_client", boom)
+    assert gate.obs_mode() == "off"
+
+
+async def test_require_any_gate_passes_when_any_capability_is_on(monkeypatch):
+    dep = gate.require_any_gate("observability", "observability_live")
+    _stub(monkeypatch, LicenseTier.COMMUNITY)
+    assert await dep() is None  # live boards are on
+    _stub(monkeypatch, LicenseTier.COMMUNITY, {"observability_live": False})
+    with pytest.raises(HTTPException) as exc:
+        await dep()
+    assert exc.value.status_code == 403
+    # the 403 names the first (broadest) capability
+    assert "Observability & live metrics" in exc.value.detail
+
+
+async def test_require_any_gate_unknown_names_fail_closed(monkeypatch):
+    _stub(monkeypatch, LicenseTier.ENTERPRISE)
+    with pytest.raises(HTTPException):
+        await gate.require_any_gate("nope", "also-nope")()
+    with pytest.raises(ValueError):
+        gate.require_any_gate()
+
+
+def test_gate_dependencies_expose_their_capability_names():
+    assert gate.require_gate("observability").gate_names == ("observability",)
+    assert gate.require_any_gate("observability", "observability_live").gate_names == (
+        "observability", "observability_live")
+
+
+# --------------------------------------------------------------------------- #
+# max_gpu_hosts: Community 1, licence-overridable, same shape as max_projects
+# --------------------------------------------------------------------------- #
+def _gpu_state(tier, *, limits=None, features=None) -> LicenseState:
+    return LicenseState(tier=tier, is_valid=True, is_community=tier == LicenseTier.COMMUNITY,
+                        limits=limits or {}, features=features or {})
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        (_gpu_state(LicenseTier.COMMUNITY), 1),
+        (_gpu_state(LicenseTier.COMMUNITY, limits={"max_backends": 2, "max_keys": 5}), 1),
+        (_gpu_state(LicenseTier.COMMUNITY, limits={"max_gpu_hosts": 3}), 3),
+        (_gpu_state(LicenseTier.COMMUNITY, features={"max_gpu_hosts": True}), 1),  # a bool is no quota
+        (_gpu_state(LicenseTier.COMMUNITY, limits={"max_gpu_hosts": 0}), None),
+        (_gpu_state(LicenseTier.PRO), None),
+        (_gpu_state(LicenseTier.PRO, limits={"max_gpu_hosts": 4}), 4),
+        (_gpu_state(LicenseTier.PRO, limits={"max_gpu_hosts": -1}), None),
+        (_gpu_state(LicenseTier.ENTERPRISE, limits={"max_gpu_hosts": 2}), None),
+    ],
+)
+def test_resolve_max_gpu_hosts(state, expected):
+    assert resolve_max_gpu_hosts(state) == expected
+
+
+def test_check_gpu_host_quota_is_402_at_the_limit():
+    community = _gpu_state(LicenseTier.COMMUNITY)
+    check_gpu_host_quota(0, state=community)
+    with pytest.raises(HTTPException) as exc:
+        check_gpu_host_quota(1, state=community)
+    assert exc.value.status_code == 402
+    assert "GPU host limit reached (1 on community tier)" in exc.value.detail
+
+    check_gpu_host_quota(99, state=_gpu_state(LicenseTier.PRO))
+    capped = _gpu_state(LicenseTier.PRO, limits={"max_gpu_hosts": 2})
+    check_gpu_host_quota(1, state=capped)
+    with pytest.raises(HTTPException):
+        check_gpu_host_quota(2, state=capped)
+
+
+def test_gpu_host_limit_honours_community_unlimited_only_when_never_licensed(monkeypatch):
+    client = get_licencia_client()
+    monkeypatch.setenv("LICENCIA_COMMUNITY_UNLIMITED", "true")
+    monkeypatch.setattr(client, "state", LicenseState())
+    monkeypatch.setattr(client, "license_key", "")
+    assert gpu_host_limit() is None
+    check_gpu_host_quota(50)  # never-licensed community box: quota lifted
+
+    monkeypatch.setattr(client, "license_key", "LIC-XXXX")  # a key was ever set: enforced again
+    assert gpu_host_limit() == 1
+    with pytest.raises(HTTPException):
+        check_gpu_host_quota(1)
+
+
+async def test_ui_context_reports_gpu_host_limit_and_usage(client: AsyncClient):
+    set_community()
+    body = (await client.get("/admin/ui/context")).json()
+    assert body["limits"]["max_gpu_hosts"] == 1
+    assert body["usage"]["gpu_hosts"] == 0
+    assert body["caps"]["observability_live"] is True
+    assert body["caps"]["observability"] is False
+
+
+def test_full_observability_implies_live_boards():
+    from unittest.mock import MagicMock, patch
+    from llm_gateway.licensing import gate
+    from llm_gateway.licensing.models import LicenseState, LicenseTier
+    client = MagicMock()
+    client.state = LicenseState(tier=LicenseTier.PRO, is_valid=True, is_community=False,
+                                features={"observability": True, "observability_live": False})
+    with patch.object(gate, "get_licencia_client", return_value=client):
+        assert gate.capability("observability_live") is True

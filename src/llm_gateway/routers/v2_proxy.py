@@ -226,7 +226,7 @@ async def direct_proxy(
             )
             if backend is not _primary_backend:
                 # A chain target answered: replays below must carry its key, not the primary's.
-                headers = await with_backend_auth(headers, backend, session, owner_id, backend.name)
+                headers = await with_backend_auth(headers, backend, session, owner_id, backend_type_name(backend))
             if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
                 img_retry = await multimodal_recovery.retry_without_images(
                     client=client, r=r, used_url=used_url, body=body, path=path, model=model,
@@ -506,6 +506,20 @@ async def dynamic_proxy(
         if fast_response:
             return fast_response
 
+    # vLLM prefix-cache isolation salt, computed before routing so prefix_aware
+    # affinity keys are partitioned exactly like vLLM's cache (only when on).
+    from ..services import cache_service
+    _key_hash = getattr(getattr(request.state, "user", None), "key_hash", None)
+    _key_hash = _key_hash if isinstance(_key_hash, str) else None
+    _vllm_salt = None
+    if (isinstance(body, dict) and "cache_salt" not in body
+            and str(await config_service.get_setting(session, "VLLM_CACHE_SALT", "false")).lower() == "true"):
+        _vllm_salt = cache_service.upstream_salt(owner_id, _key_hash,
+                                                 await cache_service.scope_setting(session, config_service))
+
+    from ..routing import decision as route_decision
+    from ..routing.prefix_aware import AffinityRequest, session_from_headers
+    route_decision.begin()
     backend = await get_target_backend(
         model or "unknown",
         config_service,
@@ -513,6 +527,11 @@ async def dynamic_proxy(
         provider=provider,
         owner_id=owner_id if not is_admin_ui else None,
         messages=body.get("messages", []) if isinstance(body, dict) else None,
+        body=body if isinstance(body, dict) else None,
+        affinity=AffinityRequest(
+            salt=(body.get("cache_salt") if isinstance(body, dict) else None) or _vllm_salt,
+            session_id=session_from_headers(request.headers),
+            tenant=str(owner_id or "")),
     )
 
     # 2. Protocol Translation request mapping
@@ -554,20 +573,12 @@ async def dynamic_proxy(
 
         # Cache lookup only once the caller may use this model and endpoint,
         # scoped to the caller's project.
-        from ..services import cache_service
-        _key_hash = getattr(getattr(request.state, "user", None), "key_hash", None)
-        _key_hash = _key_hash if isinstance(_key_hash, str) else None
         cache_lookup = await cache_service.lookup(
             body, model, owner_id, session, config_service,
             key_hash=_key_hash, namespace=cache_service.namespace_from(request.headers))
         # vLLM prefix-cache isolation: blocks are reused only within one cache partition.
-        if (isinstance(body, dict) and "cache_salt" not in body
-                and backend_type_name(backend) == "vllm"
-                and str(await config_service.get_setting(session, "VLLM_CACHE_SALT", "false")).lower() == "true"):
-            _salt = cache_service.upstream_salt(owner_id, _key_hash,
-                                                await cache_service.scope_setting(session, config_service))
-            if _salt:
-                body = {**body, "cache_salt": _salt}
+        if _vllm_salt and isinstance(body, dict) and backend_type_name(backend) == "vllm":
+            body = {**body, "cache_salt": _vllm_salt}
         if cache_lookup.hit is not None:
             span.set_attribute("cache", cache_lookup.headers.get("X-Cache", "HIT"))
             return JSONResponse(content=cache_lookup.hit, headers=cache_lookup.headers)
@@ -631,6 +642,7 @@ async def dynamic_proxy(
                                  run_ctx=run_ctx, capture_body=body if isinstance(body, dict) else None)
 
         _replayed = False  # set when a recovery hook re-sent a different body
+        _empty_replayed = False  # empty-reply replay used a fresh cache_salt: do not learn affinity
         try:
             _primary_backend = backend
             r, used_url, backend, client = await try_with_cross_provider_fallback(
@@ -639,7 +651,7 @@ async def dynamic_proxy(
             )
             if backend is not _primary_backend:
                 # A chain target answered: replays below must carry its key, not the primary's.
-                headers = await with_backend_auth(headers, backend, session, owner_id, backend.name)
+                headers = await with_backend_auth(headers, backend, session, owner_id, backend_type_name(backend))
             if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
                 img_retry = await multimodal_recovery.retry_without_images(
                     client=client, r=r, used_url=used_url, body=body, path=path, model=model,
@@ -655,7 +667,11 @@ async def dynamic_proxy(
                     backend=backend, headers=headers,
                 )
                 if empty_retry is not None:
+                    _empty_replayed = True
                     r, used_url, client = empty_retry.response, empty_retry.used_url, empty_retry.client
+            # prefix_aware: remember which backend (fallback-aware) now holds this prefix.
+            if r.status_code < 400 and not (_replayed or _empty_replayed):
+                route_decision.learn(backend.name)
             served_model = served_model_of(r, model or "unknown")
             tracker.retarget(backend.name, backend_type_name(backend), served_model)
             target_url = clean_target_url(used_url, path)
@@ -718,6 +734,9 @@ async def dynamic_proxy(
                    **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
             )
             _resp_headers = passthrough_response_headers(r.headers)
+            _route_reason = route_decision.header_value(admin_ui=is_admin_ui)
+            if _route_reason:
+                _resp_headers[route_decision.ROUTE_REASON_HEADER] = _route_reason
             if _tts_plan is not None and translation_mode == "none":
                 _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
                 _resp_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]

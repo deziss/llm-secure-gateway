@@ -1,0 +1,470 @@
+"""The MCP endpoints clients connect to.
+
+``POST /mcp``          every active upstream, tools named ``<slug>__<tool>``
+``POST /mcp/{slug}``   one upstream, original tool names; other methods
+                       (resources/*, prompts/*, completion) are forwarded
+``GET``                405 (no standalone SSE stream in either era here)
+``DELETE``             204 (legacy session end; sessions are stateless)
+
+The gateway terminates MCP on both endpoints: it answers ``server/discover``,
+``initialize`` and ``ping`` itself, filters ``tools/list`` by permission and
+pinning, and calls upstreams with its own credentials. Responses are single
+JSON objects (no SSE toward the client in M1/M2).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..database import get_session
+from . import protocol as p
+from . import registry
+from .client import UpstreamError, get_upstream_client
+from .governance import RuleSet, load_rules
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["mcp"])
+
+MAX_REQUEST_BYTES = int(os.getenv("MCP_MAX_REQUEST_BYTES", str(1024 * 1024)))
+PASSTHROUGH_METHODS = frozenset(
+    m.strip()
+    for m in os.getenv(
+        "MCP_PASSTHROUGH_METHODS",
+        "resources/list,resources/read,resources/templates/list,prompts/list,prompts/get,completion/complete",
+    ).split(",")
+    if m.strip()
+)
+_ALLOW = "POST, DELETE"
+
+
+def _gateway_version() -> str:
+    try:
+        from ..observability import VERSION
+
+        return VERSION
+    except Exception:  # pragma: no cover
+        return "0"
+
+
+def _cors_origins() -> set[str]:
+    return {o.strip().rstrip("/") for o in os.getenv("MCP_CORS_ORIGINS", "").split(",") if o.strip()}
+
+
+def _origin_ok(request: Request) -> bool:
+    """Streamable HTTP: an invalid Origin MUST get 403 (DNS-rebinding defence)."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return True  # non-browser clients send none
+    origin = origin.rstrip("/")
+    own = f"{request.url.scheme}://{request.url.netloc}"
+    return origin == own or origin in _cors_origins()
+
+
+class _Ctx:
+    """Per-request state threaded through the dispatcher."""
+
+    def __init__(self, request: Request, session: AsyncSession, user: Any, slug: Optional[str], era: p.Era):
+        self.request = request
+        self.session = session
+        self.user = user
+        self.slug = slug
+        self.era = era
+        self.key_hash: Optional[str] = getattr(user, "key_hash", None)
+        self.owner_id: Optional[str] = getattr(user, "owner_id", None)
+        self._rules: Optional[RuleSet] = None
+
+    @property
+    def modern(self) -> bool:
+        return self.era.era == p.ERA_MODERN
+
+    async def rules(self) -> RuleSet:
+        if self._rules is None:
+            self._rules = await load_rules(self.session, key_hash=self.key_hash, owner_id=self.owner_id)
+        return self._rules
+
+
+def _json(payload: dict, status: int = 200, headers: Optional[dict] = None) -> JSONResponse:
+    return JSONResponse(content=payload, status_code=status, headers=headers)
+
+
+def _err(msg_id: Any, exc: p.McpError) -> JSONResponse:
+    return _json(p.error(msg_id, exc.code, exc.message, exc.data), status=exc.status)
+
+
+async def _read_body(request: Request) -> bytes:
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+        raise p.McpError(p.INVALID_REQUEST, f"Request body exceeds {MAX_REQUEST_BYTES} bytes", status=413)
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_REQUEST_BYTES:
+            raise p.McpError(p.INVALID_REQUEST, f"Request body exceeds {MAX_REQUEST_BYTES} bytes", status=413)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _audit(ctx: _Ctx, event: str, resource: str, decision: str, **meta: Any) -> None:
+    try:
+        from ..audit import get_audit_logger
+
+        get_audit_logger().log(
+            event_type=event,
+            user=ctx.user,
+            resource=resource,
+            decision=decision,
+            metadata={"era": ctx.era.era, "version": ctx.era.version, **meta},
+            ip_address=ctx.request.client.host if ctx.request.client else None,
+        )
+    except Exception:  # pragma: no cover - audit must never break a call
+        logger.debug("mcp audit failed", exc_info=True)
+
+
+def _finish(ctx: _Ctx, msg_id: Any, payload: dict) -> JSONResponse:
+    if ctx.modern and "resultType" not in payload:
+        payload = {**payload, "resultType": "complete"}
+    if not ctx.modern:
+        payload = {k: v for k, v in payload.items() if k != "resultType"}
+    return _json(p.result(msg_id, payload))
+
+
+def _unknown_tool(msg_id: Any, name: Any) -> JSONResponse:
+    # Denied, unapproved, disabled and absent tools all answer exactly this.
+    return _json(p.error(msg_id, p.INVALID_PARAMS, f"Unknown tool: {name}"))
+
+
+def _method_not_found(ctx: _Ctx, msg_id: Any, method: str) -> JSONResponse:
+    return _json(p.error(msg_id, p.METHOD_NOT_FOUND, f"Method not found: {method}"), status=404 if ctx.modern else 200)
+
+
+# --------------------------------------------------------------------------- #
+# Tools
+# --------------------------------------------------------------------------- #
+async def _servers_in_scope(ctx: _Ctx) -> list:
+    servers = await registry.list_servers(ctx.session)
+    active = await registry.active_server_ids(ctx.session, servers)
+    if ctx.slug is not None:
+        servers = [s for s in servers if s.slug == ctx.slug]
+    return [s for s in servers if s.id in active]
+
+
+async def _tools_list(ctx: _Ctx) -> list[dict]:
+    rules = await ctx.rules()
+    out: list[dict] = []
+    for server in await _servers_in_scope(ctx):
+        visible = await registry.visible_tools(ctx.session, server.id)
+        for name, defn in visible.items():
+            if not rules.decide(server.id, server.default_effect, name):
+                continue
+            tool = dict(defn)
+            tool["name"] = registry.aggregated_name(server.slug, name) if ctx.slug is None else name
+            out.append(tool)
+    return out
+
+
+def _start_span(owner_id: Optional[str], slug: str, tool: str):
+    try:
+        from ..telemetry.tracing import PhoenixTraceManager
+
+        span = PhoenixTraceManager.start_root_span(owner_id or "anonymous", "mcp", f"mcp tools/call {slug}__{tool}")
+        span.set_attribute("openinference.span.kind", "TOOL")
+        span.set_attribute("tool.name", f"{slug}__{tool}")
+        span.set_attribute("mcp.server", slug)
+        sc = span.get_span_context()
+        traceparent = None
+        if sc is not None and sc.is_valid:
+            traceparent = f"00-{sc.trace_id:032x}-{sc.span_id:016x}-{int(sc.trace_flags):02x}"
+        return span, traceparent
+    except Exception:  # pragma: no cover - tracing must never break a call
+        logger.debug("mcp: span start failed", exc_info=True)
+        return None, None
+
+
+def _record_step(ctx: _Ctx, slug: str, tool: str, ok: bool, dur_ms: float, error: Optional[str]) -> None:
+    try:
+        from ..observability.agents import extract_run_context, record_mcp_step
+        from ..services.agent_detector import detect_client
+
+        agent_name, _ = detect_client(ctx.request.headers)
+        run_ctx = extract_run_context(ctx.request.headers, None, agent_name=agent_name, owner_id=ctx.owner_id)
+        if run_ctx:
+            record_mcp_step(run_ctx=run_ctx, server=slug, tool=tool, ok=ok, dur_ms=dur_ms,
+                            owner_id=ctx.owner_id, error=error)
+    except Exception:  # pragma: no cover
+        logger.debug("mcp: agent step failed", exc_info=True)
+
+
+async def _tools_call(ctx: _Ctx, msg_id: Any, params: dict) -> JSONResponse:
+    name = params.get("name")
+    if ctx.slug is None:
+        parts = registry.split_aggregated_name(name)
+        if parts is None:
+            return _unknown_tool(msg_id, name)
+        slug, tool = parts
+    else:
+        slug, tool = ctx.slug, name
+    if not isinstance(tool, str) or not tool:
+        return _unknown_tool(msg_id, name)
+
+    server = next((s for s in await _servers_in_scope(ctx) if s.slug == slug), None)
+    defn = (await registry.visible_tools(ctx.session, server.id)).get(tool) if server else None
+    if server is None or defn is None:
+        _audit(ctx, "mcp.tools.call", f"mcp:{slug}/{tool}", "deny", reason="unknown")
+        return _unknown_tool(msg_id, name)
+    rules = await ctx.rules()
+    if not rules.decide(server.id, server.default_effect, tool):
+        _audit(ctx, "mcp.tools.call", f"mcp:{slug}/{tool}", "deny", reason="permission")
+        return _unknown_tool(msg_id, name)
+
+    arguments = params.get("arguments")
+    if arguments is not None and not isinstance(arguments, dict):
+        return _json(p.error(msg_id, p.INVALID_PARAMS, "arguments must be an object"))
+    if ctx.modern:
+        try:
+            p.validate_param_headers(ctx.request.headers, defn.get("inputSchema"), arguments or {})
+        except p.McpError as exc:
+            return _err(msg_id, exc)
+
+    span, traceparent = _start_span(ctx.owner_id, slug, tool)
+    extra_meta = {p.META_TRACEPARENT: traceparent} if traceparent else None
+    started = time.perf_counter()
+    error_text: Optional[str] = None
+    ok = False
+    try:
+        resp = await get_upstream_client().call_tool(
+            server, tool, arguments, principal=ctx.user, extra_meta=extra_meta, input_schema=defn.get("inputSchema")
+        )
+    except UpstreamError as exc:
+        error_text = str(exc)[:256]
+        dur = (time.perf_counter() - started) * 1000
+        logger.warning("mcp: %s__%s upstream error: %s", slug, tool, exc)
+        _record_step(ctx, slug, tool, False, dur, error_text)
+        _audit(ctx, "mcp.tools.call", f"mcp:{slug}/{tool}", "error", dur_ms=round(dur, 1), error=error_text)
+        _end_span(span, ok=False, error=error_text)
+        return _json(p.error(msg_id, p.INTERNAL_ERROR, f"MCP server '{slug}' is unavailable"))
+
+    dur = (time.perf_counter() - started) * 1000
+    if "error" in resp:
+        err = resp.get("error") or {}
+        error_text = str(err.get("message", "error"))[:256]
+        payload = p.error(msg_id, int(err.get("code", p.INTERNAL_ERROR)), str(err.get("message", "Upstream error")),
+                          err.get("data"))
+        response = _json(payload)
+    else:
+        res = resp.get("result") or {}
+        ok = not bool(res.get("isError"))
+        if not ok:
+            error_text = "tool returned isError"
+        response = _finish(ctx, msg_id, res)
+    _record_step(ctx, slug, tool, ok, dur, error_text)
+    _audit(ctx, "mcp.tools.call", f"mcp:{slug}/{tool}", "allow" if ok else "error", dur_ms=round(dur, 1),
+           **({"error": error_text} if error_text else {}))
+    _end_span(span, ok=ok, error=error_text)
+    return response
+
+
+def _end_span(span, *, ok: bool, error: Optional[str]) -> None:
+    if span is None:
+        return
+    try:
+        from opentelemetry.trace import Status, StatusCode
+
+        span.set_status(Status(StatusCode.OK) if ok else Status(StatusCode.ERROR, error or "error"))
+        span.end()
+    except Exception:  # pragma: no cover
+        pass
+
+
+async def _passthrough(ctx: _Ctx, msg_id: Any, method: str, params: dict) -> JSONResponse:
+    server = next(iter(await _servers_in_scope(ctx)), None)
+    if server is None:
+        return _method_not_found(ctx, msg_id, method)
+    # Non-tool methods are governed by rules naming the method itself
+    # (e.g. "resources/*", "prompts/get"); "*" covers tools and these alike.
+    rules = await ctx.rules()
+    if not rules.decide(server.id, server.default_effect, method):
+        _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "deny", reason="permission")
+        return _method_not_found(ctx, msg_id, method)
+    clean = {k: v for k, v in params.items() if k != "_meta"}
+    try:
+        resp = await get_upstream_client().request(server, method, clean, principal=ctx.user)
+    except UpstreamError as exc:
+        logger.warning("mcp: %s %s upstream error: %s", server.slug, method, exc)
+        _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "error", error=str(exc)[:256])
+        return _json(p.error(msg_id, p.INTERNAL_ERROR, f"MCP server '{server.slug}' is unavailable"))
+    _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "allow" if "result" in resp else "error")
+    if "error" in resp:
+        err = resp.get("error") or {}
+        return _json(p.error(msg_id, int(err.get("code", p.INTERNAL_ERROR)), str(err.get("message", "error")),
+                             err.get("data")))
+    return _finish(ctx, msg_id, resp.get("result") or {})
+
+
+# --------------------------------------------------------------------------- #
+# Dispatcher
+# --------------------------------------------------------------------------- #
+async def _handle(request: Request, session: AsyncSession, slug: Optional[str]) -> Response:
+    user = getattr(request.state, "user", None)
+    if user is None or not (hasattr(user, "key_hash") or hasattr(user, "mcp_principal")):
+        from .auth import www_authenticate
+
+        return JSONResponse(
+            status_code=401,
+            content=p.error(None, -32001, "Authentication required"),
+            headers={"WWW-Authenticate": www_authenticate(path=request.url.path)},
+        )
+    if not _origin_ok(request):
+        return _json(p.error(None, p.INVALID_REQUEST, "Origin not allowed"), status=403)
+    limited = await _rate_limited(user)
+    if limited is not None:
+        return limited
+
+    try:
+        raw = await _read_body(request)
+    except p.McpError as exc:
+        return _err(None, exc)
+    try:
+        msg = json.loads(raw)
+    except ValueError:
+        return _json(p.error(None, p.PARSE_ERROR, "Parse error"), status=400)
+    try:
+        p.validate_envelope(msg)
+    except p.McpError as exc:
+        return _err(msg.get("id") if isinstance(msg, dict) else None, exc)
+
+    msg_id = msg.get("id")
+    method: str = msg["method"]
+    params: dict = msg.get("params") or {}
+    era = p.detect_era(request.headers, msg)
+    ctx = _Ctx(request, session, user, slug, era)
+
+    if slug is not None:
+        server = await registry.get_server(session, slug)
+        if server is None or server.id not in await registry.active_server_ids(session):
+            return _json(p.error(msg_id, p.INVALID_REQUEST, f"Unknown MCP server: {slug}"), status=404)
+
+    principal_id = ctx.key_hash or str(getattr(user, "mcp_principal", ""))
+
+    if ctx.modern:
+        try:
+            era.version = p.validate_modern_request(request.headers, msg)
+        except p.McpError as exc:
+            return _err(msg_id, exc)
+    elif method == "initialize":
+        result = p.initialize_result(
+            params.get("protocolVersion"), gateway_version=_gateway_version(), instructions=_instructions(slug)
+        )
+        session_id = p.sign_session(principal_id, result["protocolVersion"])
+        _audit(ctx, "mcp.session.initialize", f"mcp:{slug or '*'}", "allow")
+        return _json(p.result(msg_id, result), headers={p.HDR_SESSION_ID: session_id})
+    else:
+        header_version = request.headers.get(p.HDR_PROTOCOL_VERSION)
+        if header_version and header_version not in p.LEGACY_VERSIONS:
+            return _err(msg_id, p.unsupported_version_error(header_version))
+        sid = request.headers.get(p.HDR_SESSION_ID)
+        if not sid:
+            if p.is_notification(msg):
+                return Response(status_code=202)
+            return _json(
+                p.error(msg_id, p.INVALID_REQUEST,
+                        f"Bad Request: send initialize first (missing {p.HDR_SESSION_ID}); "
+                        f"modern clients send {p.HDR_PROTOCOL_VERSION}: {p.LATEST_MODERN} with _meta"),
+                status=400,
+            )
+        version = p.verify_session(sid, principal_id)
+        if version is None:
+            return _json(p.error(msg_id, p.INVALID_REQUEST, "Session not found or expired; initialize again"),
+                         status=404)
+        era.version = version
+
+    if p.is_notification(msg):
+        return Response(status_code=202)
+
+    if method == "server/discover":
+        return _finish(ctx, msg_id, p.discover_result(gateway_version=_gateway_version(),
+                                                      instructions=_instructions(slug)))
+    if method == "ping":
+        return _finish(ctx, msg_id, {})
+    if method == "initialize":
+        # Modern request naming initialize: legacy-only method. Name the versions we serve.
+        return _json(p.error(msg_id, p.METHOD_NOT_FOUND,
+                             f"initialize is not part of {era.version}; supported versions: "
+                             + ", ".join(p.SUPPORTED_VERSIONS)), status=404)
+    if method == "tools/list":
+        return _finish(ctx, msg_id, {"tools": await _tools_list(ctx)})
+    if method == "tools/call":
+        return await _tools_call(ctx, msg_id, params)
+    if slug is not None and method in PASSTHROUGH_METHODS:
+        return await _passthrough(ctx, msg_id, method, params)
+    return _method_not_found(ctx, msg_id, method)
+
+
+def _oauth_rpm() -> int:
+    try:
+        return int(os.getenv("MCP_OAUTH_RATE_LIMIT_RPM", "120"))
+    except ValueError:
+        return 120
+
+
+async def _rate_limited(user: Any) -> Optional[Response]:
+    """Per-grant RPM for OAuth principals (``mcp-grant:{gid}``); per-key RPM for keys that set one."""
+    if getattr(user, "mcp_auth_method", None) == "oauth":
+        key = user.rate_limit_key
+        rpm = user.rate_limit_rpm if isinstance(user.rate_limit_rpm, int) else _oauth_rpm()
+    else:
+        rpm = getattr(user, "rate_limit_rpm", None)
+        key = f"mcp-key:{getattr(user, 'key_hash', '')}"
+        if not isinstance(rpm, int):
+            return None
+    if rpm <= 0:
+        return None
+    from ..rate_limit import get_rate_limiter
+
+    allowed, retry_after = await get_rate_limiter().check_rate_limit_async(key, rpm)
+    if allowed:
+        return None
+    return _json(p.error(None, -32029, "Rate limit exceeded"), status=429,
+                 headers={"Retry-After": str(int(retry_after) or 1)})
+
+
+def _instructions(slug: Optional[str]) -> Optional[str]:
+    if slug is None:
+        return ("Tools from every MCP server this key may use, named <server>__<tool>. "
+                "Connect to /mcp/<server> for one server with its original tool names.")
+    return None
+
+
+@router.post("/mcp", include_in_schema=False)
+async def mcp_aggregated(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
+    return await _handle(request, session, None)
+
+
+@router.post("/mcp/{slug}", include_in_schema=False)
+async def mcp_single(slug: str, request: Request, session: AsyncSession = Depends(get_session)) -> Response:
+    if not registry.valid_slug(slug):
+        return _json(p.error(None, p.INVALID_REQUEST, f"Unknown MCP server: {slug}"), status=404)
+    return await _handle(request, session, slug)
+
+
+@router.get("/mcp", include_in_schema=False)
+@router.get("/mcp/{slug}", include_in_schema=False)
+async def mcp_get(slug: Optional[str] = None) -> Response:
+    return Response(status_code=405, headers={"Allow": _ALLOW})
+
+
+@router.delete("/mcp", include_in_schema=False)
+@router.delete("/mcp/{slug}", include_in_schema=False)
+async def mcp_delete(slug: Optional[str] = None) -> Response:
+    # Legacy clients end their session with DELETE. Sessions are signed and
+    # stateless, so there is nothing to drop; they simply expire.
+    return Response(status_code=204)

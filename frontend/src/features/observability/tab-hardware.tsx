@@ -35,6 +35,8 @@ export function Freshness({
   const at = parseUtc(host.fetched_at)?.getTime();
   const age = at ? (Date.now() - at) / 1000 : null;
   if (host.enabled === false) return <Pill tone="muted">disabled</Pill>;
+  // Not polled: the plan's GPU host quota is used up by older hosts.
+  if (host.status === "plan_limit") return <Pill tone="warn">over plan limit</Pill>;
   if (host.status && host.status !== "ok")
     return (
       <Pill tone="down">

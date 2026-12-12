@@ -259,6 +259,22 @@ def record_llm_step(**kwargs) -> None:
         logger.debug("agents: record_llm_step failed", exc_info=True)
 
 
+def record_mcp_step(*, run_ctx: dict, server: str, tool: str, ok: bool, dur_ms: float,
+                    owner_id: Optional[str] = None, error: Optional[str] = None) -> None:
+    """An MCP tools/call through the gateway, recorded as a ``kind="mcp"`` step.
+
+    ``tool`` is stored as ``<server>__<tool>`` (the aggregated name clients
+    see); ``server`` is the MCP server slug. Never raises.
+    """
+    try:
+        ctx = {**run_ctx, "kind": "mcp", "tool": f"{server}__{tool}"[:128]}
+        _recorder.record_llm_step(run_ctx=ctx, model="mcp", server=(server or None) and server[:64],
+                                  owner_id=owner_id, ok=ok, cancelled=False, dur_ms=dur_ms,
+                                  ttft_ms=None, tokens_in=0, tokens_out=0, cost_usd=0.0, error=error)
+    except Exception:  # pragma: no cover - must never break the request path
+        logger.debug("agents: record_mcp_step failed", exc_info=True)
+
+
 def run_status(agg: _RunAgg) -> str:
     if agg.errors and agg.errors >= max(1, agg.requests // 2):
         return "failed"
@@ -273,7 +289,14 @@ async def flush_agent_records() -> int:
     from sqlmodel import select
 
     from ..database import get_session_context
+    from ..licensing.gate import obs_mode
     from ..models import AgentRun, AgentStep
+
+    if obs_mode() != "full":
+        # Agent runs are a full-plan page. On a live-only plan (and when observability is off)
+        # the queued runs/steps are dropped instead of written, so memory stays bounded.
+        _recorder.drain()
+        return 0
 
     runs, steps = _recorder.take()
     if not runs and not steps:

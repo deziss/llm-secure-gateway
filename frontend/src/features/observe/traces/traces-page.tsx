@@ -51,7 +51,9 @@ export function TracesPage() {
     return (
       <Page>
         <PageHeader title="Traces" description="Live request waterfalls and agent run telemetry." />
-        <LockedPanel tier={ctx.tier} />
+        <LockedPanel tier={ctx.tier} title="Traces & agent runs">
+          Request waterfalls and agent run telemetry are part of the Pro plan.
+        </LockedPanel>
       </Page>
     );
   }
