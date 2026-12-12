@@ -1,5 +1,16 @@
 # Upgrade Guide
 
+## Upgrading to v2.7.0: MCP gateway, SSO, prefix-aware routing, provider catalog
+
+Gateway, frontend and `llm-gpu-agent` are `2.7.0`. Run migrations (`python scripts/migrate.py`, or let the container do it on start): `027_sso`, `028_mcp_gateway`, `029_provider_catalog`, all additive with downgrade support. Restart every replica.
+
+- **Nothing changes until you turn it on.** Routing stays on your current `ROUTING_STRATEGY`; set `prefix_aware` to try the new strategy ([docs/ROUTING.md](docs/ROUTING.md)). SSO, MCP servers and provider presets are empty until you add them.
+- **API keys and MCP:** existing keys get no MCP access. Add the `mcp:tools` scope to a key to let it call `/mcp`.
+- **MCP OAuth** (for Claude Desktop, VS Code and other OAuth clients) needs `MCP_PUBLIC_URL` set to the gateway's public https URL. Without it, `/mcp` accepts API keys only. See [docs/MCP.md](docs/MCP.md).
+- **SSO** is a Pro/Enterprise feature. Before turning on SSO-only, make sure a break-glass administrator exists (`SSO_BREAK_GLASS_EMAILS`). Password sessions already open stay valid until they expire. See [docs/SSO.md](docs/SSO.md).
+- **Community tier** now shows the live Models and GPU boards (1 GPU host); it stores no observability history. GPU hosts beyond the plan show `plan_limit`.
+- **Upstream headers:** the gateway no longer forwards the browser `Cookie` and `X-CSRF-Token` headers to model backends, and fallback-chain targets receive only their own API key. If a backend relied on either, configure its key on the server instead.
+
 ## Upgrading to v2.2.8: internal LLM calls in Traces
 
 Gateway, frontend and `llm-gpu-agent` are `2.2.8`; no migrations or new settings. Restart every replica.

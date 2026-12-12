@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-12
+
+Release Notes: MCP gateway (beta) with OAuth for MCP clients and upstream servers, OIDC single sign-on (Pro), prefix-cache-aware routing, live observability on Community, and a provider catalog with Azure OpenAI, AWS Bedrock and Google Vertex adapters. Two security fixes: backend API keys and the browser session no longer leak to other upstreams. Gateway, frontend and `llm-gpu-agent` are 2.7.0; migrations 027–029.
+
 ### 🔒 Security
 
 - **Fallback chains no longer send one backend's API key to another.** When the primary backend failed and a fallback-chain target answered, the request to that target carried the primary backend's `Authorization` header (for example an OpenAI key sent to Groq). Each chain target now gets only its own key (or the project's key for it), and recovery replays after a fallback use the target's key too.
