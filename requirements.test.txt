@@ -251,7 +251,7 @@ requests==2.34.2
     #   opentelemetry-exporter-otlp-proto-http
 respx==0.23.1
     # via llm-gateway (pyproject.toml)
-sqlalchemy==2.1.9
+sqlalchemy==2.1.10
     # via
     #   alembic
     #   fastapi-users-db-sqlalchemy
