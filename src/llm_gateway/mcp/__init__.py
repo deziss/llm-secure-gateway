@@ -13,7 +13,8 @@ Modules:
     models        SQLModel tables (migration 028_mcp_gateway)
     registry      server CRUD, tool cache, definition pinning
     client        pooled upstream client, both protocol eras
-    upstream_auth credentials the gateway sends upstream (none / static in M1)
+    upstream_auth credentials the gateway sends upstream (none, static, and the OAuth modes)
+    upstream_oauth M4/M5: client_credentials, per-user oauth_user, RFC 8693 token exchange
     governance    tool permissions (key -> owner -> server default)
     quota         license quota (Community: 2 servers)
     auth          who may call /mcp (API key or gateway-minted OAuth token)
@@ -21,4 +22,5 @@ Modules:
     tokens        M3: ES256 access tokens, signing keys, rotating refresh tokens, one-time values
     clients       M3: CIMD / pre-registered / DCR OAuth clients
     oauth_server  M3: RFC 9728 / 8414 metadata, /oauth/*, consent API, /mcp token validator
+    ema           M5: ID-JAG validation for the jwt-bearer grant (Enterprise-Managed Authorization)
 """

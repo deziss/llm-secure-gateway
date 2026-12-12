@@ -214,15 +214,19 @@ async def approve_tool(session: AsyncSession, tool: McpTool, by: str) -> McpTool
     return tool
 
 
-async def refresh_server(session: AsyncSession, server: McpServer, *, client=None) -> dict:
-    """Discover the upstream and sync its tools. Records status on the server row."""
+async def refresh_server(session: AsyncSession, server: McpServer, *, client=None, principal: Any = None) -> dict:
+    """Discover the upstream and sync its tools. Records status on the server row.
+
+    ``principal`` matters for per-user upstreams (oauth_user, token_exchange):
+    the tools are listed with that user's credential (the admin's own account).
+    """
     from .client import UpstreamError, get_upstream_client
 
     client = client or get_upstream_client()
     now = _utcnow()
     try:
-        info = await client.discover(server)
-        tools = await client.list_tools(server)
+        info = await client.discover(server, principal=principal)
+        tools = await client.list_tools(server, principal=principal)
     except UpstreamError as exc:
         server.status = "error"
         server.last_error = str(exc)[:512]

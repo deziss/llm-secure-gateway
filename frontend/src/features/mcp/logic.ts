@@ -1,5 +1,5 @@
 import type { Health } from "@/components/ui/status";
-import type { AuthMode, Effect, McpServer, ToolDefinition } from "./api";
+import type { AuthMode, Effect, McpOAuthSettings, McpServer, ToolDefinition } from "./api";
 
 export type FormErrors = Record<string, string>;
 
@@ -11,6 +11,14 @@ export interface ServerValues {
   authMode: AuthMode;
   headerName: string;
   secret: string;
+  /** OAuth modes (client_credentials, oauth_user, token_exchange). */
+  clientId: string;
+  authorizationServer: string;
+  tokenEndpoint: string;
+  authorizationEndpoint: string;
+  scope: string;
+  audience: string;
+  clientRegistration: NonNullable<McpOAuthSettings["client_registration"]>;
   allowPrivate: boolean;
   defaultEffect: Effect;
   timeoutS: string;
@@ -28,6 +36,13 @@ export function emptyServer(): ServerValues {
     authMode: "none",
     headerName: "Authorization",
     secret: "",
+    clientId: "",
+    authorizationServer: "",
+    tokenEndpoint: "",
+    authorizationEndpoint: "",
+    scope: "",
+    audience: "",
+    clientRegistration: "auto",
     allowPrivate: false,
     defaultEffect: "deny",
     timeoutS: "30",
@@ -35,16 +50,38 @@ export function emptyServer(): ServerValues {
   };
 }
 
+export const AUTH_MODES: { value: AuthMode; label: string }[] = [
+  { value: "none", label: "None" },
+  { value: "static", label: "Static header" },
+  { value: "client_credentials", label: "OAuth client credentials" },
+  { value: "oauth_user", label: "OAuth, each user's own account" },
+  { value: "token_exchange", label: "OAuth token exchange (RFC 8693)" },
+];
+
+export const isOAuthMode = (m: AuthMode) =>
+  m === "client_credentials" || m === "oauth_user" || m === "token_exchange";
+
+const knownMode = (m: string): AuthMode =>
+  (AUTH_MODES.find((x) => x.value === m)?.value ?? "none") as AuthMode;
+
 export function serverToValues(s: McpServer): ServerValues {
+  const o = s.oauth ?? {};
   return {
     slug: s.slug,
     name: s.name,
     url: s.url,
     description: s.description ?? "",
-    authMode: s.auth_mode === "static" ? "static" : "none",
+    authMode: knownMode(s.auth_mode),
     headerName: s.header_name ?? "Authorization",
     // Masked value: sent back unchanged means "keep the stored credential".
     secret: s.secret ?? "",
+    clientId: o.client_id ?? "",
+    authorizationServer: o.authorization_server ?? "",
+    tokenEndpoint: o.token_endpoint ?? "",
+    authorizationEndpoint: o.authorization_endpoint ?? "",
+    scope: o.scope ?? "",
+    audience: o.audience ?? "",
+    clientRegistration: o.client_registration ?? "auto",
     allowPrivate: s.allow_private,
     defaultEffect: s.default_effect,
     timeoutS: String(s.timeout_s),
@@ -69,6 +106,25 @@ export function validateServer(
     if (!v.secret.trim() && !opts.hasSecret)
       e.secret = "Enter the value the gateway sends upstream.";
   }
+  if (isOAuthMode(v.authMode)) {
+    for (const [k, val] of [
+      ["authorizationServer", v.authorizationServer],
+      ["tokenEndpoint", v.tokenEndpoint],
+      ["authorizationEndpoint", v.authorizationEndpoint],
+    ] as const) {
+      if (val.trim() && !/^https?:\/\/[^\s/]+/i.test(val.trim())) e[k] = "Enter an https URL.";
+    }
+    if (v.authMode === "client_credentials" && !v.clientId.trim())
+      e.clientId = "The client ID the upstream issued to the gateway.";
+    if (
+      v.authMode === "oauth_user" &&
+      v.clientRegistration === "preregistered" &&
+      !v.clientId.trim()
+    )
+      e.clientId = "Enter the client ID the upstream registered for the gateway.";
+    if (v.authorizationEndpoint.trim() && !v.tokenEndpoint.trim())
+      e.tokenEndpoint = "An authorization endpoint override needs the token endpoint too.";
+  }
   const t = Number(v.timeoutS);
   if (!Number.isFinite(t) || t < 1 || t > 300) e.timeoutS = "Between 1 and 300 seconds.";
   return e;
@@ -89,6 +145,21 @@ export function toServerPayload(v: ServerValues, opts: { editing: boolean }) {
   if (v.authMode === "static") {
     body.header_name = v.headerName.trim();
     if (v.secret.trim()) body.secret = v.secret.trim();
+  }
+  if (isOAuthMode(v.authMode)) {
+    const oauth: McpOAuthSettings = {};
+    const put = (k: keyof McpOAuthSettings, val: string) => {
+      if (val.trim()) (oauth as Record<string, string>)[k] = val.trim();
+    };
+    put("client_id", v.clientId);
+    put("authorization_server", v.authorizationServer);
+    put("token_endpoint", v.tokenEndpoint);
+    put("authorization_endpoint", v.authorizationEndpoint);
+    put("scope", v.scope);
+    put("audience", v.audience);
+    if (v.authMode === "oauth_user") oauth.client_registration = v.clientRegistration;
+    body.oauth = oauth;
+    if (v.clientId.trim() && v.secret.trim()) body.secret = v.secret.trim();
   }
   return body;
 }

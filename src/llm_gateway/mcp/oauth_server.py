@@ -8,10 +8,13 @@ loopback for local development):
 ``GET /.well-known/oauth-authorization-server``         RFC 8414 authorization server metadata
 ``GET /oauth/authorize``                                authorization request -> consent page
 ``GET/POST /auth/mcp/consent``                          consent API (login cookie + CSRF)
-``POST /oauth/token``                                   authorization_code (PKCE S256) / refresh_token
+``POST /oauth/token``                                   authorization_code (PKCE S256) / refresh_token /
+                                                        jwt-bearer ID-JAG (M5, with MCP_TRUSTED_ISSUERS)
 ``POST /oauth/revoke``                                  RFC 7009
 ``GET /oauth/jwks.json``                                signing keys
 ``POST /oauth/register``                                RFC 7591, only with MCP_OAUTH_DCR_ENABLED
+``GET /oauth/client-metadata.json``                     M4: the gateway's own CIMD, as a client of
+                                                        upstream authorization servers (oauth_user)
 =====================================================  =========================================
 
 Security decisions (MCP authorization spec, OAuth 2.1, RFC 9700):
@@ -30,6 +33,10 @@ Security decisions (MCP authorization spec, OAuth 2.1, RFC 9700):
   ``iss`` (RFC 9207). Errors before consent redirect without ``state``.
 * Codes live 60 s and are consumed atomically; redeeming one twice revokes the
   grant that the first redemption created.
+* Clients registered through DCR cannot start an authorization until a manager
+  marks them trusted (``MCP_OAUTH_DCR_REQUIRE_APPROVAL``, default on): an
+  anonymous registration must not be able to put a phishing redirect URI in
+  front of users.
 """
 
 from __future__ import annotations
@@ -55,6 +62,7 @@ from sqlmodel import select
 from ..auth.users import current_active_user
 from ..database import get_session
 from . import clients as cl
+from . import ema
 from . import tokens as tk
 from .auth import OAuthPrincipal, register_token_validator
 from .models import McpOAuthClient, McpOAuthConsent, McpOAuthGrant, McpOAuthRefreshToken
@@ -140,7 +148,8 @@ async def authorization_server_metadata() -> JSONResponse:
         "jwks_uri": f"{base}/oauth/jwks.json",
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": ["authorization_code", "refresh_token"]
+        + ([ema.GRANT_JWT_BEARER] if ema.enabled() else []),
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": auth_methods,
         "revocation_endpoint_auth_methods_supported": auth_methods,
@@ -151,6 +160,15 @@ async def authorization_server_metadata() -> JSONResponse:
     if cl.dcr_enabled():
         doc["registration_endpoint"] = f"{base}/oauth/register"
     return JSONResponse(doc, headers={"Cache-Control": "public, max-age=300"})
+
+
+@router.get("/oauth/client-metadata.json")
+async def gateway_client_metadata() -> JSONResponse:
+    """The gateway's Client ID Metadata Document toward upstream authorization servers (oauth_user)."""
+    _require_enabled()
+    from .upstream_oauth import client_metadata_document
+
+    return JSONResponse(client_metadata_document(), headers={"Cache-Control": "public, max-age=3600"})
 
 
 @router.get("/oauth/jwks.json")
@@ -224,6 +242,10 @@ async def authorize(request: Request, session: AsyncSession = Depends(get_sessio
         client = await cl.resolve_client(session, q.get("client_id"))
     except cl.ClientError as exc:
         return _error_page("Unknown or invalid client", str(exc))
+    if client.row.kind == cl.KIND_DCR and not client.row.trusted and cl.dcr_requires_approval():
+        return _error_page("Client not approved yet",
+                           "This app registered itself and is waiting for a gateway administrator to approve it.",
+                           status=403)
     registered = list(client.row.redirect_uris or [])
     redirect_uri = q.get("redirect_uri")
     if not redirect_uri and len(registered) == 1:
@@ -562,7 +584,51 @@ async def token_endpoint(request: Request, session: AsyncSession = Depends(get_s
             return _token_error("invalid_grant", "refresh token is invalid, expired or revoked")
         return await _token_response(session, grant, new_refresh)
 
+    if grant_type == ema.GRANT_JWT_BEARER and ema.enabled():
+        return await _jwt_bearer(session, request, client, form)
+
     return _token_error("unsupported_grant_type", "grant_type must be authorization_code or refresh_token")
+
+
+async def _jwt_bearer(session: AsyncSession, request: Request, client: McpOAuthClient, form: dict) -> JSONResponse:
+    """Enterprise-Managed Authorization: an ID-JAG from a trusted IdP for this client (no consent screen)."""
+    client_id = client.client_id  # read before validation, which may roll the session back
+    try:
+        claims = await ema.validate_id_jag(session, form.get("assertion") or "", client_id=client_id)
+    except ema.EmaError as exc:
+        _audit("mcp.oauth.id_jag", f"mcp-client:{client_id}", "mcp-oauth:token", "deny", request,
+               reason=exc.description)
+        return _token_error(exc.error, exc.description)
+    claimed = ema.resource_claim(claims)
+    if claimed and form.get("resource") and form["resource"] != claimed:
+        return _token_error("invalid_target", "resource does not match the assertion")
+    resource = claimed or form.get("resource") or f"{tk.issuer()}/mcp"
+    if not await _resource_ok(session, resource):
+        return _token_error("invalid_target", "resource is not an MCP endpoint of this gateway")
+    scopes = _parse_scopes(form.get("scope") or ema.scope_claim(claims))
+    if scopes is None:
+        return _token_error("invalid_scope", "supported scope: " + " ".join(tk.SUPPORTED_SCOPES))
+    user = await ema.map_user(session, claims)
+    if user is None:
+        _audit("mcp.oauth.id_jag", f"idp:{claims['iss']}", "mcp-oauth:token", "deny", request,
+               reason="no gateway user for this identity")
+        return _token_error("invalid_grant", "no active gateway user matches this identity")
+    grant = McpOAuthGrant(
+        id=tk.new_grant_id(), user_id=user.id, client_id=client_id,
+        owner_id=await ema.default_owner(session, user), resource=resource, scopes=scopes,
+        grant_type="jwt-bearer", created_at=_utcnow(), last_used_at=_utcnow(),
+    )
+    session.add(grant)
+    await session.commit()
+    tk.invalidate_grant(grant.id)
+    if not await tk.grant_is_active(session, grant.id):
+        await tk.revoke_grant(session, grant.id, "inactive")
+        await session.commit()
+        return _token_error("invalid_grant", "authorization is no longer valid")
+    _audit("mcp.oauth.token", f"user:{user.id}", f"mcp-grant:{grant.id}", "allow", request,
+           client_id=client_id, mcp_resource=resource, grant_type="jwt-bearer", idp=claims["iss"])
+    # No refresh token: the client asks its IdP for a new ID-JAG instead.
+    return await _token_response(session, grant, None)
 
 
 @router.post("/oauth/revoke")

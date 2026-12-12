@@ -12,8 +12,10 @@ import {
   loginRedirectFor,
   parseRedirectUris,
   resourceLabel,
+  safeAuthorizeUrl,
   safeClientRedirect,
   scopeDescription,
+  upstreamResult,
   validRid,
 } from "@/features/mcp/oauth-logic";
 import { safeNext } from "@/routes/login";
@@ -200,5 +202,31 @@ describe("ConsentPage", () => {
     renderPage();
     expect(await screen.findByText(/don't belong to any project/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+  });
+});
+
+describe("upstream accounts logic", () => {
+  test("callback result toast", () => {
+    expect(upstreamResult({})).toBeNull();
+    expect(upstreamResult({ upstream: "files", status: "connected" })).toEqual({
+      ok: true,
+      message: 'Connected your account for "files"',
+    });
+    const err = upstreamResult({ upstream: "files", status: "error", reason: "mismatch" });
+    expect(err?.ok).toBe(false);
+    expect(err?.message).toContain("another account");
+    // Unknown reasons never echo attacker-chosen text.
+    const odd = upstreamResult({ status: "error", reason: "<script>" });
+    expect(odd?.message).not.toContain("<script>");
+  });
+
+  test("only https (or loopback http) authorization URLs are followed", () => {
+    expect(safeAuthorizeUrl("https://as.example.com/authorize?x=1")).toBe(
+      "https://as.example.com/authorize?x=1",
+    );
+    expect(safeAuthorizeUrl("http://127.0.0.1:9000/authorize")).not.toBeNull();
+    expect(safeAuthorizeUrl("http://as.example.com/authorize")).toBeNull();
+    expect(safeAuthorizeUrl("javascript:alert(1)")).toBeNull();
+    expect(safeAuthorizeUrl(42)).toBeNull();
   });
 });

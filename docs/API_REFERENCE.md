@@ -932,10 +932,15 @@ client setup: [MCP.md](MCP.md#oauth-for-mcp-clients).
 | `GET /oauth/authorize` | none (redirects to the consent page) | `response_type=code`, `client_id`, `redirect_uri`, `code_challenge` + `code_challenge_method=S256`, `state`, `resource`, `scope=mcp:tools` |
 | `GET /auth/mcp/consent?rid=` | login cookie | Request details; sets the `__Host-mcp_consent` binding cookie |
 | `POST /auth/mcp/consent` | login cookie + `X-CSRF-Token` + binding cookie | `{rid, decision: "approve"\|"deny", owner_id}` returns `{redirect_to}` |
-| `POST /oauth/token` | client (`none`, `client_secret_basic`, `client_secret_post`) | Form-encoded `authorization_code` (with `code_verifier`, `redirect_uri`) or `refresh_token`; `Cache-Control: no-store` |
+| `POST /oauth/token` | client (`none`, `client_secret_basic`, `client_secret_post`) | Form-encoded `authorization_code` (with `code_verifier`, `redirect_uri`), `refresh_token`, or `urn:ietf:params:oauth:grant-type:jwt-bearer` with `assertion=<ID-JAG>` (only with `MCP_TRUSTED_ISSUERS`; no refresh token issued); `Cache-Control: no-store` |
 | `POST /oauth/revoke` | client | RFC 7009; revokes the connection the token belongs to; always `200` |
 | `GET /oauth/jwks.json` | none | ES256 public keys |
-| `POST /oauth/register` | none, rate limited | RFC 7591, only with `MCP_OAUTH_DCR_ENABLED=true` |
+| `POST /oauth/register` | none, rate limited | RFC 7591, only with `MCP_OAUTH_DCR_ENABLED=true`; the client cannot authorize until trusted (`MCP_OAUTH_DCR_REQUIRE_APPROVAL`) |
+| `GET /oauth/client-metadata.json` | none | The gateway's own client metadata document toward upstream authorization servers |
+| `POST /auth/mcp/upstream/{slug}/connect` | login cookie + `X-CSRF-Token` | Start connecting the user's account on an `oauth_user` server; returns `{authorize_url}` |
+| `GET /auth/mcp/upstream/callback` | login cookie (same user that started) | Upstream redirect target: checks `state` and `iss`, stores the tokens encrypted, redirects to `/connected-apps?upstream=<slug>&status=connected\|error&reason=` |
+| `GET /admin/mcp/me/upstream-accounts` | login cookie | The user's `oauth_user` servers: `{slug, name, available, connected, connected_at, issuer, scopes, expires_at, refreshable}` |
+| `DELETE /admin/mcp/me/upstream-accounts/{slug}` | login cookie + `X-CSRF-Token` | Disconnect (deletes the stored tokens); `204`, `404` when not connected |
 
 Token response: `{"access_token", "token_type": "Bearer", "expires_in": 600, "refresh_token", "scope": "mcp:tools"}`.
 Errors follow RFC 6749 (`invalid_request`, `invalid_client` (401), `invalid_grant`,
@@ -945,6 +950,15 @@ Errors follow RFC 6749 (`invalid_request`, `invalid_client` (401), `invalid_gran
 `WWW-Authenticate: Bearer resource_metadata="<MCP_PUBLIC_URL>/.well-known/oauth-protected-resource/mcp", scope="mcp:tools"`
 (`, error="invalid_token"` when a token was presented); a token without `mcp:tools` gets
 `403` with `error="insufficient_scope"`.
+
+`oauth_user` servers the caller has not connected are left out of `tools/list` and named in
+`result._meta["io.llm-secure-gateway/unconnectedServers"]` (`[{server, name, connectUrl}]`).
+`tools/call` to one returns `{"isError": true}` with the connect link. When the client declared
+`capabilities.elicitation.url` the answer depends on its protocol era: a 2026-07-28 client gets
+an `InputRequiredResult` (`resultType: "input_required"`, `inputRequests.connect_<slug>` =
+`{method: "elicitation/create", params: {mode: "url", url, message}}`); a 2025-11-25 client gets
+JSON-RPC error `-32042` with `data.elicitations[0] = {mode: "url", url, elicitationId, message}`.
+`-32042` is retired in 2026-07-28 and is never sent to modern-era clients.
 
 Admin routes (`/admin/mcp-clients`, `/admin/mcp-grants`, `/admin/mcp/me/connections`) are
 listed in [MCP.md](MCP.md#admin-api).

@@ -15,7 +15,9 @@ an optional secret is shown once and stored as SHA-256 (256-bit random, so a
 fast hash is fine).
 
 **DCR** (RFC 7591) is off unless ``MCP_OAUTH_DCR_ENABLED=true``, and is rate
-limited per IP. The MCP spec now prefers CIMD.
+limited per IP. Registered clients start untrusted and cannot authorize until a
+manager approves (trusts) them, unless ``MCP_OAUTH_DCR_REQUIRE_APPROVAL=false``.
+The MCP spec now prefers CIMD.
 """
 
 from __future__ import annotations
@@ -69,6 +71,11 @@ def _env_bool(name: str) -> bool:
 
 def dcr_enabled() -> bool:
     return _env_bool("MCP_OAUTH_DCR_ENABLED")
+
+
+def dcr_requires_approval() -> bool:
+    """DCR clients wait for a manager's "trusted" mark before they can authorize (default on)."""
+    return os.getenv("MCP_OAUTH_DCR_REQUIRE_APPROVAL", "true").strip().lower() not in ("0", "false", "no")
 
 
 def cimd_cache_seconds() -> int:

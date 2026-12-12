@@ -107,3 +107,42 @@ export function parseRedirectUris(text: string): { uris: string[]; error: string
   }
   return { uris, error: null };
 }
+
+const UPSTREAM_REASONS: Record<string, string> = {
+  expired: "The connection attempt expired or was already used. Try again.",
+  mismatch: "This connection was started by another account. Start it again yourself.",
+  denied: "The connection was cancelled at the upstream service.",
+  issuer: "The upstream answered from an unexpected authorization server, so nothing was saved.",
+  invalid: "The upstream sent an invalid response.",
+  failed: "The upstream service refused the connection.",
+};
+
+/** Toast text for the redirect back from an upstream authorization (?upstream=&status=&reason=). */
+export function upstreamResult(search: {
+  upstream?: string;
+  status?: string;
+  reason?: string;
+}): { ok: boolean; message: string } | null {
+  if (!search.status) return null;
+  const name = search.upstream ? `"${search.upstream}"` : "the MCP server";
+  if (search.status === "connected")
+    return { ok: true, message: `Connected your account for ${name}` };
+  return {
+    ok: false,
+    message: `Could not connect ${name}. ${UPSTREAM_REASONS[search.reason ?? ""] ?? UPSTREAM_REASONS.failed}`,
+  };
+}
+
+/** Only follow authorization URLs on https (or loopback http in development). */
+export function safeAuthorizeUrl(target: unknown): string | null {
+  if (typeof target !== "string" || target.length > 8192) return null;
+  let url: URL;
+  try {
+    url = new URL(target);
+  } catch {
+    return null;
+  }
+  if (url.protocol === "https:") return url.toString();
+  if (url.protocol === "http:" && safeClientRedirect(target) !== null) return url.toString();
+  return null;
+}

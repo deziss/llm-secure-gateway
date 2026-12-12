@@ -125,3 +125,31 @@ export const revokeGrant = (gid: string) =>
   api(`/admin/mcp-grants/${enc(gid)}`, { method: "DELETE" });
 export const revokeMyConnection = (gid: string) =>
   api(`/admin/mcp/me/connections/${enc(gid)}`, { method: "DELETE" });
+
+/** M4: the signed-in user's own accounts on oauth_user upstream servers. */
+export interface UpstreamAccount {
+  slug: string;
+  name: string;
+  description: string | null;
+  /** Enabled and within the plan quota. */
+  available: boolean;
+  connected: boolean;
+  connected_at: string | null;
+  issuer: string | null;
+  scopes: string[];
+  expires_at: string | null;
+  refreshable: boolean;
+}
+
+export const upstreamKeys = { mine: ["mcp", "my-upstream-accounts"] as const };
+
+export const myUpstreamAccountsQuery = queryOptions({
+  queryKey: upstreamKeys.mine,
+  queryFn: () => api<UpstreamAccount[]>("/admin/mcp/me/upstream-accounts"),
+});
+
+/** CSRF-protected POST; the browser then goes to the returned upstream authorization URL. */
+export const connectUpstream = (slug: string) =>
+  api<{ authorize_url: string }>(`/auth/mcp/upstream/${enc(slug)}/connect`, { method: "POST" });
+export const disconnectUpstream = (slug: string) =>
+  api(`/admin/mcp/me/upstream-accounts/${enc(slug)}`, { method: "DELETE" });

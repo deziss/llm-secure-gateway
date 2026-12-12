@@ -5,9 +5,8 @@ Clients connect to one endpoint with a gateway API key. The gateway lists the to
 server the key may use, checks each call against per-key and per-project rules, pins tool
 definitions, and calls the upstream with credentials the client never sees.
 
-Status: **2.6.0 betas M1 to M3** (this page). Upstream OAuth (M4), ID-JAG and token
-exchange (M5) and the inspector conformance runs (M6) are not shipped yet; see
-[What is not here yet](#what-is-not-here-yet).
+Status: **2.6.0 betas M1 to M5** (this page). The inspector conformance runs (M6) are not
+shipped yet; see [What is not here yet](#what-is-not-here-yet).
 
 | | Community | Pro / Enterprise |
 |---|---|---|
@@ -76,9 +75,11 @@ A browser request with an `Origin` header must match the gateway's own origin or
   names the endpoint `/mcp/<slug>`.
 - **URL**: the server's Streamable HTTP endpoint. `https` only, unless the server is private
   (below).
-- **Upstream authentication**: *None*, or *Static header* (for example
-  `Authorization: Bearer <token>` or `X-Api-Key: <token>`). The value is stored encrypted with
-  `ENCRYPTION_KEY` and shown masked. The client's own key is never forwarded.
+- **Upstream authentication**: *None*, *Static header* (for example
+  `Authorization: Bearer <token>` or `X-Api-Key: <token>`), or one of the OAuth modes in
+  [Upstream OAuth](#upstream-oauth): *client credentials*, *each user's own account*
+  (`oauth_user`) or *token exchange*. Secrets are stored encrypted with `ENCRYPTION_KEY` and
+  shown masked. The client's own key or token is never forwarded.
 - **Tools without a rule**: *Deny* (default) or *Allow*.
 - **Private network server**: allows loopback, RFC 1918, CGNAT and IPv6 ULA addresses (and
   plain `http`). It also needs `MCP_ALLOW_PRIVATE_UPSTREAMS=true` on the gateway.
@@ -96,6 +97,61 @@ never used. Always blocked, whatever the flags: `0.0.0.0/8`, link-local (`169.25
 multicast, reserved ranges, and IPv6 forms that embed IPv4 (IPv4-mapped, 6to4, NAT64,
 Teredo). Redirects are not followed. Responses are capped in size (4 MiB default) and time
 (the server's timeout).
+
+### Upstream OAuth
+
+The gateway can be an OAuth client of the upstream's authorization server. It never forwards
+the MCP client's token (no token passthrough); the upstream sees only tokens issued to the
+gateway.
+
+**Finding the authorization server.** Set **Authorization server** (its issuer URL), or
+leave it empty: the gateway calls the upstream without credentials, reads
+`resource_metadata` from its `401` (RFC 9728, falling back to
+`/.well-known/oauth-protected-resource`), then fetches the authorization server metadata
+(RFC 8414 or OpenID). The metadata's `issuer` must equal the URL asked for, and the protected
+resource metadata must name this upstream. For air-gapped installs set the **token endpoint**
+(and, for `oauth_user`, the **authorization endpoint**) by hand; no discovery happens. Every
+fetch goes through the SSRF guard. The `resource` parameter (RFC 8707) is the upstream's
+canonical URL.
+
+| Mode | Credential the upstream sees | Notes |
+|---|---|---|
+| `client_credentials` | One token for the whole gateway (client credentials grant) | Needs a client ID (and usually a secret, sent with HTTP Basic). Cached until 60 s before it expires; concurrent calls share one fetch. A `401` from the upstream fetches a new token once. |
+| `oauth_user` | Each user's own account | Users connect under **Connected apps > Upstream accounts**. See below. |
+| `token_exchange` | A token the upstream AS issues in exchange for a gateway-signed assertion about the user (RFC 8693) | Needs `MCP_PUBLIC_URL`. The assertion is an ES256 JWT (`iss` = `MCP_PUBLIC_URL`, `sub` = gateway user id, `email`, `aud` = the AS issuer, 2 minutes) signed with the gateway's MCP key, verifiable at `/oauth/jwks.json`. Configure the upstream AS to trust that issuer. Cached per user. |
+
+**`oauth_user`: per-user accounts.**
+
+- Only a signed-in gateway user can start a connection, with the **Connect** button
+  (a CSRF-protected `POST /auth/mcp/upstream/<server>/connect`). An MCP client never starts it:
+  when a user has not connected, the client only gets a link to the Connected apps page.
+  This is the confused-deputy protection.
+- The gateway identifies itself to the upstream AS with its own **client metadata document**
+  at `<MCP_PUBLIC_URL>/oauth/client-metadata.json` (redirect URI
+  `<MCP_PUBLIC_URL>/auth/mcp/upstream/callback`), or a **pre-registered client ID** (and
+  secret) you enter, or **dynamic registration** at the upstream if you choose it for that
+  server. With *Automatic*, a client ID you entered wins; otherwise the metadata document is
+  used when the AS advertises `client_id_metadata_document_supported`.
+- PKCE `S256` is always used; an AS that does not advertise it is refused. `state` is single
+  use, expires after 10 minutes and is bound to the user and server that started the flow,
+  so a callback link from someone else's flow is refused. The callback checks `iss`
+  (RFC 9207): a different issuer, or a missing one when the AS advertises support, is refused.
+- Access and refresh tokens are stored encrypted in `mcp_upstream_tokens`, one row per user
+  and server, with the issuer, token endpoint and client ID used. Refresh happens before
+  expiry or once after an upstream `401`, under a row lock (`SELECT ... FOR UPDATE` on
+  Postgres) so replicas refresh once. A refused refresh (`invalid_grant`) deletes the account;
+  the user connects again.
+- `tools/list` hides servers the caller has not connected and names them in
+  `result._meta["io.llm-secure-gateway/unconnectedServers"]` with a `connectUrl`. A
+  `tools/call` to such a server returns an `isError` result with the link. When the client
+  declared URL-mode elicitation (`capabilities.elicitation.url`) it gets a `url` elicitation
+  instead: an `InputRequiredResult` for 2026-07-28 clients, or the error `-32042` (with an
+  `elicitationId`) for 2025-11-25 clients. `-32042` is retired in 2026-07-28 and is never sent
+  to a modern-era client.
+- API-key callers act as the user their project belongs to (`Owner.user_id`); a key with no
+  linked user cannot use `oauth_user` servers. To list a new server's tools, the admin
+  connects their own account first and then uses **Refresh from server**.
+- Changing the server's URL or auth mode deletes the stored accounts; deleting a gateway user deletes their stored accounts (`mcp_upstream_tokens.user_id` is a foreign key to `user.id` with `ON DELETE CASCADE`).
 
 ## Tool permissions
 
@@ -217,10 +273,11 @@ OAuth endpoint answers `404` and `/mcp` stays API-key only.
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata: code flow only, PKCE `S256` only, `client_id_metadata_document_supported`, `authorization_response_iss_parameter_supported` |
 | `GET /oauth/authorize` | Authorization request; sends the browser to the consent page |
 | `/oauth/consent` (page), `GET/POST /auth/mcp/consent` (API) | Consent with the normal gateway login (password or SSO) |
-| `POST /oauth/token` | `authorization_code` (PKCE) and `refresh_token` |
+| `POST /oauth/token` | `authorization_code` (PKCE), `refresh_token`, and `urn:ietf:params:oauth:grant-type:jwt-bearer` with an ID-JAG when `MCP_TRUSTED_ISSUERS` is set |
 | `POST /oauth/revoke` | RFC 7009 |
 | `GET /oauth/jwks.json` | Public signing keys |
 | `POST /oauth/register` | RFC 7591, only with `MCP_OAUTH_DCR_ENABLED=true` |
+| `GET /oauth/client-metadata.json` | The gateway's own client metadata document, as a client of upstream authorization servers (`oauth_user`) |
 
 ### The flow
 
@@ -269,11 +326,46 @@ credentials (no token passthrough).
   shown once, stored hashed).
 - **Dynamic client registration (RFC 7591)** is off by default and deprecated in the MCP
   spec. `MCP_OAUTH_DCR_ENABLED=true` enables `/oauth/register` (10 registrations per IP per
-  hour, public clients only, unverified).
+  hour, public clients only). A registered client cannot start an authorization until a
+  manager marks it trusted under **MCP clients** (the user sees an error page, never a
+  redirect); `MCP_OAUTH_DCR_REQUIRE_APPROVAL=false` lifts that and only warns on the consent
+  page.
 
 Redirect URIs must match exactly, except `http://127.0.0.1`/`localhost` URIs, which match
 on any port (native apps pick a free port). An unknown client or an unregistered redirect
 URI gets an error page, never a redirect.
+
+### Enterprise-Managed Authorization (ID-JAG)
+
+With an enterprise IdP that issues Identity Assertion JWT Authorization Grants (ID-JAG), an
+MCP client can get a gateway token without a consent screen: the IdP's policy decides.
+List the IdP in **`MCP_TRUSTED_ISSUERS`**, a JSON array:
+
+```bash
+MCP_TRUSTED_ISSUERS='[{"issuer": "https://login.example.com", "jwks_uri": "https://login.example.com/keys"}]'
+```
+
+`jwks_uri` is optional (discovered from the issuer's metadata). `"trust_email": true` maps
+users by email even without `email_verified`; `"allow_private": true` (with
+`MCP_ALLOW_PRIVATE_UPSTREAMS=true`) allows an IdP on a private address. The authorization
+server metadata then lists the `jwt-bearer` grant.
+
+The client sends `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` and
+`assertion=<ID-JAG>` to `/oauth/token` (with its normal client authentication). The gateway
+checks:
+
+- header `typ: oauth-id-jag+jwt` and an asymmetric algorithm (RS*, PS*, ES*, EdDSA);
+- `iss` is a trusted issuer and the signature verifies against its JWKS (cached 10 minutes;
+  an unknown `kid` refetches at most once a minute);
+- `aud` is `MCP_PUBLIC_URL`, `client_id` is the authenticated client, `exp`/`iat` are current
+  and the assertion lives at most an hour;
+- `jti` was not used before (replays are refused);
+- `resource` (claim or form) is one of this gateway's MCP endpoints, and `scope` is `mcp:tools`.
+
+The user is the gateway user linked to that issuer and `sub` through SSO, else the active
+user with the same email when the assertion says `email_verified: true` (or the issuer has
+`trust_email`). Nobody is created. The token acts for the user's personal project, else their
+first project by name. No refresh token is issued: the client asks its IdP for a new ID-JAG.
 
 ### Client configuration with OAuth
 
@@ -313,6 +405,8 @@ client and give it the client ID (and secret).
 
 Every user sees the apps they connected under **Connected apps** and can disconnect them.
 Managers see every user's connections under **MCP clients** and can revoke any of them.
+The same page lists the user's **Upstream accounts** on `oauth_user` servers, with Connect
+and Disconnect.
 
 ## Admin API
 
@@ -334,6 +428,16 @@ All manager or admin, except the `/admin/mcp/me/...` routes (any signed-in user)
 | `POST /admin/mcp-clients/signing-keys/rotate` | Admin: new signing key now |
 | `GET /admin/mcp-grants`, `DELETE /admin/mcp-grants/{id}` | Every user's connections; revoke |
 | `GET /admin/mcp/me/connections`, `DELETE /admin/mcp/me/connections/{id}` | Any user: own connections |
+| `GET /admin/mcp/me/upstream-accounts`, `DELETE /admin/mcp/me/upstream-accounts/{slug}` | Any user: own `oauth_user` accounts; disconnect deletes the stored tokens |
+| `POST /auth/mcp/upstream/{slug}/connect` | Any signed-in user, CSRF token required: returns `{"authorize_url"}` to send the browser to |
+| `GET /auth/mcp/upstream/callback` | Upstream redirect target; redirects to `/connected-apps?upstream=<slug>&status=connected` or `status=error&reason=...` |
+
+Server bodies take `"oauth": {...}` for the OAuth modes: `authorization_server`,
+`token_endpoint`, `authorization_endpoint`, `issuer`, `scope`, `audience`, `resource`,
+`client_id`, `token_auth_method` (`client_secret_basic` default, `client_secret_post`, `none`),
+`client_registration` (`auto`, `cimd`, `preregistered`, `dcr`; `oauth_user`),
+`subject_token_type` and `assertion_audience` (`token_exchange`). The client secret is
+`secret`.
 
 ## Environment
 
@@ -349,6 +453,8 @@ All manager or admin, except the `/admin/mcp/me/...` routes (any signed-in user)
 | `MCP_CIMD_ALLOWED_HOSTS` | empty (any host) | Hosts allowed to serve client metadata documents (`*.example.com` wildcards) |
 | `MCP_CIMD_CACHE_SECONDS` | `3600` | How long a fetched client metadata document is reused |
 | `MCP_OAUTH_DCR_ENABLED` | `false` | Enable `/oauth/register` |
+| `MCP_OAUTH_DCR_REQUIRE_APPROVAL` | `true` | Registered clients need a manager's trust before they can authorize |
+| `MCP_TRUSTED_ISSUERS` | empty (grant off) | JSON list of IdPs whose ID-JAGs the `jwt-bearer` grant accepts |
 | `MCP_OAUTH_REFRESH_TTL_DAYS` | `30` | Refresh token lifetime (each use rotates it) |
 | `MCP_OAUTH_KEY_ROTATION_DAYS` | `90` | Signing key rotation period |
 | `MCP_OAUTH_RATE_LIMIT_RPM` | `120` | Requests per minute per OAuth connection on `/mcp` |
@@ -359,9 +465,8 @@ they expire.
 
 ## What is not here yet
 
-- **M4**: upstream `client_credentials` and per-user `oauth_user`.
-- **M5**: ID-JAG (`jwt-bearer`) and RFC 8693 token exchange. (Dynamic client registration
-  shipped in M3 behind `MCP_OAUTH_DCR_ENABLED`.)
+- Revoking upstream tokens at the upstream (RFC 7009) on disconnect: the gateway deletes its
+  copy only.
 - **M6**: MCP inspector `protocol-eras` and `security` recipes in CI, latency budget.
 - SSE streaming to clients and `subscriptions/listen`. `resources/*` and `prompts/*` are
   served only on `/mcp/<slug>`, not aggregated on `/mcp`.

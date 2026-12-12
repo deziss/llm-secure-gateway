@@ -93,4 +93,4 @@ async def test_slug_rules_and_ssrf_on_create(client):
     r = await client.post("/admin/mcp-servers", headers=CSRF,
                           json={"slug": "later", "url": "https://ok.example.com/mcp", "refresh": False,
                                 "auth_mode": "oauth_user"})
-    assert r.status_code == 422
+    assert r.status_code == 422  # oauth_user needs MCP_PUBLIC_URL (the callback), unset here

@@ -27,13 +27,16 @@ from ..database import get_session
 from ..mcp import registry
 from ..mcp.client import UpstreamError, get_upstream_client
 from ..mcp.governance import EFFECTS, SUBJECT_KEY, SUBJECT_OWNER, invalidate_rules_cache
-from ..mcp.models import McpServer, McpTool, McpToolPermission
+from ..mcp.models import McpServer, McpTool, McpToolPermission, McpUpstreamToken
 from ..mcp.quota import check_mcp_server_quota, mcp_server_limit
 from ..mcp.ssrf import SSRFError, effective_allow_private, private_upstreams_enabled, validate_url
 from ..mcp.upstream_auth import (
-    AUTH_MODES_LATER,
-    AUTH_MODES_M1,
+    AUTH_MODES,
+    AUTH_MODES_OAUTH,
+    OAUTH_CONFIG_KEYS,
+    PER_USER_MODES,
     UpstreamAuthError,
+    UserRef,
     decrypt_secrets,
     encrypt_secrets,
     validate_header_name,
@@ -69,6 +72,26 @@ def _audit(user, event: str, resource: str, **meta: Any) -> None:
 # --------------------------------------------------------------------------- #
 # Schemas
 # --------------------------------------------------------------------------- #
+class OAuthSettings(BaseModel):
+    """Non-secret settings of the OAuth upstream modes. The client secret goes in ``secret``."""
+
+    # Issuer of the upstream authorization server; omit to discover it from the server's 401 / PRM.
+    authorization_server: Optional[str] = Field(default=None, max_length=2048)
+    # Air-gapped overrides: skip discovery entirely.
+    token_endpoint: Optional[str] = Field(default=None, max_length=2048)
+    authorization_endpoint: Optional[str] = Field(default=None, max_length=2048)
+    issuer: Optional[str] = Field(default=None, max_length=2048)
+    scope: Optional[str] = Field(default=None, max_length=1024)
+    audience: Optional[str] = Field(default=None, max_length=2048)
+    resource: Optional[str] = Field(default=None, max_length=2048)
+    client_id: Optional[str] = Field(default=None, max_length=2048)
+    token_auth_method: Optional[Literal["client_secret_basic", "client_secret_post", "none"]] = None
+    client_registration: Optional[Literal["auto", "cimd", "preregistered", "dcr"]] = None
+    subject_token_type: Optional[Literal["urn:ietf:params:oauth:token-type:jwt",
+                                         "urn:ietf:params:oauth:token-type:id_token"]] = None
+    assertion_audience: Optional[str] = Field(default=None, max_length=2048)
+
+
 class ServerIn(BaseModel):
     slug: str = Field(min_length=1, max_length=32)
     name: Optional[str] = Field(default=None, max_length=128)
@@ -78,6 +101,7 @@ class ServerIn(BaseModel):
     auth_mode: str = "none"
     header_name: Optional[str] = None
     secret: Optional[str] = None
+    oauth: Optional[OAuthSettings] = None
     allow_private: bool = False
     default_effect: Literal["allow", "deny"] = "deny"
     timeout_s: float = Field(default=30.0, ge=1, le=300)
@@ -93,6 +117,7 @@ class ServerPatch(BaseModel):
     auth_mode: Optional[str] = None
     header_name: Optional[str] = None
     secret: Optional[str] = None
+    oauth: Optional[OAuthSettings] = None
     allow_private: Optional[bool] = None
     default_effect: Optional[Literal["allow", "deny"]] = None
     timeout_s: Optional[float] = Field(default=None, ge=1, le=300)
@@ -117,7 +142,9 @@ class PermissionIn(BaseModel):
 # Helpers
 # --------------------------------------------------------------------------- #
 def _server_out(s: McpServer, *, active: Optional[bool] = None, tool_counts: Optional[dict] = None) -> dict:
-    secret = decrypt_secrets(s.secrets_enc).get("value") if s.secrets_enc else None
+    stored = decrypt_secrets(s.secrets_enc) if s.secrets_enc else {}
+    secret = stored.get("value") or stored.get("client_secret")
+    cfg = s.auth_config or {}
     return {
         "id": s.id,
         "slug": s.slug,
@@ -131,6 +158,8 @@ def _server_out(s: McpServer, *, active: Optional[bool] = None, tool_counts: Opt
         "header_name": (s.auth_config or {}).get("header_name"),
         "has_secret": bool(secret),
         "secret": mask_secret(secret) if secret else None,
+        "oauth": {k: cfg[k] for k in OAUTH_CONFIG_KEYS if cfg.get(k)} if s.auth_mode in AUTH_MODES_OAUTH else None,
+        "per_user": s.auth_mode in PER_USER_MODES,
         "allow_private": s.allow_private,
         "private_upstreams_enabled": private_upstreams_enabled(),
         "default_effect": s.default_effect,
@@ -178,27 +207,88 @@ def _check_url(url: str, allow_private_flag: bool) -> str:
     return url
 
 
-def _apply_auth(server: McpServer, mode: Optional[str], header_name: Optional[str], secret: Optional[str]) -> None:
+_URL_KEYS = ("authorization_server", "token_endpoint", "authorization_endpoint", "issuer")
+
+
+def _clean_oauth(server: McpServer, oauth: Optional[OAuthSettings]) -> dict:
+    prev = dict(server.auth_config or {})
+    if oauth is None:
+        return {k: v for k, v in prev.items() if k in OAUTH_CONFIG_KEYS or k.startswith("dcr_")}
+    cfg: dict[str, Any] = {}
+    for k, v in oauth.model_dump(exclude_none=True).items():
+        v = v.strip() if isinstance(v, str) else v
+        if v in ("", None):
+            continue
+        if k in _URL_KEYS:
+            _check_url(v, server.allow_private)
+        cfg[k] = v
+    # A gateway client registered dynamically stays valid while the authorization server is the same.
+    if prev.get("authorization_server") == cfg.get("authorization_server") and \
+            prev.get("token_endpoint") == cfg.get("token_endpoint"):
+        cfg.update({k: v for k, v in prev.items() if k.startswith("dcr_")})
+    return cfg
+
+
+def _apply_auth(server: McpServer, mode: Optional[str], header_name: Optional[str], secret: Optional[str],
+                oauth: Optional[OAuthSettings] = None) -> None:
+    prev_mode = server.auth_mode
     if mode is not None:
         mode = mode.strip().lower()
-        if mode in AUTH_MODES_LATER:
-            raise HTTPException(status_code=422, detail=f"Auth mode '{mode}' arrives in a later MCP gateway beta")
-        if mode not in AUTH_MODES_M1:
+        if mode not in AUTH_MODES:
             raise HTTPException(status_code=422, detail=f"Unknown auth mode '{mode}'")
         server.auth_mode = mode
     if server.auth_mode == "none":
         server.auth_config = {}
         server.secrets_enc = None
         return
+    new_secret = secret is not None and str(secret).strip() and not is_masked(str(secret))
+    if server.auth_mode in AUTH_MODES_OAUTH:
+        from ..mcp.tokens import oauth_enabled
+
+        if server.auth_mode in PER_USER_MODES and not oauth_enabled():
+            raise HTTPException(status_code=422, detail=f"Auth mode '{server.auth_mode}' needs MCP_PUBLIC_URL "
+                                "(the callback and assertion issuer); set it first")
+        cfg = _clean_oauth(server, oauth)
+        stored = decrypt_secrets(server.secrets_enc) if prev_mode in AUTH_MODES_OAUTH else {}
+        stored.pop("value", None)
+        if new_secret:
+            if len(str(secret).strip()) > 4096:
+                raise HTTPException(status_code=422, detail="Client secret is too long")
+            stored["client_secret"] = str(secret).strip()
+        if not cfg.get("client_id"):
+            stored.pop("client_secret", None)
+        if server.auth_mode == "client_credentials" and not cfg.get("client_id"):
+            raise HTTPException(status_code=422, detail="client_credentials needs a client ID (and usually a secret)")
+        if server.auth_mode == "oauth_user" and cfg.get("client_registration") == "preregistered" \
+                and not cfg.get("client_id"):
+            raise HTTPException(status_code=422, detail="Set the client ID the upstream registered for the gateway")
+        if cfg.get("authorization_endpoint") and not cfg.get("token_endpoint"):
+            raise HTTPException(status_code=422, detail="An authorization endpoint override needs a token endpoint")
+        server.auth_config = cfg
+        server.secrets_enc = encrypt_secrets(stored)
+        return
+    # static
+    if prev_mode != "static":
+        server.auth_config, server.secrets_enc = {}, None
     try:
         if header_name is not None or not (server.auth_config or {}).get("header_name"):
             server.auth_config = {"header_name": validate_header_name(header_name or "Authorization")}
-        if secret is not None and str(secret).strip() and not is_masked(str(secret)):
+        if new_secret:
             server.secrets_enc = encrypt_secrets({"value": validate_header_value(str(secret).strip())})
     except UpstreamAuthError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not server.secrets_enc:
         raise HTTPException(status_code=422, detail="Static auth needs a header value (the credential)")
+
+
+async def _drop_upstream_tokens(session: AsyncSession, server_id: int) -> None:
+    for r in (await session.execute(select(McpUpstreamToken).where(McpUpstreamToken.server_id == server_id))
+              ).scalars().all():
+        await session.delete(r)
+
+
+def _acting_user(user) -> UserRef:
+    return UserRef(user_id=str(getattr(user, "id", "")))
 
 
 async def _get_or_404(session: AsyncSession, slug: str) -> McpServer:
@@ -268,7 +358,7 @@ async def create_mcp_server(body: ServerIn, session: AsyncSession = Depends(get_
         capabilities={},
         created_by=_who(user),
     )
-    _apply_auth(server, body.auth_mode, body.header_name, body.secret)
+    _apply_auth(server, body.auth_mode, body.header_name, body.secret, body.oauth)
     session.add(server)
     await session.commit()
     await session.refresh(server)
@@ -276,7 +366,7 @@ async def create_mcp_server(body: ServerIn, session: AsyncSession = Depends(get_
     refresh_error = None
     if body.refresh and server.enabled:
         try:
-            await registry.refresh_server(session, server)
+            await registry.refresh_server(session, server, principal=_acting_user(user))
         except UpstreamError as exc:
             refresh_error = str(exc)
         await session.refresh(server)
@@ -301,12 +391,16 @@ async def update_mcp_server(slug: str, body: ServerPatch, session: AsyncSession 
     for field in ("name", "description", "enabled", "default_effect", "timeout_s", "max_response_bytes", "allow_private"):
         if field in data and data[field] is not None:
             setattr(server, field, data[field])
+    prev_url, prev_mode = server.url, server.auth_mode
     if "url" in data and data["url"]:
         server.url = data["url"]
     # Re-vet the URL whenever it or the private flag changed.
     server.url = _check_url(server.url, server.allow_private)
-    if any(k in data for k in ("auth_mode", "header_name", "secret")):
-        _apply_auth(server, data.get("auth_mode"), data.get("header_name"), data.get("secret"))
+    if any(k in data for k in ("auth_mode", "header_name", "secret", "oauth")):
+        _apply_auth(server, data.get("auth_mode"), data.get("header_name"), data.get("secret"), body.oauth)
+    if server.url != prev_url or server.auth_mode != prev_mode:
+        # Stored per-user tokens were issued for the old upstream / mode.
+        await _drop_upstream_tokens(session, server.id)
     server.updated_at = _utcnow()
     session.add(server)
     await session.commit()
@@ -323,7 +417,7 @@ async def delete_mcp_server(slug: str, session: AsyncSession = Depends(get_sessi
     server = await _get_or_404(session, slug)
     server_id = server.id
     # Explicit child deletes: SQLite test databases do not enforce ON DELETE CASCADE.
-    for model in (McpTool, McpToolPermission):
+    for model in (McpTool, McpToolPermission, McpUpstreamToken):
         rows = (await session.execute(select(model).where(model.server_id == server_id))).scalars().all()
         for r in rows:
             await session.delete(r)
@@ -343,7 +437,7 @@ async def test_mcp_server(slug: str, session: AsyncSession = Depends(get_session
     client.forget(server.id)
     started = time.perf_counter()
     try:
-        info = await client.discover(server)
+        info = await client.discover(server, principal=_acting_user(user))
     except UpstreamError as exc:
         server.status, server.last_error, server.last_checked_at = "error", str(exc)[:512], _utcnow()
         session.add(server)
@@ -369,7 +463,7 @@ async def test_mcp_server(slug: str, session: AsyncSession = Depends(get_session
 async def refresh_mcp_tools(slug: str, session: AsyncSession = Depends(get_session), user=Depends(require_manager)) -> dict:
     server = await _get_or_404(session, slug)
     try:
-        res = await registry.refresh_server(session, server)
+        res = await registry.refresh_server(session, server, principal=_acting_user(user))
     except UpstreamError as exc:
         raise HTTPException(status_code=502, detail=f"Could not refresh tools: {exc}") from exc
     _audit(user, "mcp.tools.refreshed", f"mcp:{slug}", **res["tools"])

@@ -387,6 +387,13 @@ app.include_router(mcp_consent_router)
 app.include_router(mcp_clients_router)
 app.include_router(mcp_grants_router)
 app.include_router(mcp_me_router)
+# MCP upstream accounts (M4): per-user oauth_user connect / callback / disconnect.
+from .routers.mcp_upstream_accounts import (  # noqa: E402
+    auth_router as mcp_upstream_auth_router,
+    me_router as mcp_upstream_me_router,
+)
+app.include_router(mcp_upstream_auth_router)
+app.include_router(mcp_upstream_me_router)
 
 app.mount("/static", StaticFiles(directory=str(pathlib.Path(__file__).resolve().parent / "static")), name="static")
 

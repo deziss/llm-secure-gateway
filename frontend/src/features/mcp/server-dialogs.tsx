@@ -6,8 +6,10 @@ import { Input } from "@/components/ui/input";
 import { useApiMutation } from "@/lib/mutation";
 import { createServer, type McpServer, mcpKeys, updateServer } from "./api";
 import {
+  AUTH_MODES,
   emptyServer,
   type FormErrors,
+  isOAuthMode,
   type ServerValues,
   serverToValues,
   toServerPayload,
@@ -123,15 +125,21 @@ export function ServerDialog({
           )}
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Upstream authentication" hint="OAuth modes arrive in a later beta.">
+          <Field
+            label="Upstream authentication"
+            hint="The client's own key or token is never forwarded."
+          >
             {(p) => (
               <Select
                 {...p}
                 value={v.authMode}
                 onChange={(e) => set("authMode", e.target.value as ServerValues["authMode"])}
               >
-                <option value="none">None</option>
-                <option value="static">Static header</option>
+                {AUTH_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
               </Select>
             )}
           </Field>
@@ -189,6 +197,9 @@ export function ServerDialog({
             </Field>
           </div>
         )}
+        {isOAuthMode(v.authMode) && (
+          <OAuthFields v={v} set={set} errors={errors} hasSecret={!!server?.has_secret} />
+        )}
         <Field label="Timeout (seconds)" error={errors.timeoutS} className="sm:max-w-48">
           {(p) => (
             <Input
@@ -217,5 +228,117 @@ export function ServerDialog({
         />
       </form>
     </Dialog>
+  );
+}
+
+const MODE_HELP: Record<string, string> = {
+  client_credentials:
+    "One token for the whole gateway, from the upstream's authorization server (client credentials grant).",
+  oauth_user:
+    "Each user connects their own upstream account under Connected apps. Users who have not connected see no tools from this server.",
+  token_exchange:
+    "The gateway signs an assertion about the user (RFC 8693 token exchange) and swaps it for an upstream token. The upstream must trust this gateway's JWKS.",
+};
+
+function OAuthFields({
+  v,
+  set,
+  errors,
+  hasSecret,
+}: {
+  v: ServerValues;
+  set: <K extends keyof ServerValues>(k: K, val: ServerValues[K]) => void;
+  errors: FormErrors;
+  hasSecret: boolean;
+}) {
+  const text = (k: keyof ServerValues, label: string, hint?: string, placeholder?: string) => (
+    <Field label={label} error={errors[k]} hint={hint}>
+      {(p) => (
+        <Input
+          {...p}
+          className="readout"
+          value={String(v[k])}
+          placeholder={placeholder}
+          onChange={(e) => set(k, e.target.value as never)}
+          autoComplete="off"
+        />
+      )}
+    </Field>
+  );
+  return (
+    <fieldset className="grid gap-4 rounded-md border border-hairline p-3">
+      <legend className="px-1 text-sm font-medium">OAuth</legend>
+      <p className="text-sm text-ink-muted">{MODE_HELP[v.authMode]}</p>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {text(
+          "authorizationServer",
+          "Authorization server (issuer)",
+          "Leave empty to discover it from the server.",
+          "https://auth.example.com",
+        )}
+        {text("scope", "Scope", "Space-separated; optional.")}
+      </div>
+      {v.authMode === "oauth_user" && (
+        <Field
+          label="Gateway client registration"
+          hint="How the gateway identifies itself to the upstream authorization server."
+        >
+          {(p) => (
+            <Select
+              {...p}
+              value={v.clientRegistration}
+              onChange={(e) =>
+                set("clientRegistration", e.target.value as ServerValues["clientRegistration"])
+              }
+            >
+              <option value="auto">Automatic (client ID below, else metadata document)</option>
+              <option value="cimd">Client metadata document (the gateway's URL)</option>
+              <option value="preregistered">Pre-registered client ID</option>
+              <option value="dcr">Dynamic registration at the upstream</option>
+            </Select>
+          )}
+        </Field>
+      )}
+      <div className="grid gap-4 sm:grid-cols-2">
+        {text(
+          "clientId",
+          "Client ID",
+          v.authMode === "client_credentials" ? "Required." : "Optional for this mode.",
+        )}
+        <Field
+          label="Client secret"
+          error={errors.secret}
+          hint={
+            hasSecret ? "Stored encrypted. Leave as is to keep it." : "Stored encrypted; optional."
+          }
+        >
+          {(p) => (
+            <Input
+              {...p}
+              type="password"
+              className="readout"
+              value={v.secret}
+              onChange={(e) => set("secret", e.target.value)}
+              autoComplete="new-password"
+            />
+          )}
+        </Field>
+      </div>
+      {v.authMode === "token_exchange" &&
+        text("audience", "Audience", "Optional RFC 8693 audience.")}
+      <details className="grid gap-4">
+        <summary className="cursor-pointer text-sm">Air-gapped: set endpoints by hand</summary>
+        <div className="mt-3 grid gap-4 sm:grid-cols-2">
+          {text("tokenEndpoint", "Token endpoint", undefined, "https://auth.example.com/token")}
+          {v.authMode === "oauth_user" &&
+            text(
+              "authorizationEndpoint",
+              "Authorization endpoint",
+              undefined,
+              "https://auth.example.com/authorize",
+            )}
+        </div>
+      </details>
+    </fieldset>
   );
 }

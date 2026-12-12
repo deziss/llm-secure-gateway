@@ -25,7 +25,13 @@ import httpx
 
 from . import protocol as p
 from .ssrf import PinnedTransport, SSRFError, effective_allow_private, read_capped, validate_url
-from .upstream_auth import UpstreamAuthError, upstream_auth_headers
+from .upstream_auth import (
+    AUTH_MODES_OAUTH,
+    PER_USER_MODES,
+    UpstreamAuthError,
+    UpstreamNotConnected,
+    upstream_auth_headers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +45,15 @@ class UpstreamError(Exception):
         super().__init__(message)
         self.status = status
         self.rpc_error = rpc_error
+
+
+class UpstreamAuthRequired(UpstreamError):
+    """``oauth_user``: the caller must connect their upstream account (``connect_url``) first."""
+
+    def __init__(self, message: str, *, slug: str, connect_url: str):
+        super().__init__(message, status=401)
+        self.slug = slug
+        self.connect_url = connect_url
 
 
 @dataclass
@@ -106,8 +121,10 @@ class McpUpstreamClient:
         self.transport_factory = transport_factory
         self._clients: dict[tuple, httpx.AsyncClient] = {}
         self._eras: dict[int, str] = {}
-        self._sessions: dict[int, tuple[Optional[str], str]] = {}
-        self._locks: dict[int, asyncio.Lock] = {}
+        # Legacy sessions per (server, user): a per-user upstream (oauth_user,
+        # token_exchange) must never see one user's session id with another's token.
+        self._sessions: dict[tuple[int, str], tuple[Optional[str], str]] = {}
+        self._locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._init_results: dict[int, dict] = {}
         self._ids = itertools.count(1)
 
@@ -146,8 +163,15 @@ class McpUpstreamClient:
     def forget(self, server_id: int) -> None:
         """Drop cached era/session (server edited or deleted)."""
         self._eras.pop(server_id, None)
-        self._sessions.pop(server_id, None)
+        for k in [k for k in self._sessions if k[0] == server_id]:
+            self._sessions.pop(k, None)
         self._init_results.pop(server_id, None)
+        try:
+            from .upstream_oauth import forget_server
+
+            forget_server(server_id)
+        except Exception:  # pragma: no cover
+            pass
         for old in [k for k in self._clients if k[0] == server_id]:
             stale = self._clients.pop(old)
             try:
@@ -164,11 +188,18 @@ class McpUpstreamClient:
             except Exception:  # pragma: no cover
                 pass
 
-    def _lock(self, server_id: int) -> asyncio.Lock:
-        lock = self._locks.get(server_id)
+    def _lock(self, key: tuple[int, str]) -> asyncio.Lock:
+        lock = self._locks.get(key)
         if lock is None:
-            lock = self._locks[server_id] = asyncio.Lock()
+            lock = self._locks[key] = asyncio.Lock()
         return lock
+
+    async def _session_key(self, server, principal) -> tuple[int, str]:
+        if (server.auth_mode or "none").lower() not in PER_USER_MODES:
+            return (server.id, "")
+        from .upstream_oauth import principal_user_id
+
+        return (server.id, await principal_user_id(principal) or "")
 
     # ------------------------------------------------------------------ wire
     async def _post(self, server, message: dict, headers: dict[str, str]) -> _Reply:
@@ -204,11 +235,37 @@ class McpUpstreamClient:
         except httpx.HTTPError as exc:
             raise UpstreamError(f"Upstream request failed: {type(exc).__name__}") from exc
 
-    async def _auth(self, server, principal) -> dict[str, str]:
+    async def _auth(self, server, principal, *, force_refresh: bool = False,
+                    stale: Optional[str] = None) -> dict[str, str]:
         try:
-            return await upstream_auth_headers(server, principal=principal)
+            return await upstream_auth_headers(server, principal=principal, force_refresh=force_refresh,
+                                               stale=stale)
+        except UpstreamNotConnected as exc:
+            raise UpstreamAuthRequired(str(exc), slug=exc.slug, connect_url=exc.connect_url) from exc
         except UpstreamAuthError as exc:
             raise UpstreamError(str(exc)) from exc
+
+    async def _post_authed(self, server, principal, message: dict, headers: dict[str, str]) -> _Reply:
+        """POST with the upstream credential; on a 401 refresh it once and retry (OAuth modes)."""
+        auth = await self._auth(server, principal)
+        reply = await self._post(server, message, {**auth, **headers})
+        if reply.status != 401 or (server.auth_mode or "none").lower() not in AUTH_MODES_OAUTH:
+            return reply
+        stale = (auth.get("Authorization") or "")[7:] or None
+        auth = await self._auth(server, principal, force_refresh=True, stale=stale)
+        reply = await self._post(server, message, {**auth, **headers})
+        if reply.status == 401:
+            if (server.auth_mode or "").lower() == "oauth_user":
+                from .upstream_oauth import connect_url, invalidate_user, principal_user_id
+
+                user_id = await principal_user_id(principal)
+                if user_id:
+                    invalidate_user(server.id, user_id)
+                raise UpstreamAuthRequired(
+                    f"MCP server {server.slug} rejected your account; connect it again",
+                    slug=server.slug, connect_url=connect_url(server.slug))
+            raise UpstreamError("Upstream rejected the gateway's credential (HTTP 401)", status=401)
+        return reply
 
     # ------------------------------------------------------------------ eras
     def _modern_message(self, method: str, params: Optional[dict], extra_meta: Optional[dict]) -> dict:
@@ -244,12 +301,12 @@ class McpUpstreamClient:
         return h
 
     async def _legacy_session(self, server, principal, *, force: bool = False) -> tuple[Optional[str], str]:
-        if not force and server.id in self._sessions:
-            return self._sessions[server.id]
-        async with self._lock(server.id):
-            if not force and server.id in self._sessions:
-                return self._sessions[server.id]
-            auth = await self._auth(server, principal)
+        skey = await self._session_key(server, principal)
+        if not force and skey in self._sessions:
+            return self._sessions[skey]
+        async with self._lock(skey):
+            if not force and skey in self._sessions:
+                return self._sessions[skey]
             init = {
                 "jsonrpc": "2.0",
                 "id": next(self._ids),
@@ -260,7 +317,7 @@ class McpUpstreamClient:
                     "clientInfo": {"name": "llm-secure-gateway", "version": "0"},
                 },
             }
-            reply = await self._post(server, init, {**auth, p.HDR_PROTOCOL_VERSION: p.LATEST_LEGACY})
+            reply = await self._post_authed(server, principal, init, {p.HDR_PROTOCOL_VERSION: p.LATEST_LEGACY})
             resp = reply.response_for(init["id"])
             if reply.status >= 400 or not resp or "result" not in resp:
                 raise UpstreamError(f"Upstream initialize failed (HTTP {reply.status})", status=reply.status,
@@ -269,14 +326,15 @@ class McpUpstreamClient:
             if version not in p.LEGACY_VERSIONS:
                 version = p.LATEST_LEGACY
             session_id = reply.headers.get(p.HDR_SESSION_ID)
-            notif_headers = {**auth, p.HDR_PROTOCOL_VERSION: version}
+            notif_headers = {p.HDR_PROTOCOL_VERSION: version}
             if session_id:
                 notif_headers[p.HDR_SESSION_ID] = session_id
             try:
-                await self._post(server, {"jsonrpc": "2.0", "method": "notifications/initialized"}, notif_headers)
+                await self._post_authed(server, principal, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                                        notif_headers)
             except UpstreamError:
                 logger.debug("mcp: notifications/initialized to %s failed", server.slug)
-            self._sessions[server.id] = (session_id, version)
+            self._sessions[skey] = (session_id, version)
             self._init_results[server.id] = resp["result"]
             return session_id, version
 
@@ -284,10 +342,10 @@ class McpUpstreamClient:
         for attempt in (0, 1):
             session_id, version = await self._legacy_session(server, principal, force=attempt == 1)
             msg = self._legacy_message(method, params, extra_meta)
-            headers = {**(await self._auth(server, principal)), p.HDR_PROTOCOL_VERSION: version}
+            headers = {p.HDR_PROTOCOL_VERSION: version}
             if session_id:
                 headers[p.HDR_SESSION_ID] = session_id
-            reply = await self._post(server, msg, headers)
+            reply = await self._post_authed(server, principal, msg, headers)
             if reply.status == 404 and session_id and attempt == 0:
                 continue  # session expired upstream: initialize again once
             resp = reply.response_for(msg["id"])
@@ -302,8 +360,8 @@ class McpUpstreamClient:
         era = self._eras.get(server.id) or server.protocol_era
         if era != p.ERA_LEGACY:
             msg = self._modern_message(method, params, extra_meta)
-            headers = {**(await self._auth(server, principal)), **self._modern_headers(method, msg["params"], input_schema)}
-            reply = await self._post(server, msg, headers)
+            headers = self._modern_headers(method, msg["params"], input_schema)
+            reply = await self._post_authed(server, principal, msg, headers)
             resp = reply.response_for(msg["id"])
             modern_code = reply.modern_error_code()
             falls_back = (
@@ -336,7 +394,7 @@ class McpUpstreamClient:
         era = self.era_of(server)
         if era == p.ERA_LEGACY:
             init = self._init_results.get(server.id) or {}
-            session = self._sessions.get(server.id)
+            session = self._sessions.get(await self._session_key(server, principal))
             return {
                 "era": p.ERA_LEGACY,
                 "version": (session[1] if session else init.get("protocolVersion")) or p.LATEST_LEGACY,

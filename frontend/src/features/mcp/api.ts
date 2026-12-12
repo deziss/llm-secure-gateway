@@ -1,7 +1,23 @@
 import { queryOptions } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 
-export type AuthMode = "none" | "static";
+export type AuthMode = "none" | "static" | "client_credentials" | "oauth_user" | "token_exchange";
+
+/** Non-secret settings of the OAuth upstream modes (the client secret travels as `secret`). */
+export interface McpOAuthSettings {
+  /** Issuer of the upstream authorization server; empty = discover from the server's 401. */
+  authorization_server?: string;
+  /** Air-gapped overrides: skip discovery. */
+  token_endpoint?: string;
+  authorization_endpoint?: string;
+  issuer?: string;
+  scope?: string;
+  audience?: string;
+  resource?: string;
+  client_id?: string;
+  token_auth_method?: "client_secret_basic" | "client_secret_post" | "none";
+  client_registration?: "auto" | "cimd" | "preregistered" | "dcr";
+}
 export type Effect = "allow" | "deny";
 export type ToolState = "active" | "changed" | "disabled" | "removed";
 
@@ -20,6 +36,10 @@ export interface McpServer {
   has_secret: boolean;
   /** Masked; echoing it back means "unchanged". */
   secret: string | null;
+  /** OAuth modes only. */
+  oauth?: McpOAuthSettings | null;
+  /** oauth_user / token_exchange: the upstream credential belongs to each user. */
+  per_user?: boolean;
   allow_private: boolean;
   private_upstreams_enabled: boolean;
   default_effect: Effect;

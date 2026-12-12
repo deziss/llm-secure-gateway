@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import get_session
 from . import protocol as p
 from . import registry
-from .client import UpstreamError, get_upstream_client
+from .client import UpstreamAuthRequired, UpstreamError, get_upstream_client
 from .governance import RuleSet, load_rules
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,8 @@ PASSTHROUGH_METHODS = frozenset(
     if m.strip()
 )
 _ALLOW = "POST, DELETE"
+# tools/list result _meta key naming oauth_user servers the caller has not connected.
+META_UNCONNECTED = "io.llm-secure-gateway/unconnectedServers"
 
 
 def _gateway_version() -> str:
@@ -81,6 +83,8 @@ class _Ctx:
         self.key_hash: Optional[str] = getattr(user, "key_hash", None)
         self.owner_id: Optional[str] = getattr(user, "owner_id", None)
         self._rules: Optional[RuleSet] = None
+        # The client declared URL-mode elicitation (modern: request _meta; legacy: at initialize).
+        self.url_elicitation = False
 
     @property
     def modern(self) -> bool:
@@ -158,10 +162,23 @@ async def _servers_in_scope(ctx: _Ctx) -> list:
     return [s for s in servers if s.id in active]
 
 
-async def _tools_list(ctx: _Ctx) -> list[dict]:
+async def _tools_list(ctx: _Ctx) -> tuple[list[dict], list[dict]]:
+    """(tools, unconnected oauth_user servers). Servers the caller has not connected list no tools."""
     rules = await ctx.rules()
     out: list[dict] = []
-    for server in await _servers_in_scope(ctx):
+    unconnected: list[dict] = []
+    servers = await _servers_in_scope(ctx)
+    connected: Optional[set[int]] = None
+    for server in servers:
+        if (server.auth_mode or "").lower() == "oauth_user":
+            from . import upstream_oauth as uo
+
+            if connected is None:
+                connected = await uo.connected_server_ids(ctx.session, await uo.principal_user_id(ctx.user))
+            if server.id not in connected:
+                unconnected.append({"server": server.slug, "name": server.name,
+                                    "connectUrl": uo.connect_url(server.slug)})
+                continue
         visible = await registry.visible_tools(ctx.session, server.id)
         for name, defn in visible.items():
             if not rules.decide(server.id, server.default_effect, name):
@@ -169,7 +186,40 @@ async def _tools_list(ctx: _Ctx) -> list[dict]:
             tool = dict(defn)
             tool["name"] = registry.aggregated_name(server.slug, name) if ctx.slug is None else name
             out.append(tool)
-    return out
+    return out, unconnected
+
+
+def _connect_required(ctx: _Ctx, msg_id: Any, exc: UpstreamAuthRequired) -> JSONResponse:
+    """The caller must connect their upstream account in the gateway UI (never via this request).
+
+    Era-aware URL-mode elicitation, only for clients that declared
+    ``capabilities.elicitation.url``:
+
+    * modern (2026-07-28): an ``InputRequiredResult`` carrying an ``elicitation/create``
+      URL request in ``inputRequests`` (client/elicitation.md, basic/patterns/mrtr.md).
+      -32042 is NEVER sent to a modern-era client: 2026-07-28 basic/index.md bars
+      implementations of that version from emitting it.
+    * legacy 2025-11-25: JSON-RPC error -32042 URLElicitationRequiredError with
+      ``data.elicitations[]`` including an ``elicitationId``
+      (2025-11-25 client/elicitation.md).
+
+    Everything else (no URL capability, or an older legacy version that has no URL mode)
+    gets a tool result with ``isError`` and the link, so the model can tell the user what to do.
+    """
+    text = (f"MCP server '{exc.slug}' needs your own account. Open {exc.connect_url} , choose Connect, "
+            "then try again.")
+    if ctx.url_elicitation:
+        if ctx.modern:
+            return _finish(ctx, msg_id, p.url_elicitation_input_required(
+                f"connect_{exc.slug}", exc.connect_url, f"Connect your account for MCP server '{exc.slug}'."))
+        if ctx.era.version == p.URL_ELICITATION_LEGACY_VERSION:
+            import secrets as _secrets
+
+            return _json(p.error(msg_id, p.URL_ELICITATION_REQUIRED, text, {
+                "elicitations": [{"mode": "url", "elicitationId": _secrets.token_urlsafe(12),
+                                  "url": exc.connect_url, "message": f"Connect your account for {exc.slug}"}],
+            }))
+    return _finish(ctx, msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
 
 
 def _start_span(owner_id: Optional[str], slug: str, tool: str):
@@ -244,6 +294,12 @@ async def _tools_call(ctx: _Ctx, msg_id: Any, params: dict) -> JSONResponse:
         resp = await get_upstream_client().call_tool(
             server, tool, arguments, principal=ctx.user, extra_meta=extra_meta, input_schema=defn.get("inputSchema")
         )
+    except UpstreamAuthRequired as exc:
+        dur = (time.perf_counter() - started) * 1000
+        _record_step(ctx, slug, tool, False, dur, "upstream account not connected")
+        _audit(ctx, "mcp.tools.call", f"mcp:{slug}/{tool}", "deny", reason="upstream_not_connected")
+        _end_span(span, ok=False, error="upstream account not connected")
+        return _connect_required(ctx, msg_id, exc)
     except UpstreamError as exc:
         error_text = str(exc)[:256]
         dur = (time.perf_counter() - started) * 1000
@@ -298,6 +354,9 @@ async def _passthrough(ctx: _Ctx, msg_id: Any, method: str, params: dict) -> JSO
     clean = {k: v for k, v in params.items() if k != "_meta"}
     try:
         resp = await get_upstream_client().request(server, method, clean, principal=ctx.user)
+    except UpstreamAuthRequired as exc:
+        _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "deny", reason="upstream_not_connected")
+        return _connect_required(ctx, msg_id, exc)
     except UpstreamError as exc:
         logger.warning("mcp: %s %s upstream error: %s", server.slug, method, exc)
         _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "error", error=str(exc)[:256])
@@ -360,11 +419,14 @@ async def _handle(request: Request, session: AsyncSession, slug: Optional[str]) 
             era.version = p.validate_modern_request(request.headers, msg)
         except p.McpError as exc:
             return _err(msg_id, exc)
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        ctx.url_elicitation = p.supports_url_elicitation(meta.get(p.META_CLIENT_CAPABILITIES))
     elif method == "initialize":
         result = p.initialize_result(
             params.get("protocolVersion"), gateway_version=_gateway_version(), instructions=_instructions(slug)
         )
-        session_id = p.sign_session(principal_id, result["protocolVersion"])
+        session_id = p.sign_session(principal_id, result["protocolVersion"],
+                                    url_elicitation=p.supports_url_elicitation(params.get("capabilities")))
         _audit(ctx, "mcp.session.initialize", f"mcp:{slug or '*'}", "allow")
         return _json(p.result(msg_id, result), headers={p.HDR_SESSION_ID: session_id})
     else:
@@ -381,11 +443,12 @@ async def _handle(request: Request, session: AsyncSession, slug: Optional[str]) 
                         f"modern clients send {p.HDR_PROTOCOL_VERSION}: {p.LATEST_MODERN} with _meta"),
                 status=400,
             )
-        version = p.verify_session(sid, principal_id)
-        if version is None:
+        claims = p.session_claims(sid, principal_id)
+        if claims is None:
             return _json(p.error(msg_id, p.INVALID_REQUEST, "Session not found or expired; initialize again"),
                          status=404)
-        era.version = version
+        era.version = claims["v"]
+        ctx.url_elicitation = bool(claims.get("u"))
 
     if p.is_notification(msg):
         return Response(status_code=202)
@@ -401,7 +464,11 @@ async def _handle(request: Request, session: AsyncSession, slug: Optional[str]) 
                              f"initialize is not part of {era.version}; supported versions: "
                              + ", ".join(p.SUPPORTED_VERSIONS)), status=404)
     if method == "tools/list":
-        return _finish(ctx, msg_id, {"tools": await _tools_list(ctx)})
+        tools, unconnected = await _tools_list(ctx)
+        payload: dict[str, Any] = {"tools": tools}
+        if unconnected:
+            payload["_meta"] = {META_UNCONNECTED: unconnected}
+        return _finish(ctx, msg_id, payload)
     if method == "tools/call":
         return await _tools_call(ctx, msg_id, params)
     if slug is not None and method in PASSTHROUGH_METHODS:

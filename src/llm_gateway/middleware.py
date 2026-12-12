@@ -243,6 +243,7 @@ _MCP_OAUTH_PATHS = frozenset((
     "/oauth/revoke",
     "/oauth/jwks.json",
     "/oauth/register",
+    "/oauth/client-metadata.json",  # M4: the gateway's own CIMD toward upstream authorization servers
 ))
 
 

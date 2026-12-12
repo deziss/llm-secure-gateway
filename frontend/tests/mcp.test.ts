@@ -6,6 +6,7 @@ import {
   emptyServer,
   quotaMessage,
   serverHealth,
+  serverToValues,
   toPermissionPayload,
   toServerPayload,
   validatePermission,
@@ -142,4 +143,53 @@ test("client config uses the API key header", () => {
   expect(c.url).toBe("https://gw.example.com/mcp");
   expect(c.claudeCode).toContain("x-api-key");
   expect(clientConfig("https://gw", "files").url).toBe("https://gw/mcp/files");
+});
+
+test("OAuth upstream modes: validation and payload", () => {
+  const base = { ...emptyServer(), slug: "files", url: "https://files.example.com/mcp" };
+  const cc = { ...base, authMode: "client_credentials" as const };
+  expect(validateServer(cc, { editing: false }).clientId).toBeDefined();
+  expect(validateServer({ ...cc, clientId: "gw" }, { editing: false })).toEqual({});
+  expect(
+    validateServer(
+      { ...cc, clientId: "gw", authorizationEndpoint: "https://as/authorize" },
+      {
+        editing: false,
+      },
+    ).tokenEndpoint,
+  ).toBeDefined();
+  expect(
+    validateServer({ ...cc, clientId: "gw", tokenEndpoint: "not a url" }, { editing: false })
+      .tokenEndpoint,
+  ).toBeDefined();
+  const body = toServerPayload(
+    { ...cc, clientId: " gw ", secret: "s3cret", scope: "files.read", headerName: "X" },
+    { editing: false },
+  );
+  expect(body.oauth).toEqual({ client_id: "gw", scope: "files.read" });
+  expect(body.secret).toBe("s3cret");
+  expect(body.header_name).toBeUndefined();
+
+  const ou = { ...base, authMode: "oauth_user" as const };
+  expect(validateServer(ou, { editing: false })).toEqual({});
+  expect(
+    validateServer({ ...ou, clientRegistration: "preregistered" as const }, { editing: false })
+      .clientId,
+  ).toBeDefined();
+  const ouBody = toServerPayload(ou, { editing: false });
+  expect(ouBody.oauth).toEqual({ client_registration: "auto" });
+  expect("secret" in ouBody).toBe(false);
+});
+
+test("server values round-trip OAuth settings", () => {
+  const v = serverToValues(
+    server({
+      auth_mode: "oauth_user",
+      oauth: { client_id: "gw", client_registration: "preregistered", scope: "a b" },
+    }),
+  );
+  expect(v.authMode).toBe("oauth_user");
+  expect(v.clientId).toBe("gw");
+  expect(v.clientRegistration).toBe("preregistered");
+  expect(serverToValues(server({ auth_mode: "something-new" })).authMode).toBe("none");
 });

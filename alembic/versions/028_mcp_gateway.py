@@ -14,6 +14,8 @@ Guarded like 026/027: each table is created only if missing and dropped only
 if present, so a database built by ``create_all`` migrates cleanly.
 """
 
+import uuid
+
 from alembic import op
 import sqlalchemy as sa
 
@@ -31,6 +33,10 @@ def _has_index(table: str, name: str) -> bool:
     return name in {ix["name"] for ix in sa.inspect(op.get_bind()).get_indexes(table)}
 
 
+def _has_column(table: str, column: str) -> bool:
+    return column in {c["name"] for c in sa.inspect(op.get_bind()).get_columns(table)}
+
+
 def _server_fk(name: str, nullable: bool = False) -> sa.Column:
     return sa.Column(
         "server_id",
@@ -38,6 +44,36 @@ def _server_fk(name: str, nullable: bool = False) -> sa.Column:
         sa.ForeignKey("mcp_servers.id", ondelete="CASCADE", name=name),
         nullable=nullable,
     )
+
+
+def _add_upstream_token_user_fk() -> None:
+    """Give an earlier beta's ``mcp_upstream_tokens`` the ``user_id`` FK (ON DELETE CASCADE).
+
+    Backfills ``user_id`` from ``subject``; a row whose subject is not an existing
+    user's id is deleted (it could never have been used, and the user connects again).
+    """
+    bind = op.get_bind()
+    with op.batch_alter_table("mcp_upstream_tokens") as batch:
+        batch.add_column(sa.Column("user_id", sa.Uuid(), nullable=True))
+    tokens = sa.table(
+        "mcp_upstream_tokens",
+        sa.column("id", sa.Integer), sa.column("subject", sa.String), sa.column("user_id", sa.Uuid),
+    )
+    users = sa.table("user", sa.column("id", sa.Uuid))
+    for row_id, subject in bind.execute(sa.select(tokens.c.id, tokens.c.subject)).all():
+        try:
+            uid = uuid.UUID(str(subject))
+        except ValueError:
+            uid = None
+        if uid is not None and bind.execute(sa.select(users.c.id).where(users.c.id == uid)).first() is not None:
+            bind.execute(tokens.update().where(tokens.c.id == row_id).values(user_id=uid))
+        else:
+            bind.execute(tokens.delete().where(tokens.c.id == row_id))
+    with op.batch_alter_table("mcp_upstream_tokens") as batch:
+        batch.alter_column("user_id", existing_type=sa.Uuid(), nullable=False)
+        batch.create_foreign_key("fk_mcp_upstream_tokens_user_id", "user", ["user_id"], ["id"], ondelete="CASCADE")
+    if not _has_index("mcp_upstream_tokens", "ix_mcp_upstream_tokens_user_id"):
+        op.create_index("ix_mcp_upstream_tokens_user_id", "mcp_upstream_tokens", ["user_id"])
 
 
 def upgrade() -> None:
@@ -229,17 +265,35 @@ def upgrade() -> None:
             "mcp_upstream_tokens",
             sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
             _server_fk("fk_mcp_upstream_tokens_server_id"),
-            # "client" for client_credentials, else the gateway user id.
+            # The gateway user id (oauth_user); client_credentials and
+            # token_exchange tokens are short-lived and kept in memory only.
+            # ``subject`` is that id as a string (the lookup key); ``user_id`` is
+            # the same id as a real FK, so deleting the user deletes the tokens.
             sa.Column("subject", sa.String(128), nullable=False),
+            sa.Column(
+                "user_id",
+                sa.Uuid(),
+                sa.ForeignKey("user.id", ondelete="CASCADE", name="fk_mcp_upstream_tokens_user_id"),
+                nullable=False,
+            ),
             sa.Column("access_token_enc", sa.Text(), nullable=True),
             sa.Column("refresh_token_enc", sa.Text(), nullable=True),
             sa.Column("token_type", sa.String(32), nullable=True),
             sa.Column("scopes", sa.JSON(), nullable=True),
+            # Non-secret refresh facts: issuer, token endpoint, client_id, resource.
+            sa.Column("token_meta", sa.JSON(), nullable=True),
             sa.Column("expires_at", sa.DateTime(), nullable=True),
             sa.Column("created_at", sa.DateTime(), nullable=False),
             sa.Column("updated_at", sa.DateTime(), nullable=True),
             sa.UniqueConstraint("server_id", "subject", name="uq_mcp_upstream_tokens_server_subject"),
         )
+        op.create_index("ix_mcp_upstream_tokens_user_id", "mcp_upstream_tokens", ["user_id"])
+    else:
+        # Dev databases migrated by an earlier 2.6.0 beta of this revision.
+        if not _has_column("mcp_upstream_tokens", "token_meta"):
+            op.add_column("mcp_upstream_tokens", sa.Column("token_meta", sa.JSON(), nullable=True))
+        if not _has_column("mcp_upstream_tokens", "user_id"):
+            _add_upstream_token_user_fk()
 
     if not _has_table("mcp_signing_keys"):
         op.create_table(
@@ -258,7 +312,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     for table, indexes in (
         ("mcp_signing_keys", ()),
-        ("mcp_upstream_tokens", ()),
+        ("mcp_upstream_tokens", ("ix_mcp_upstream_tokens_user_id",)),
         ("mcp_oauth_transients", ("ix_mcp_oauth_transients_expires_at",)),
         ("mcp_oauth_refresh_tokens", ("ix_mcp_oauth_refresh_tokens_grant_id",)),
         ("mcp_oauth_grants", ("ix_mcp_oauth_grants_user_id",)),

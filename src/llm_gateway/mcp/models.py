@@ -2,7 +2,7 @@
 
 M1/M2 tables come first, the M3 OAuth tables at the end. Migration 028 also creates the
 OAuth tables (``mcp_oauth_*``, ``mcp_upstream_tokens``, ``mcp_signing_keys``)
-so M3-M5 need no new migration; their models arrive with those milestones and
+so M3-M5 need no new migration; their models arrived with those milestones and
 must match the columns in ``alembic/versions/028_mcp_gateway.py``.
 """
 
@@ -238,3 +238,39 @@ class McpSigningKey(SQLModel, table=True):
     activated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     retired_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     expires_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+
+
+# --------------------------------------------------------------------------- #
+# M4: credentials the gateway holds for upstream MCP servers.
+# --------------------------------------------------------------------------- #
+class McpUpstreamToken(SQLModel, table=True):
+    """A per-user upstream OAuth token set (``oauth_user``), encrypted at rest.
+
+    ``subject`` is the gateway user id as a string (the lookup key) and ``user_id`` the
+    same id as a FK to ``user.id`` with ON DELETE CASCADE. Access and refresh tokens are Fernet
+    encrypted through ``EncryptedString``; ``token_meta`` keeps the non-secret
+    facts needed to refresh (issuer, token endpoint, client_id, resource), so a
+    later edit of the server's settings cannot redirect a stored refresh token
+    to a different authorization server.
+    """
+
+    __tablename__ = "mcp_upstream_tokens"
+    __table_args__ = (UniqueConstraint("server_id", "subject", name="uq_mcp_upstream_tokens_server_subject"),)
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    server_id: int = Field(
+        sa_column=Column(Integer, ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False)
+    )
+    subject: str = Field(max_length=128)
+    # Same id as ``subject``, as a real FK: deleting the gateway user cascades to its upstream tokens.
+    user_id: uuid.UUID = Field(
+        sa_column=Column(Uuid, ForeignKey("user.id", ondelete="CASCADE"), nullable=False, index=True)
+    )
+    access_token_enc: Optional[str] = Field(default=None, sa_column=Column(EncryptedString(), nullable=True))
+    refresh_token_enc: Optional[str] = Field(default=None, sa_column=Column(EncryptedString(), nullable=True))
+    token_type: Optional[str] = Field(default=None, max_length=32)
+    scopes: Optional[list] = Field(default=None, sa_column=Column(JSON, nullable=True))
+    token_meta: Optional[dict] = Field(default=None, sa_column=Column(JSON, nullable=True))
+    expires_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+    updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))

@@ -92,6 +92,20 @@ HEADER_MISMATCH = -32020  # verified (streamable-http "Server Validation")
 # the published text. The gateway never emits it in M1/M2.
 MISSING_REQUIRED_CLIENT_CAPABILITY = -32021
 UNSUPPORTED_PROTOCOL_VERSION = -32022  # verified (basic/versioning)
+# URLElicitationRequiredError: LEGACY era only. Defined by 2025-11-25
+# (https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation.md,
+# "URL Elicitation Required Error": ``data.elicitations[]`` entries carry
+# ``mode: "url"``, ``elicitationId``, ``url``, ``message``) and RETIRED by
+# 2026-07-28, whose basic/index page lists -32042 among the codes
+# "Implementations of this protocol version MUST NOT emit"
+# (https://modelcontextprotocol.io/specification/2026-07-28/basic/index.md#error-codes).
+# The gateway therefore emits it only to a legacy-era client on
+# ``URL_ELICITATION_LEGACY_VERSION`` that declared ``capabilities.elicitation.url``
+# at initialize. Modern-era clients get an InputRequiredResult instead, see
+# ``url_elicitation_input_required``.
+URL_ELICITATION_REQUIRED = -32042
+# The only legacy protocol version that defines URL-mode elicitation.
+URL_ELICITATION_LEGACY_VERSION = "2025-11-25"
 
 RECOGNIZED_MODERN_ERRORS = frozenset(
     {HEADER_MISMATCH, MISSING_REQUIRED_CLIENT_CAPABILITY, UNSUPPORTED_PROTOCOL_VERSION, METHOD_NOT_FOUND}
@@ -124,6 +138,26 @@ def error(msg_id: Any, code: int, message: str, data: Any = None) -> dict:
     if msg_id is not None:
         out["id"] = msg_id
     return out
+
+
+def url_elicitation_input_required(key: str, url: str, message: str) -> dict:
+    """Modern-era (2026-07-28) URL-mode elicitation as an ``InputRequiredResult`` payload.
+
+    Shape per https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr.md
+    (``InputRequiredResult``: ``resultType: "input_required"`` plus ``inputRequests``, a map of
+    server-assigned key -> ``elicitation/create`` request) and
+    https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation.md
+    (URL mode needs ``mode: "url"``, ``url`` and ``message``). There is no
+    ``elicitationId`` any more (removed in 2026-07-28), and no ``requestState``: the
+    stored upstream token is the state, so a plain retry after the user connected works.
+    Only valid as the result of ``tools/call``, ``prompts/get`` or ``resources/read``.
+    """
+    return {
+        "resultType": "input_required",
+        "inputRequests": {
+            key: {"method": "elicitation/create", "params": {"mode": "url", "url": url, "message": message}},
+        },
+    }
 
 
 def is_request(msg: Any) -> bool:
@@ -432,10 +466,24 @@ def _principal_tag(principal: str) -> str:
     return hashlib.sha256(principal.encode()).hexdigest()[:16]
 
 
-def sign_session(principal: str, version: str, *, now: Optional[float] = None) -> str:
-    """Mint a legacy Mcp-Session-Id bound to ``principal`` (the caller's key hash)."""
+def supports_url_elicitation(capabilities: Any) -> bool:
+    """True when client capabilities declare URL-mode elicitation (``elicitation.url``)."""
+    if not isinstance(capabilities, dict):
+        return False
+    eli = capabilities.get("elicitation")
+    return isinstance(eli, dict) and isinstance(eli.get("url"), dict)
+
+
+def sign_session(principal: str, version: str, *, now: Optional[float] = None, url_elicitation: bool = False) -> str:
+    """Mint a legacy Mcp-Session-Id bound to ``principal`` (the caller's key hash).
+
+    ``url_elicitation`` records the client's initialize capability, because
+    legacy clients declare capabilities only once.
+    """
     body = {"v": version, "p": _principal_tag(principal), "iat": int(now if now is not None else time.time()),
             "n": _b64(os.urandom(8))}
+    if url_elicitation:
+        body["u"] = 1
     raw = json.dumps(body, separators=(",", ":"), sort_keys=True).encode()
     sig = hmac.new(_session_secret(), raw, hashlib.sha256).digest()
     return f"{_b64(raw)}.{_b64(sig)}"
@@ -443,6 +491,12 @@ def sign_session(principal: str, version: str, *, now: Optional[float] = None) -
 
 def verify_session(token: Optional[str], principal: str, *, now: Optional[float] = None) -> Optional[str]:
     """Return the negotiated version when ``token`` is valid for ``principal``, else None."""
+    body = session_claims(token, principal, now=now)
+    return body["v"] if body is not None else None
+
+
+def session_claims(token: Optional[str], principal: str, *, now: Optional[float] = None) -> Optional[dict]:
+    """The signed session body (``v`` version, ``u`` URL elicitation) when valid for ``principal``."""
     if not token or "." not in token or len(token) > 512:
         return None
     raw_b64, sig_b64 = token.split(".", 1)
@@ -465,4 +519,4 @@ def verify_session(token: Optional[str], principal: str, *, now: Optional[float]
     if not isinstance(iat, int) or t - iat > SESSION_TTL_S or iat - t > 300:
         return None
     version = body.get("v")
-    return version if isinstance(version, str) else None
+    return body if isinstance(version, str) else None
