@@ -101,6 +101,8 @@ def test_license_status_endpoint_capabilities_and_labels():
         "registration": False,
         "invites": False,
         "projects": False,
+        "observability_live": True,
+        "sso": False,
     }
     with patch("llm_gateway.routers.settings.get_licencia_client") as mock_get, \
          patch("llm_gateway.licensing.gate.capabilities", return_value=caps):
@@ -113,7 +115,7 @@ def test_license_status_endpoint_capabilities_and_labels():
         data = res.json()
         assert data["capabilities"] == caps
         labels = data["capability_labels"]
-        assert len(labels) == 6
+        assert len(labels) == 8
         assert set(labels) == set(caps)
         assert labels["observability"]
 
