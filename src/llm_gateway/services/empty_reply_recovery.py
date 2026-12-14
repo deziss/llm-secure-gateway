@@ -32,6 +32,7 @@ served as the answer. Otherwise the client gets a ``502`` naming what came back
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -53,6 +54,32 @@ MAX_PEEK_BYTES = 512 * 1024
 ERROR_CODE = "empty_upstream_reply"
 REPLAY_MIN_TEMPERATURE = 0.6
 MAX_REASONING_KEEP = 64 * 1024
+# A streaming reply is judged in the request handler for at most HOLD_S; past that the
+# response starts (headers sent) and the check continues inside the body, sending SSE
+# comment lines every KEEPALIVE_S so the client and proxies see the stream is alive.
+# After PEEK_MAX_S with nothing usable the held bytes are released unchecked.
+KEEPALIVE_BYTES = b": gateway-keepalive\n\n"
+REPLAY_MIN_MAX_TOKENS = 2048
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.getenv(name, "") or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+def hold_seconds() -> float:
+    return _env_float("EMPTY_REPLY_HOLD_S", 2.0)
+
+
+def keepalive_seconds() -> float:
+    return _env_float("EMPTY_REPLY_KEEPALIVE_S", 5.0)
+
+
+def peek_max_seconds() -> float:
+    return _env_float("EMPTY_REPLY_PEEK_MAX_S", 20.0)
 
 
 def enabled() -> bool:
@@ -232,9 +259,19 @@ async def _inspect(r: httpx.Response, streaming: bool):
         return empty, rebuilt, (_Empty.from_json(data) if empty else None)
 
     peek = _Peek()
-    it = r.aiter_raw()
+    it = r.aiter_raw().__aiter__()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + hold_seconds()
     ended = True
-    async for chunk in it:
+    while True:
+        task = asyncio.ensure_future(it.__anext__())
+        done, _ = await asyncio.wait({task}, timeout=max(deadline - loop.time(), 0.0))
+        if not done:
+            return False, _Pending(r, it, peek, task, loop.time()), None
+        try:
+            chunk = task.result()
+        except StopAsyncIteration:
+            break
         peek.feed(chunk)
         if peek.release:
             ended = False
@@ -248,6 +285,104 @@ async def _inspect(r: httpx.Response, streaming: bool):
     rebuilt = httpx.Response(status_code=r.status_code, headers=dict(r.headers),
                              stream=_PrefixStream(peek.buf, it, r), request=_request_of(r))
     return False, rebuilt, None
+
+
+class _Pending:
+    """A streaming reply still undecided when the hold time ran out."""
+
+    def __init__(self, upstream: httpx.Response, it, peek: _Peek, task, started: float):
+        self.upstream, self.it, self.peek, self.task, self.started = upstream, it, peek, task, started
+
+    def response(self, **replay_kw) -> httpx.Response:
+        hdrs = {k: v for k, v in self.upstream.headers.items()
+                if k.lower() not in ("content-length", "content-encoding")}
+        return httpx.Response(self.upstream.status_code, headers=hdrs,
+                              stream=_GuardedStream(self, replay_kw),
+                              request=_request_of(self.upstream))
+
+
+def _sse_error(resp_body: bytes, status: int) -> bytes:
+    try:
+        err = json.loads(resp_body).get("error")
+    except Exception:  # noqa: BLE001
+        err = None
+    if not isinstance(err, dict):
+        err = {"message": f"Upstream answered HTTP {status} on the empty-reply replay.",
+               "type": "upstream_error", "code": ERROR_CODE}
+    return _sse_event({"error": err}) + b"data: [DONE]\n\n"
+
+
+class _GuardedStream(httpx.AsyncByteStream):
+    """Keeps judging an undecided stream after the response has started.
+
+    Sends SSE comment keep-alives while it waits, releases the held bytes as soon as
+    something usable arrives (or after ``PEEK_MAX_S``), and replays once if the stream
+    ends empty, still sending keep-alives during the replay.
+    """
+
+    def __init__(self, pending: _Pending, replay_kw: dict):
+        self.p, self.kw = pending, replay_kw
+        self._replay_task: Optional[asyncio.Task] = None
+
+    async def _wait(self, task, timeout: float):
+        done, _ = await asyncio.wait({task}, timeout=max(timeout, 0.0))
+        return bool(done)
+
+    async def __aiter__(self):
+        p = self.p
+        loop = asyncio.get_running_loop()
+        keep = keepalive_seconds()
+        give_up = p.started - hold_seconds() + peek_max_seconds()
+        task = p.task
+        while True:
+            if not await self._wait(task, min(keep, give_up - loop.time())):
+                if loop.time() >= give_up:
+                    logger.info("Empty-reply check released an undecided stream for '%s' after %.0f s",
+                                self.kw.get("model"), peek_max_seconds())
+                    yield p.peek.buf
+                    try:
+                        yield await task
+                    except StopAsyncIteration:
+                        return
+                    async for chunk in p.it:
+                        yield chunk
+                    return
+                yield KEEPALIVE_BYTES
+                continue
+            try:
+                chunk = task.result()
+            except StopAsyncIteration:
+                break
+            p.peek.feed(chunk)
+            if p.peek.release:
+                yield p.peek.buf
+                async for chunk in p.it:
+                    yield chunk
+                return
+            task = asyncio.ensure_future(p.it.__anext__())
+
+        await p.upstream.aclose()
+        if p.peek.usable:
+            yield p.peek.buf
+            return
+        first = _Empty.from_sse(p.peek.buf)
+        self._replay_task = asyncio.ensure_future(_replay(first, streaming=True, **self.kw))
+        while not await self._wait(self._replay_task, keep):
+            yield KEEPALIVE_BYTES
+        res = self._replay_task.result()
+        r2 = res.response
+        raw = b"".join([c async for c in r2.aiter_raw()])
+        await r2.aclose()
+        if r2.status_code != 200:
+            yield _sse_error(raw, r2.status_code)
+            return
+        yield raw
+
+    async def aclose(self) -> None:
+        for t in (self.p.task, self._replay_task):
+            if t is not None and not t.done():
+                t.cancel()
+        await self.p.upstream.aclose()
 
 
 async def inspect(r: httpx.Response, streaming: bool) -> tuple[bool, httpx.Response]:
@@ -344,9 +479,20 @@ def _fix_message(data: dict, body: dict) -> bool:
 
 # --- Replay -----------------------------------------------------------------------
 
-def replay_body(body: dict, backend) -> dict:
-    """The request sent on replay: non-streaming, fresh cache salt, some temperature."""
+def replay_body(body: dict, backend, first: "Optional[_Empty]" = None) -> dict:
+    """The request sent on replay: non-streaming, fresh cache salt, some temperature.
+
+    When the first attempt reported how many tokens it generated, the replay's token
+    budget is capped near that (at least ``REPLAY_MIN_MAX_TOKENS``), so a model that
+    rambles on the second try cannot double the wait.
+    """
     rb = dict(body)
+    n = getattr(first, "completion_tokens", None)
+    if isinstance(n, int) and n > 0:
+        cap = max(REPLAY_MIN_MAX_TOKENS, 2 * n)
+        key = "max_completion_tokens" if "max_completion_tokens" in rb else "max_tokens"
+        cur = rb.get(key)
+        rb[key] = min(cur, cap) if isinstance(cur, int) and cur > 0 else cap
     rb["stream"] = False
     rb.pop("stream_options", None)
     btype = getattr(getattr(backend, "backend_type", None), "value", getattr(backend, "backend_type", None))
@@ -441,13 +587,24 @@ async def retry_if_empty(*, client, r: httpx.Response, used_url: str = "", body=
     except Exception as exc:  # noqa: BLE001 - never break a working reply
         logger.debug("Empty-reply check skipped for '%s': %s", model, exc)
         return None
+    if isinstance(r, _Pending):
+        # Undecided after HOLD_S: start the response now and keep judging inside it.
+        return RetryResult(response=r.response(client=client, used_url=used_url, body=body,
+                                               path=path, model=model, backend=backend,
+                                               headers=headers),
+                           used_url=used_url, client=client)
     if not empty:
         return RetryResult(response=r, used_url=used_url, client=client)
+    return await _replay(first, client=client, used_url=used_url, body=body, path=path,
+                         model=model, backend=backend, headers=headers, streaming=streaming)
 
+
+async def _replay(first: Optional[_Empty], *, client, used_url: str, body: dict, path: str,
+                  model: Optional[str], backend, headers: dict, streaming: bool) -> RetryResult:
     server = getattr(backend, "name", None)
     logger.warning("Model '%s' on '%s' returned an empty reply (%s); replaying once",
                    model, server, first.describe() if first else "no detail")
-    rb = replay_body(body, backend)
+    rb = replay_body(body, backend, first)
     content = json.dumps(rb).encode("utf-8")
     from ..proxy_helpers import try_backend_with_fallback
 

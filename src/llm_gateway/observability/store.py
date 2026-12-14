@@ -63,6 +63,31 @@ def merge_histograms(hists: list[Optional[list[int]]]) -> list[int]:
     return out
 
 
+def gauge_average(rows, sum_attr: str, count_attr: str, ndigits: int = 2) -> Optional[float]:
+    """Average of a server-reported gauge over telemetry rows.
+
+    Each row contributes ``sum_attr`` over ``count_attr`` samples. A row with no
+    count but a non-zero sum is a legacy row written before per-gauge counts
+    existed; its sum is divided by ``server_scrape_count`` instead. Returns None
+    when no row ever reported the gauge, so an engine without that metric reads
+    as "no data" rather than 0.
+    """
+    total_s = 0.0
+    total_n = 0
+    for r in rows:
+        s = float(getattr(r, sum_attr, 0) or 0)
+        c = int(getattr(r, count_attr, 0) or 0)
+        if c > 0:
+            total_s += s
+            total_n += c
+        elif s > 0:
+            scrapes = int(getattr(r, "server_scrape_count", 0) or 0)
+            if scrapes > 0:
+                total_s += s
+                total_n += scrapes
+    return round(total_s / total_n, ndigits) if total_n > 0 else None
+
+
 def percentile_from_hist(hist: Optional[list[int]], p: float) -> Optional[float]:
     """Compute approximate percentile p in [0, 1] from a fixed TTFT histogram."""
     if not hist:
@@ -153,6 +178,11 @@ class _MinuteBucket:
     server_waiting_sum: int = 0
     kv_cache_pct_sum: float = 0.0
     server_scrape_count: int = 0
+    # Per-gauge sample counts: a gauge the engine never reports (e.g. no KV-cache
+    # series on the vLLM production-stack router) must average to "no data", not 0.
+    server_running_count: int = 0
+    server_waiting_count: int = 0
+    kv_cache_count: int = 0
     # Efficiency ratios carry their own sample counts: engines without prefix
     # counters (or spec decoding on) must not dilute the average.
     prefix_hit_pct_sum: float = 0.0
@@ -445,10 +475,13 @@ class LiveStats:
                 mb.server_tok_s_sum += server_tok_s
             if server_running is not None:
                 mb.server_running_sum += server_running
+                mb.server_running_count += 1
             if server_waiting is not None:
                 mb.server_waiting_sum += server_waiting
+                mb.server_waiting_count += 1
             if kv_cache_pct is not None:
                 mb.kv_cache_pct_sum += kv_cache_pct
+                mb.kv_cache_count += 1
             if prefix_hit_pct is not None:
                 mb.prefix_hit_pct_sum += prefix_hit_pct
                 mb.prefix_hit_count += 1
@@ -493,6 +526,9 @@ class LiveStats:
                 "server_waiting_sum": b.server_waiting_sum,
                 "kv_cache_pct_sum": b.kv_cache_pct_sum,
                 "server_scrape_count": b.server_scrape_count,
+                "server_running_count": b.server_running_count,
+                "server_waiting_count": b.server_waiting_count,
+                "kv_cache_count": b.kv_cache_count,
                 "prefix_hit_pct_sum": b.prefix_hit_pct_sum,
                 "prefix_hit_count": b.prefix_hit_count,
                 "spec_accept_pct_sum": b.spec_accept_pct_sum,
@@ -513,6 +549,7 @@ class LiveStats:
         "samples_count", "server_scrape_count", "prefix_hit_count",
         "spec_accept_count", "waiting_sum", "generating_sum",
         "server_running_sum", "server_waiting_sum",
+        "server_running_count", "server_waiting_count", "kv_cache_count",
     )
     _ROLLUP_SUM_FIELDS = (
         "ttft_sum_ms", "decode_tps_sum", "itl_sum_ms", "duration_sum_ms",

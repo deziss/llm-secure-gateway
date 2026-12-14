@@ -167,6 +167,8 @@ export interface HistoryModel {
   total_tokens: number;
   itl_ms: number | null;
   series: HistoryPoint[];
+  /** Why a field stays blank for this engine, keyed by point field (e.g. kv_cache_pct). */
+  metric_notes?: Record<string, string>;
 }
 
 export interface History {

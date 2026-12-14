@@ -1,20 +1,23 @@
 import { queryOptions, useQuery } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
-import { type FormEvent, useMemo, useState } from "react";
+import { type FormEvent, useId, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Checkbox, Field, Select, Textarea } from "@/components/ui/field";
+import { Checkbox, Field, Select, Switch, Textarea } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
-import { enc, type ModelServer, serversKeys } from "./api";
+import { enc, type ModelServer, serversKeys, serversQuery } from "./api";
 import {
   AUTH_STYLE_LABELS,
   applyProvider,
   type DeploymentRow,
   EMPTY_FORM,
+  EMPTY_MODEL_OPTIONS,
   formFromServer,
   groupProviders,
+  MAX_CONTEXT_RANGE,
+  type ModelOptionsForm,
   type ProviderCatalog,
   type ProviderField,
   type ProviderSpec,
@@ -58,6 +61,12 @@ export function ServerFormDialog({
   const [errors, setErrors] = useState<ServerFormErrors>({});
   const [search, setSearch] = useState("");
   const catalog = useQuery(providersQuery);
+  // Model names across the fleet feed the context-fallback suggestions.
+  const fleet = useQuery(serversQuery);
+  const knownModels = useMemo(
+    () => [...new Set((fleet.data ?? []).flatMap((s) => s.models ?? []))].sort(),
+    [fleet.data],
+  );
   const spec = catalog.data?.providers.find((p) => p.id === values.providerId);
   const groups = useMemo(() => groupProviders(catalog.data, search), [catalog.data, search]);
   const authStyle = values.authStyle || spec?.auth_style || "bearer";
@@ -69,6 +78,14 @@ export function ServerFormDialog({
     setValues((prev) => ({ ...prev, [k]: v }));
   const setConfig = (name: string, v: string) =>
     setValues((prev) => ({ ...prev, providerConfig: { ...prev.providerConfig, [name]: v } }));
+  const setModelOption = (name: string, patch: Partial<ModelOptionsForm>) =>
+    setValues((prev) => ({
+      ...prev,
+      modelOptions: {
+        ...prev.modelOptions,
+        [name]: { ...(prev.modelOptions[name] ?? EMPTY_MODEL_OPTIONS), ...patch },
+      },
+    }));
   const setSecret = (name: string, v: string) =>
     setValues((prev) => ({ ...prev, providerSecrets: { ...prev.providerSecrets, [name]: v } }));
   const pickProvider = (id: string) =>
@@ -322,6 +339,14 @@ export function ServerFormDialog({
             )}
           </Field>
         )}
+
+        <ModelOptionsEditor
+          models={server?.models ?? []}
+          options={values.modelOptions}
+          known={knownModels}
+          error={errors.modelOptions}
+          onChange={setModelOption}
+        />
       </form>
     </Dialog>
   );
@@ -564,5 +589,92 @@ function DeploymentMapEditor({
         </Button>
       </div>
     </div>
+  );
+}
+
+/** Per-model options (2.7.2): text-only, max context and a context fallback, per model. */
+function ModelOptionsEditor({
+  models,
+  options,
+  known,
+  error,
+  onChange,
+}: {
+  models: string[];
+  options: Record<string, ModelOptionsForm>;
+  known: string[];
+  error?: string;
+  onChange: (model: string, patch: Partial<ModelOptionsForm>) => void;
+}) {
+  const listId = useId();
+  const names = [...new Set([...models, ...Object.keys(options)])];
+  return (
+    <fieldset className="grid gap-3 rounded-control border border-hairline px-4 py-3">
+      <legend className="px-1 text-caption font-medium">Per-model options</legend>
+      {names.length === 0 ? (
+        <p className="text-caption text-ink-faint">
+          Models are listed here once the server is saved and its model list is discovered.
+        </p>
+      ) : (
+        <>
+          <datalist id={listId}>
+            {known.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
+          {names.map((name) => {
+            const o = options[name] ?? EMPTY_MODEL_OPTIONS;
+            return (
+              <div
+                key={name}
+                className="grid gap-3 border-t border-hairline pt-3 first:border-t-0 first:pt-0"
+              >
+                <span className="readout break-all text-sm">{name}</span>
+                <Switch
+                  label="Text-only"
+                  description="Describe images before sending; skips the failed first call."
+                  checked={o.textOnly}
+                  onCheckedChange={(v) => onChange(name, { textOnly: v })}
+                />
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Max context" hint="Tokens. Blank keeps the engine's limit.">
+                    {(p) => (
+                      <Input
+                        {...p}
+                        type="number"
+                        inputMode="numeric"
+                        step={1}
+                        min={MAX_CONTEXT_RANGE.min}
+                        max={MAX_CONTEXT_RANGE.max}
+                        placeholder="e.g. 262144"
+                        value={o.maxContext}
+                        onChange={(e) => onChange(name, { maxContext: e.target.value })}
+                      />
+                    )}
+                  </Field>
+                  <Field
+                    label="Context fallback"
+                    hint="Model or alias to use when the prompt does not fit."
+                  >
+                    {(p) => (
+                      <Input
+                        {...p}
+                        list={listId}
+                        autoComplete="off"
+                        maxLength={128}
+                        placeholder="big-context"
+                        value={o.contextFallback}
+                        onChange={(e) => onChange(name, { contextFallback: e.target.value })}
+                      />
+                    )}
+                  </Field>
+                </div>
+              </div>
+            );
+          })}
+        </>
+      )}
+      {error && <p className="text-caption text-down">{error}</p>}
+    </fieldset>
   );
 }

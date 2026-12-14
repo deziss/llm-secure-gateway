@@ -585,6 +585,23 @@ async def dynamic_proxy(
 
         headers = await build_backend_auth_headers(request, backend, session, owner_id, provider)
 
+        # Context window (services/context_window): fall back, trim, digest, or a clear 400
+        # before dispatch, so a prompt that cannot fit never waits on the upstream.
+        ctx_report: dict = {}
+        if isinstance(body, dict) and isinstance(body.get("messages"), list):
+            from ..services.context_recovery_dispatch import preflight_context, record_context_reject
+            ctx = await preflight_context(
+                request=request, body=body, path=path, model=model or "unknown", backend=backend,
+                headers=headers, session=session, owner_id=owner_id, config_service=config_service,
+                provider_id=provider or "",
+            )
+            if ctx.reject is not None:
+                record_context_reject(backend, model or "unknown", path, owner_id)
+                return ctx.reject
+            if ctx.action != "none":
+                backend, model, headers, body = ctx.backend, ctx.model, ctx.headers, ctx.body
+                ctx_report = dict(ctx.report)
+
         if isinstance(body, dict):
             messages = body.get("messages", [])
             prompt = body.get("prompt", "")
@@ -660,6 +677,25 @@ async def dynamic_proxy(
                 if img_retry is not None:
                     r, used_url, client = img_retry.response, img_retry.used_url, img_retry.client
                     _replayed = img_retry.recovered
+            if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
+                from ..services.context_recovery_dispatch import postflight_context, record_context_reject
+                ctx = await postflight_context(
+                    client=client, r=r, used_url=used_url, body=body, path=path, model=model,
+                    backend=backend, headers=headers, session=session, owner_id=owner_id,
+                    request=request, config_service=config_service, provider_id=provider or "",
+                )
+                r, used_url, client = ctx.response, ctx.used_url, ctx.client
+                if ctx.reject is not None:
+                    span.set_attribute("context.recovery", "rejected")
+                    record_context_reject(backend, model or "unknown", path, owner_id)
+                    track_done(tracker, success=False, status_code=400, error_type="bad_request")
+                    span.end()
+                    return ctx.reject
+                if ctx.action != "none":
+                    backend, model, headers, body = ctx.backend, ctx.model, ctx.headers, ctx.body
+                    ctx_report.update(ctx.report)
+                    _replayed = True  # the answer no longer matches the request as sent
+                    span.set_attribute("context.recovery", ctx.action)
             if r.status_code == 200 and not _replayed and _tts_plan is None:
                 from ..services import empty_reply_recovery
                 empty_retry = await empty_reply_recovery.retry_if_empty(
@@ -734,6 +770,7 @@ async def dynamic_proxy(
                    **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
             )
             _resp_headers = passthrough_response_headers(r.headers)
+            _resp_headers.update(ctx_report)
             _route_reason = route_decision.header_value(admin_ui=is_admin_ui)
             if _route_reason:
                 _resp_headers[route_decision.ROUTE_REASON_HEADER] = _route_reason

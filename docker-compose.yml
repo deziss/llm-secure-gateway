@@ -75,6 +75,7 @@ services:
     - CONTEXT_RECOVERY_MODEL=${CONTEXT_RECOVERY_MODEL:-}
     - CONTEXT_RECOVERY_MAX_CHUNKS=${CONTEXT_RECOVERY_MAX_CHUNKS:-12}
     - CONTEXT_RECOVERY_SUMMARY_TOKENS=${CONTEXT_RECOVERY_SUMMARY_TOKENS:-512}
+    - CONTEXT_TRIM_ENABLED=${CONTEXT_TRIM_ENABLED:-false}
     - LOG_LEVEL=debug
     # Loop unset: uvicorn's default "auto" picks uvloop (from uvicorn[standard]),
     # matching production and UPGRADE.md's "the event loop is now uvloop".

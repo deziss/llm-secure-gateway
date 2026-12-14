@@ -126,6 +126,7 @@ services:
     - CONTEXT_RECOVERY_MODEL=${CONTEXT_RECOVERY_MODEL:-}
     - CONTEXT_RECOVERY_MAX_CHUNKS=${CONTEXT_RECOVERY_MAX_CHUNKS:-12}
     - CONTEXT_RECOVERY_SUMMARY_TOKENS=${CONTEXT_RECOVERY_SUMMARY_TOKENS:-512}
+    - CONTEXT_TRIM_ENABLED=${CONTEXT_TRIM_ENABLED:-false}
     - LOG_LEVEL=${LOG_LEVEL:-info}
     # Loop left unset on purpose: uvicorn's default "auto" selects uvloop
     # (installed via uvicorn[standard]). Setting UVICORN_LOOP here would now really

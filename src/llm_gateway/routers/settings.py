@@ -72,6 +72,8 @@ async def get_settings(
         "CONTEXT_RECOVERY_MODEL": os.getenv("CONTEXT_RECOVERY_MODEL", ""),
         "CONTEXT_RECOVERY_MAX_CHUNKS": os.getenv("CONTEXT_RECOVERY_MAX_CHUNKS", "12"),
         "CONTEXT_RECOVERY_SUMMARY_TOKENS": os.getenv("CONTEXT_RECOVERY_SUMMARY_TOKENS", "512"),
+        # Middle trim when the upstream says the prompt is too long (services/context_window).
+        "CONTEXT_TRIM_ENABLED": os.getenv("CONTEXT_TRIM_ENABLED", "false"),
     }
     existing_keys = {s.key for s in settings}
     for key, default in _defaults.items():

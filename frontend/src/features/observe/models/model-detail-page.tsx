@@ -116,6 +116,12 @@ export function ModelDetailPage() {
     ],
     [series],
   );
+  // A gauge the engine never reports is null on every point. Draw a note in its
+  // panel instead of an empty flat chart. The 1s live window carries no gauge
+  // fields at all, so it is never treated as "not reported".
+  const kvReported = timeframe === "1s" || series.some((p) => p.kv_cache_pct != null);
+  const queueReported =
+    timeframe === "1s" || series.some((p) => p.server_waiting != null || p.server_running != null);
   const tokData = useMemo<AlignedData>(
     () => [series.map((p) => ts(p.timestamp)), series.map((p) => p.tok_s)],
     [series],
@@ -293,31 +299,37 @@ export function ModelDetailPage() {
               title="KV cache utilisation"
               description="Engine KV cache occupancy (%)."
             />
-            <div className="p-4">
-              <UPlotChart
-                data={kvData}
-                height={220}
-                label={`KV cache percentage for ${model} over the last ${timeframeLabel}`}
-                build={() => ({
-                  legend: { show: true, live: true },
-                  cursor: { points: { show: false } },
-                  scales: { x: { time: true }, y: { range: [0, 100] } },
-                  axes: [axis(), axis({ size: 48, values: (_u, v) => v.map((n) => `${n}%`) })],
-                  series: [
-                    {},
-                    {
-                      label: "KV cache %",
-                      stroke: token("chart-1"),
-                      fill: `color-mix(in oklab, ${token("chart-1")} 16%, transparent)`,
-                      width: 2,
-                      paths: smoothPath,
-                      points: { show: false },
-                      spanGaps: true,
-                    },
-                  ],
-                })}
-              />
-            </div>
+            {kvReported ? (
+              <div className="p-4">
+                <UPlotChart
+                  data={kvData}
+                  height={220}
+                  label={`KV cache percentage for ${model} over the last ${timeframeLabel}`}
+                  build={() => ({
+                    legend: { show: true, live: true },
+                    cursor: { points: { show: false } },
+                    scales: { x: { time: true }, y: { range: [0, 100] } },
+                    axes: [axis(), axis({ size: 48, values: (_u, v) => v.map((n) => `${n}%`) })],
+                    series: [
+                      {},
+                      {
+                        label: "KV cache %",
+                        stroke: token("chart-1"),
+                        fill: `color-mix(in oklab, ${token("chart-1")} 16%, transparent)`,
+                        width: 2,
+                        paths: smoothPath,
+                        points: { show: false },
+                        spanGaps: true,
+                      },
+                    ],
+                  })}
+                />
+              </div>
+            ) : (
+              <p className="p-4 text-sm text-ink-muted">
+                {entry?.metric_notes?.kv_cache_pct ?? "This server reports no KV-cache metric"}
+              </p>
+            )}
           </Panel>
 
           <Panel>
@@ -325,41 +337,48 @@ export function ModelDetailPage() {
               title="Queue depth"
               description="Waiting and running requests reported by the inference engine."
             />
-            <div className="p-4">
-              <UPlotChart
-                data={queueData}
-                height={220}
-                label={`Waiting and running queue depth for ${model} over the last ${timeframeLabel}`}
-                build={() => ({
-                  legend: { show: true, live: true },
-                  cursor: { points: { show: false } },
-                  scales: {
-                    x: { time: true },
-                    y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
-                  },
-                  axes: [axis(), axis({ size: 48 })],
-                  series: [
-                    {},
-                    {
-                      label: "Waiting",
-                      stroke: token("warn"),
-                      width: 2,
-                      paths: smoothPath,
-                      points: { show: false },
-                      spanGaps: true,
+            {queueReported ? (
+              <div className="p-4">
+                <UPlotChart
+                  data={queueData}
+                  height={220}
+                  label={`Waiting and running queue depth for ${model} over the last ${timeframeLabel}`}
+                  build={() => ({
+                    legend: { show: true, live: true },
+                    cursor: { points: { show: false } },
+                    scales: {
+                      x: { time: true },
+                      y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
                     },
-                    {
-                      label: "Running",
-                      stroke: token("chart-3"),
-                      width: 2,
-                      paths: smoothPath,
-                      points: { show: false },
-                      spanGaps: true,
-                    },
-                  ],
-                })}
-              />
-            </div>
+                    axes: [axis(), axis({ size: 48 })],
+                    series: [
+                      {},
+                      {
+                        label: "Waiting",
+                        stroke: token("warn"),
+                        width: 2,
+                        paths: smoothPath,
+                        points: { show: false },
+                        spanGaps: true,
+                      },
+                      {
+                        label: "Running",
+                        stroke: token("chart-3"),
+                        width: 2,
+                        paths: smoothPath,
+                        points: { show: false },
+                        spanGaps: true,
+                      },
+                    ],
+                  })}
+                />
+              </div>
+            ) : (
+              <p className="p-4 text-sm text-ink-muted">
+                {entry?.metric_notes?.server_waiting ??
+                  "This server reports no queue depth or running count"}
+              </p>
+            )}
           </Panel>
 
           <Panel>

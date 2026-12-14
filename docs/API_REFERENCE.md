@@ -311,6 +311,24 @@ Three fields carry it on `POST` and `PATCH`:
 }
 ```
 
+### Per-model options (`model_options`)
+Since v2.7.2 a server takes `model_options` on `POST`, `PATCH` and in responses: an object keyed by
+model name. Each value takes three optional fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `text_only` | boolean | Describe images before sending, so the request skips the failed first call. |
+| `max_context` | integer | Context window in tokens, `256` to `10000000`. |
+| `context_fallback` | string | Model or alias to use when the prompt does not fit. At most 128 characters, and not the model itself. |
+
+- Unknown option keys, wrong types and out-of-range values are rejected with `422`, so a typo cannot
+  silently do nothing.
+- Entries with nothing set (or `text_only: false`) are dropped on save. `"model_options": null` clears all.
+
+```json
+{"model_options": {"qwen3-coder-next": {"text_only": true, "max_context": 262144, "context_fallback": "big-context"}}}
+```
+
 ### `GET /admin/backends/providers`
 The provider catalog, for building the add-server form. Any signed-in user may read it; it holds no secrets.
 

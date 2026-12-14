@@ -273,3 +273,98 @@ async def test_reasoning_cut_by_length_is_not_served():
     assert res.response.status_code == 502
     msg = json.loads(await _read(res.response))["error"]["message"]
     assert "finish_reason=length" in msg and "completion_tokens=50" in msg
+
+
+class _Slow(httpx.AsyncByteStream):
+    """Yields chunks with a delay before each one."""
+
+    def __init__(self, chunks, delay):
+        self.chunks, self.delay = chunks, delay
+
+    async def __aiter__(self):
+        import asyncio
+        for c in self.chunks:
+            await asyncio.sleep(self.delay)
+            yield c
+
+    async def aclose(self):
+        pass
+
+
+def _slow_resp(chunks, delay):
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Slow(chunks, delay))
+
+
+@pytest.fixture
+def _fast_timers(monkeypatch):
+    monkeypatch.setenv("EMPTY_REPLY_HOLD_S", "0.05")
+    monkeypatch.setenv("EMPTY_REPLY_KEEPALIVE_S", "0.05")
+    monkeypatch.setenv("EMPTY_REPLY_PEEK_MAX_S", "10")
+
+
+@pytest.mark.asyncio
+async def test_slow_empty_stream_sends_keepalives_then_replay(_fast_timers):
+    fallback = AsyncMock(return_value=(_json_resp(OK_JSON), "u2", "c2"))
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(client="c1", r=_slow_resp(_sse({"content": ""}), 0.08),
+                                      used_url="u", body=BODY, path="v1/chat/completions",
+                                      model="m", backend=_backend(), headers={})
+        raw = await _read(res.response)
+    assert er.KEEPALIVE_BYTES in raw
+    deltas = [c["delta"] for e in _events(raw) for c in e["choices"]]
+    assert {"content": "hello"} in deltas
+    fallback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_slow_good_stream_passes_through_after_keepalives(_fast_timers):
+    chunks = _sse({"content": "hi there"})
+    fallback = AsyncMock()
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(client="c1", r=_slow_resp(chunks, 0.08), used_url="u",
+                                      body=BODY, path="v1/chat/completions", model="m",
+                                      backend=_backend(), headers={})
+        raw = await _read(res.response)
+    assert raw.replace(er.KEEPALIVE_BYTES, b"") == b"".join(chunks)
+    fallback.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_undecided_stream_released_after_peek_max(monkeypatch):
+    monkeypatch.setenv("EMPTY_REPLY_HOLD_S", "0.05")
+    monkeypatch.setenv("EMPTY_REPLY_KEEPALIVE_S", "0.05")
+    monkeypatch.setenv("EMPTY_REPLY_PEEK_MAX_S", "0.2")
+    chunks = [b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'] * 6 + _sse({"content": "late"})
+    fallback = AsyncMock()
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(client="c1", r=_slow_resp(chunks, 0.06), used_url="u",
+                                      body=BODY, path="v1/chat/completions", model="m",
+                                      backend=_backend(), headers={})
+        raw = await _read(res.response)
+    assert raw.replace(er.KEEPALIVE_BYTES, b"") == b"".join(chunks)
+    fallback.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_slow_replay_error_becomes_sse_error_event(_fast_timers):
+    err = httpx.Response(500, headers={"content-type": "application/json"},
+                         stream=_BufferedStream(b'{"error":{"message":"boom","type":"server_error"}}'))
+    fallback = AsyncMock(return_value=(err, "u2", "c2"))
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(client="c1", r=_slow_resp(_sse({"content": ""}), 0.08),
+                                      used_url="u", body=BODY, path="v1/chat/completions",
+                                      model="m", backend=_backend(), headers={})
+        raw = await _read(res.response)
+    assert res.response.status_code == 200
+    assert b'"boom"' in raw and b'"error"' in raw and raw.endswith(b"data: [DONE]\n\n")
+
+
+def test_replay_budget_capped_near_first_attempt():
+    first = er._Empty()
+    first.completion_tokens = 240
+    rb = er.replay_body({**BODY, "max_tokens": 32000}, _backend(), first)
+    assert rb["max_tokens"] == er.REPLAY_MIN_MAX_TOKENS
+    first.completion_tokens = 5000
+    assert er.replay_body({**BODY, "max_tokens": 32000}, _backend(), first)["max_tokens"] == 10000
+    assert er.replay_body({**BODY, "max_tokens": 100}, _backend(), first)["max_tokens"] == 100
+    assert "max_tokens" not in er.replay_body(BODY, _backend(), None)

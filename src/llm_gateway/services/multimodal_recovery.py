@@ -24,6 +24,7 @@ Text parts, tool calls and everything else are left untouched. Set
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
@@ -59,7 +60,16 @@ _TEXT_ONLY_RE = re.compile(
 
 _IMAGE_PART_TYPES = frozenset({"image_url", "image", "input_image"})
 
+# L1: in-process memory. L2 (optional): Redis, so replicas share what one of them
+# learned and a restart does not pay the failed round trip again. Redis errors
+# and timeouts fall back to L1 and never fail a request.
+TEXT_ONLY_REDIS_PREFIX = "gw:textonly:"
+REDIS_TIMEOUT_S = 0.05
+
 _text_only = TTLCache(ttl_seconds=TEXT_ONLY_TTL_S, max_size=2048)
+_redis: Any = None
+_redis_ready = False
+_write_tasks: set = set()
 
 
 def enabled() -> bool:
@@ -75,8 +85,94 @@ def is_text_only(server: Optional[str], model: Optional[str]) -> bool:
     return hit
 
 
+def _make_redis():
+    url = os.getenv("REDIS_URL")
+    if not url:
+        return None
+    try:
+        from redis.asyncio import from_url  # type: ignore[import-untyped]
+
+        return from_url(url, decode_responses=True, socket_timeout=1.0, socket_connect_timeout=1.0)
+    except Exception as exc:
+        logger.warning("Text-only model memory: Redis unavailable (%s), per-replica only", exc)
+        return None
+
+
+def _shared_client():
+    global _redis, _redis_ready
+    if not _redis_ready:
+        _redis, _redis_ready = _make_redis(), True
+    return _redis
+
+
+def set_shared_client(client: Any) -> None:
+    """Swap the Redis client (tests). ``None`` keeps the memory per process."""
+    global _redis, _redis_ready
+    _redis, _redis_ready = client, True
+
+
+def _redis_key(server: Optional[str], model: Optional[str]) -> str:
+    return f"{TEXT_ONLY_REDIS_PREFIX}{server or '?'}:{(model or '?').lower()}"
+
+
+async def _redis_set(client: Any, key: str) -> None:
+    try:
+        await asyncio.wait_for(client.set(key, "1", ex=int(TEXT_ONLY_TTL_S)), timeout=1.0)
+    except Exception as exc:  # noqa: BLE001 - shared memory is best effort
+        logger.debug("Text-only memory Redis write failed: %s", exc)
+
+
 def mark_text_only(server: Optional[str], model: Optional[str]) -> None:
     _text_only.set(_key(server, model), True)
+    client = _shared_client()
+    if client is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(_redis_set(client, _redis_key(server, model)))
+    _write_tasks.add(task)
+    task.add_done_callback(_write_tasks.discard)
+
+
+async def is_text_only_shared(server: Optional[str], model: Optional[str]) -> bool:
+    """Known text-only in this process, or in Redis when configured."""
+    if is_text_only(server, model):
+        return True
+    client = _shared_client()
+    if client is None:
+        return False
+    try:
+        value = await asyncio.wait_for(client.get(_redis_key(server, model)), timeout=REDIS_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - timeout or Redis error: use the local answer
+        logger.debug("Text-only memory Redis read failed: %s", exc)
+        return False
+    if not value:
+        return False
+    _text_only.set(_key(server, model), True)
+    return True
+
+
+async def configured_text_only(ctx: Optional[dict], server: Optional[str], model: Optional[str]) -> bool:
+    """``model_options[model].text_only`` set by the operator on this backend."""
+    session = (ctx or {}).get("session")
+    cs = (ctx or {}).get("config_service")
+    if session is None or cs is None or not server or not model:
+        return False
+    try:
+        backend = await cs.get_backend(session, server)
+    except Exception as exc:  # noqa: BLE001 - settings lookup must never break a request
+        logger.debug("model_options lookup failed for '%s': %s", server, exc)
+        return False
+    options = getattr(backend, "model_options", None)
+    if not isinstance(options, dict):
+        return False
+    entry = options.get(model)
+    if entry is None:
+        entry = next((v for k, v in options.items()
+                      if isinstance(k, str) and k.lower() == model.lower()), None)
+    return isinstance(entry, dict) and entry.get("text_only") in (True, "true")
 
 
 def upstream_says_text_only(status: int, text: str) -> bool:
@@ -218,7 +314,9 @@ async def prepare(body: Any, *, server: Optional[str], model: Optional[str],
     """
     if not isinstance(body, dict) or not count_media(body):
         return body, {}
-    known = is_text_only(server, model)
+    known = await is_text_only_shared(server, model)
+    if not known:
+        known = await configured_text_only(ctx, server, model)
     new, headers = await _bridge_media(body, model, ctx, known_text_only=known)
     if headers:
         logger.info("Media pre-flight for '%s' on '%s': %s", model, server, headers)

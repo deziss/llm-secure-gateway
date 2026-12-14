@@ -644,7 +644,7 @@ async def get_target_backend(
         from .routing.complexity import classify_complexity, resolve_complexity_model
         tier = classify_complexity(messages)
         model = resolve_complexity_model(tier)
-        logger.info("Complexity router assigned model '%s' (Tier: %s)", model, tier.value)
+        logger.debug("Complexity router assigned model '%s' (Tier: %s)", model, tier.value)
 
     # Resolve model alias if configured
     try:
@@ -762,7 +762,7 @@ async def get_target_backend(
                 w = max(1, int(w * latency_factor))
             effective_weights.append(w)
         selected_backend = random.choices(valid_backends, weights=effective_weights, k=1)[0]
-        logger.info("Smart Routing selected backend '%s' for model '%s' (weight=%s). (%d candidates available)", selected_backend.name, model, getattr(selected_backend, "weight", 100), len(valid_backends))
+        logger.debug("Smart Routing selected backend '%s' for model '%s' (weight=%s). (%d candidates available)", selected_backend.name, model, getattr(selected_backend, "weight", 100), len(valid_backends))
         _decision.record(_decision.RouteDecision(eff_strategy, "", selected_backend.name))
         return selected_backend
 
@@ -814,7 +814,7 @@ async def get_target_backend(
             logger.info("Cost-aware routing had no pricing for '%s'; fell back to capacity scoring -> '%s'",
                         model, selected.name)
         else:
-            logger.info(
+            logger.debug(
                 "Cost-aware routing selected backend '%s' for model '%s' (est_cost=$%s; %s); candidates=%s",
                 selected.name, model,
                 ranked[0].estimated_cost_usd, ranked[0].reasons,
@@ -841,7 +841,7 @@ async def get_target_backend(
 
         selected, ranked = select_gpu_aware(valid_backends, clean_model, snapshot, _lat, _inflight)
         top = ranked[0].reasons
-        logger.info(
+        logger.debug(
             "GPU-aware routing selected backend '%s' for model '%s' (score=%.3f; %s); candidates=%s",
             selected.name, model, ranked[0].score, top,
             [(c.backend.name, c.score) for c in ranked[:5]],
@@ -884,7 +884,7 @@ async def get_target_backend(
     selected_weight = best[6]
     selected_avg_lat = best[7]
 
-    logger.info(
+    logger.debug(
         "Least-busy routing selected backend '%s' (in_flight=%d, weight=%d, avg_lat=%.3fs) for model '%s'",
         selected.name,
         selected_inflight,
@@ -981,7 +981,7 @@ async def _select_prefix_aware(
     _decision.record(_decision.RouteDecision(
         "prefix_aware", choice.reason, selected.name,
         keys=keys.learn_keys() if choice.result != "fallback" else [], ttl_s=ttl_s))
-    logger.info(
+    logger.debug(
         "Prefix-aware routing selected backend '%s' for model '%s' (%s%s); candidates=%s",
         selected.name, model, choice.reason,
         f", spilled from {choice.spilled_from}" if choice.spilled_from else "",

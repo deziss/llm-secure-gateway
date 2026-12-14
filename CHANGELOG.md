@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+## [2.7.2] - 2026-12-14
+
+Release Notes: prompts too long for a model now get a fallback model, optional trimming or a clear `context_length_exceeded` error instead of a bare vLLM 400; agent steps show the upstream's error message; streaming replies that are checked for emptiness no longer go silent (keep-alives, a 20 s cap, a shorter replay); text-only model memory is shared across replicas; KV-cache and queue charts show gaps instead of a false 0. Gateway, frontend and `llm-gpu-agent` are 2.7.2; migration 030.
+
+### 🐛 Fixed
+
+- **Coding agents no longer stall on a reply the gateway is checking for emptiness.** A streaming reply was held with nothing sent until text or a tool call arrived, and an empty one was then replayed without streaming, so Copilot subagents saw silence for up to two whole generations and cancelled. Now the reply is judged for at most `EMPTY_REPLY_HOLD_S` (2 s) before the response starts; after that the gateway sends `: gateway-keepalive` SSE comments every `EMPTY_REPLY_KEEPALIVE_S` (5 s), releases the held bytes unchecked after `EMPTY_REPLY_PEEK_MAX_S` (20 s), and keeps sending keep-alives during a replay. A replay error after the response has started arrives as an SSE `error` event. Keep-alives do not count as the first token in telemetry.
+- **Shorter empty-reply replay.** The replay's `max_tokens` is capped at twice what the first attempt generated (at least 2048, never above the request's own limit).
+
+- **Gauges a server never reports show as no data, not 0.** A vLLM production-stack router has no KV-cache or queue-depth series, so the Models charts drew a flat 0% KV line and 0 waiting. They now show a gap and a short note, and the averages (per bucket and in the summary) skip samples that were never reported. Rows written before this release are averaged the same way as before.
+
+### ✨ Added
+
+- **Per-model options on a model server.** `model_options` sets, per model, `text_only` (describe images before sending), `max_context` and `context_fallback`. The server form has a "Per-model options" section, and the admin API validates the values. Needs migration `030_model_options_scrape_counts` ([UPGRADE.md](UPGRADE.md)).
+- **Upstream error reason in Traces.** When an upstream answers 4xx/5xx, the provider's message (vLLM, OpenAI, Anthropic, Ollama and FastAPI bodies) is sanitised and kept after the error class: the agent step error reads `bad_request: This model's maximum context length is ...`. The Traces Error column shows the class and expands to the message. The message is also logged once at WARNING with server, model and status.
+- **Text-only model memory shared across replicas.** A model learned to reject images is remembered in Redis when `REDIS_URL` is set (`gw:textonly:<server>:<model>`, same 6 h TTL), so a second replica or a restart skips the failed round trip. Without Redis, or on a Redis error, it stays per process.
+- **`model_options.text_only` is honoured before the first call.** Images are described (or dropped) up front for a model marked text-only, with no upstream 400.
+- **Context-window handling.** A prompt that cannot fit the model's window now follows one chain: `model_options.context_fallback` (once, if that model is bigger), then opt-in middle trim (`CONTEXT_TRIM_ENABLED`, or `X-Gateway-Context-Strategy: trim`), then the opt-in digest, then a clear `400 context_length_exceeded` (Anthropic shape on `/v1/messages`). The window comes from `model_options.max_context`, the upstream's `max_model_len`, or an earlier context-length error. Pre-flight rejection skips the upstream wait. `X-Gateway-Context-Strategy: none` disables fallback, trim and digest for one request. See [docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md).
+
+### 🔧 Changed
+
+- **Per-request routing choice logs at DEBUG.** The "selected backend" lines (least-busy, smart, cost-aware, GPU-aware, prefix-aware) and the complexity-router line no longer print at INFO on every request.
+
 ## [2.7.1] - 2026-12-14
 
 Release Notes: the model graphs no longer poll stored history every 30 seconds, and the live per-second view keeps only the last 30 seconds on screen. Gateway, frontend and `llm-gpu-agent` are 2.7.1; no migration.

@@ -1,5 +1,16 @@
 # Upgrade Guide
 
+## Upgrading to v2.7.2: per-model options, KV and queue gaps
+
+Gateway and frontend are `2.7.2`. Run migrations (`python scripts/migrate.py`, or let the container do it on start): `030_model_options_scrape_counts`, additive with downgrade support. It adds `model_server.model_options` and three sample counters to each telemetry rollup table. Restart every replica.
+
+- **Existing history is kept.** Rollup rows written before the upgrade have zero sample counts. Their gauge averages are computed as before, so the old numbers do not change.
+- **KV and queue panels change for engines that never report them.** Those panels now show a note and a gap instead of a flat 0%. This is the intended correction, not a regression.
+- **Per-model options are empty until you set them.** Nothing changes in routing until a model has a `text_only`, `max_context` or `context_fallback` value.
+- **Context-length 400s change shape.** An upstream "maximum context length" error is now answered with the gateway's own 400 (`code: context_length_exceeded`, upstream text appended), after trying `context_fallback` and, if enabled, `CONTEXT_TRIM_ENABLED` / digest. Clients that parsed vLLM's wording should read the `code` instead.
+- **Streaming replies may carry SSE comment lines** (`: gateway-keepalive`) while the empty-reply check waits. SSE clients ignore comments; set `EMPTY_REPLY_RETRY=false` to turn the check off entirely.
+- **Agent-step errors now read `<class>: <upstream message>`** (sanitised, at every capture level), and routing-choice logs moved to DEBUG.
+
 ## Upgrading to v2.7.0: MCP gateway, SSO, prefix-aware routing, provider catalog
 
 Gateway, frontend and `llm-gpu-agent` are `2.7.0`. Run migrations (`python scripts/migrate.py`, or let the container do it on start): `027_sso`, `028_mcp_gateway`, `029_provider_catalog`, all additive with downgrade support. Restart every replica.

@@ -224,3 +224,41 @@ async def fetch_llamacpp_props(base_url: str, client: Optional[Any] = None) -> D
         if close_client:
             await client.aclose()
     return {}
+
+
+async def fetch_served_context_lengths(base_url: str, api_key: Optional[str] = None,
+                                       client: Optional[Any] = None) -> Dict[str, int]:
+    """Map served model id -> context length from an OpenAI-style ``GET /v1/models``.
+
+    vLLM reports ``max_model_len`` per model; Groq reports ``context_window``.
+    Servers that report neither (plain OpenAI, Ollama) yield an empty dict. Any
+    failure also yields ``{}``: this is a best-effort probe, never a request blocker.
+    """
+    import httpx
+
+    clean = (base_url or "").rstrip("/")
+    url = f"{clean}/models" if clean.endswith("/v1") else f"{clean}/v1/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if isinstance(api_key, str) and api_key else {}
+    close_client = False
+    if client is None:
+        client = httpx.AsyncClient(timeout=3.0)
+        close_client = True
+    lengths: Dict[str, int] = {}
+    try:
+        resp = await client.get(url, headers=headers)
+        if resp.status_code == 200:
+            for item in (resp.json().get("data") or []):
+                if not isinstance(item, dict):
+                    continue
+                mid = item.get("id")
+                for key in ("max_model_len", "context_window"):
+                    value = item.get(key)
+                    if isinstance(mid, str) and isinstance(value, int) and value > 0:
+                        lengths[mid] = value
+                        break
+    except Exception as exc:
+        logger.debug("Could not fetch served model lengths from %s: %s", url, exc)
+    finally:
+        if close_client:
+            await client.aclose()
+    return lengths

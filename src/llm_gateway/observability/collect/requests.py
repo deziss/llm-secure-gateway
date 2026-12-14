@@ -255,7 +255,9 @@ class RequestTracker:
                 total_tokens=tot_tok,
                 cost_usd=float(cost_usd or 0.0),
                 cache_hit=bool(cache_hit),
-                error_type=trace_error,
+                # The trace keeps the bare class ("bad_request"); the upstream message
+                # after ": " goes only on the agent step, so trace grouping stays bounded.
+                error_type=trace_error.split(": ", 1)[0] if trace_error else trace_error,
                 phases=phases or {},
             )
             get_trace_buffer().record(trace)

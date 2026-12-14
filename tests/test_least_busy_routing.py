@@ -147,12 +147,12 @@ async def test_least_busy_no_candidate_falls_back_gracefully():
 
 @pytest.mark.asyncio
 async def test_least_busy_logging_output(caplog):
-    """Routing decision is logged at INFO level with in_flight, weight, avg_lat, and model."""
+    """Routing decision is logged at DEBUG level (per request) with in_flight, weight, avg_lat, and model."""
     b1 = make_backend("logged-node", "http://logged:8000", ["qwen-2.5"], weight=150)
     service, session = make_service_and_session([b1], enable_experimental="true")
     record_backend_latency(b1.base_url, 0.123)
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         selected = await get_target_backend("qwen-2.5", service, session)
 
     assert selected.name == "logged-node"

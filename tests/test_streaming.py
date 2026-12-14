@@ -203,7 +203,8 @@ async def test_upstream_400_status_code_propagated_to_tracker():
         kwargs = mock_track_done.call_args.kwargs
         assert kwargs["success"] is False
         assert kwargs["status_code"] == 400
-        assert kwargs["error_type"] == "bad_request"
+        # the upstream message rides after the class prefix (see test_upstream_error_detail)
+        assert kwargs["error_type"] == "bad_request: bad request"
         assert span.set_status.called
 
 

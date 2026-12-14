@@ -36,6 +36,7 @@ from ..observability.store import (
     TTFT_HIST_LEN,
     _new_ttft_hist,
     get_hardware_stats,
+    gauge_average,
     get_live_stats,
     merge_histograms,
     percentile_from_hist,
@@ -61,6 +62,9 @@ _MODEL_SUM_INT_FIELDS = (
     "server_running_sum",
     "server_waiting_sum",
     "server_scrape_count",
+    "server_running_count",
+    "server_waiting_count",
+    "kv_cache_count",
     "prefix_hit_count",
     "spec_accept_count",
 )
@@ -796,10 +800,9 @@ def _summarize_model_buckets(
         itl_cnt = sum(int(r.itl_count or 0) for r in b_rows)
         itl = round(sum(float(r.itl_sum_ms or 0) for r in b_rows) / itl_cnt, 1) if itl_cnt > 0 else None
 
-        sc = sum(int(r.server_scrape_count or 0) for r in b_rows)
-        s_run = round(sum(float(r.server_running_sum or 0) for r in b_rows) / sc, 2) if sc > 0 else None
-        s_wait = round(sum(float(r.server_waiting_sum or 0) for r in b_rows) / sc, 2) if sc > 0 else None
-        kv = round(sum(float(r.kv_cache_pct_sum or 0) for r in b_rows) / sc, 2) if sc > 0 else None
+        s_run = gauge_average(b_rows, "server_running_sum", "server_running_count")
+        s_wait = gauge_average(b_rows, "server_waiting_sum", "server_waiting_count")
+        kv = gauge_average(b_rows, "kv_cache_pct_sum", "kv_cache_count")
         pfx_c = sum(int(r.prefix_hit_count or 0) for r in b_rows)
         pfx = round(sum(float(r.prefix_hit_pct_sum or 0) for r in b_rows) / pfx_c, 2) if pfx_c > 0 else None
         spec_c = sum(int(r.spec_accept_count or 0) for r in b_rows)
@@ -863,9 +866,9 @@ def _summarize_model_buckets(
     all_sc = sum(int(r.server_scrape_count or 0) for r in rows)
     server_rps = round(sum(float(r.server_rps_sum or 0) for r in rows) / all_sc, 2) if all_sc > 0 else None
     server_tok_s = round(sum(float(r.server_tok_s_sum or 0) for r in rows) / all_sc, 2) if all_sc > 0 else None
-    server_running_avg = round(sum(float(r.server_running_sum or 0) for r in rows) / all_sc, 2) if all_sc > 0 else None
-    server_waiting_avg = round(sum(float(r.server_waiting_sum or 0) for r in rows) / all_sc, 2) if all_sc > 0 else None
-    kv_cache_pct_avg = round(sum(float(r.kv_cache_pct_sum or 0) for r in rows) / all_sc, 2) if all_sc > 0 else None
+    server_running_avg = gauge_average(rows, "server_running_sum", "server_running_count")
+    server_waiting_avg = gauge_average(rows, "server_waiting_sum", "server_waiting_count")
+    kv_cache_pct_avg = gauge_average(rows, "kv_cache_pct_sum", "kv_cache_count")
     pfx_avg_c = sum(int(r.prefix_hit_count or 0) for r in rows)
     prefix_hit_avg = round(sum(float(r.prefix_hit_pct_sum or 0) for r in rows) / pfx_avg_c, 2) if pfx_avg_c > 0 else None
     spec_avg_c = sum(int(r.spec_accept_count or 0) for r in rows)
