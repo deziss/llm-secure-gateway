@@ -52,6 +52,11 @@ RUN pnpm build
 # base — shared runtime configuration
 # ─────────────────────────────────────────────────────────────────────────────
 FROM ${PYTHON_IMAGE} AS base
+# Keep idle connections open longer than the proxy in front (nginx.conf keeps
+# upstream keepalives for 60 s). uvicorn's 5 s default closes them first, nginx then
+# reuses a closed socket ("Connection reset by peer") and retries on the other
+# replica, so the admin UI briefly reads another replica's in-memory live stats.
+ENV UVICORN_TIMEOUT_KEEP_ALIVE=75
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app/src \

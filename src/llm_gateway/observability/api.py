@@ -782,6 +782,19 @@ async def history(
 
     if timeframe == "1s":
         models = get_live_stats().get_1s_history(server=server, model=model)
+        # Several replicas each hold only the requests they served: merge their windows
+        # (published through Redis while a 1s view is open) so every replica answers alike.
+        remote = await poller.read_replica_history_1s()
+        if remote:
+            me = _instance()
+            others = [
+                [m for m in rows if (server is None or m.get("server") == server)
+                 and (model is None or m.get("model") == model)]
+                for inst, rows in remote.items() if inst != me
+            ]
+            if others:
+                from .store import merge_1s_history
+                models = merge_1s_history(models, others)
         snapshot = poller.get_snapshot()
         servers_snap = {s["name"]: s for s in snapshot.get("servers", [])}
         existing_keys = {(m["server"], m["model"]) for m in models}

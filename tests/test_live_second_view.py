@@ -67,3 +67,44 @@ def test_router_without_kv_keeps_kv_none():
     st.record_server_scrape("srv", "vllm", "m", server_running=2, server_waiting=None, kv_cache_pct=None)
     p = _points(st)[-1]
     assert p["server_running"] == 2 and p["kv_cache_pct"] is None and p["server_waiting"] is None
+
+
+def test_timestamps_are_whole_seconds_and_stable_between_polls(monkeypatch):
+    import llm_gateway.observability.store as store_mod
+    c = Clock(5000.25)
+    wall = {"t": 1_800_000_000.6}
+    monkeypatch.setattr(store_mod.time, "time", lambda: wall["t"])
+    st = LiveStats(clock=c)
+    st.dispatch(KEY, now=c.t)
+    a = [p["timestamp"] for p in _points(st)]
+    c.t += 0.3  # same monotonic second, later poll; wall clock moves with it
+    wall["t"] += 0.3
+    b = [p["timestamp"] for p in _points(st)]
+    assert a == b and all("." not in t for t in a)
+
+
+def test_merge_1s_history_sums_counts_and_fills_gauges():
+    from llm_gateway.observability.store import merge_1s_history
+
+    def m(points):
+        return [{"server": "srv", "model": "m", "summary": {"peak_rps": 0.0}, "series": points}]
+
+    ts = ["2026-12-14T10:00:00", "2026-12-14T10:00:01"]
+    local = m([{"timestamp": ts[0], "requests": 1, "tok_s": 10.0, "ttft_p50_ms": 100.0, "kv_cache_pct": None},
+               {"timestamp": ts[1], "requests": 0, "tok_s": 0.0, "ttft_p50_ms": None, "kv_cache_pct": None}])
+    remote = m([{"timestamp": ts[0], "requests": 2, "tok_s": 5.0, "ttft_p50_ms": 300.0, "kv_cache_pct": 40.0},
+                {"timestamp": ts[1], "requests": 1, "tok_s": 7.0, "ttft_p50_ms": 50.0, "kv_cache_pct": 41.0},
+                {"timestamp": "2026-12-14T10:00:02", "requests": 9}])
+    out = merge_1s_history(local, [remote])
+    s0, s1 = out[0]["series"]
+    assert len(out[0]["series"]) == 2  # the local window decides the seconds shown
+    assert s0["requests"] == 3 and s0["tok_s"] == 15.0 and s0["ttft_p50_ms"] == 200.0 and s0["kv_cache_pct"] == 40.0
+    assert s1["requests"] == 1 and s1["ttft_p50_ms"] == 50.0 and s1["kv_cache_pct"] == 41.0
+    assert out[0]["summary"]["peak_rps"] == 3.0
+    assert local[0]["series"][0]["requests"] == 1  # inputs untouched
+
+
+def test_merge_adds_models_only_a_remote_served():
+    from llm_gateway.observability.store import merge_1s_history
+    out = merge_1s_history([], [[{"server": "s2", "model": "x", "series": []}]])
+    assert [(r["server"], r["model"]) for r in out] == [("s2", "x")]

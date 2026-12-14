@@ -1,6 +1,6 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-2.7.3-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-2.8.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
@@ -199,11 +199,14 @@ The gateway container compiles and initializes Alembic database migrations autom
 
 ### 3. Service Access Points
 
+The admin UI runs as its own container (`frontend`: the React build on nginx). It serves the UI pages and bundles on port 6130 and passes every other path (API, `/v1`, `/mcp`, `/auth`, ...) to the gateway, so one URL still serves both. Set `SERVE_UI=true` on the gateway to have it serve the UI itself without the frontend container.
+
 | Service / Interface | URL | Description |
 | :--- | :--- | :--- |
-| **Admin UI** | `http://localhost:6130/app/` | Fleet board, servers, projects & keys, spend, observability, settings |
-| **Sign in** | `http://localhost:6130/app/login` | Login page for administrators & tenants |
-| **Interactive Playgrounds** | `http://localhost:6130/app/playground` | API tester, chat, compare and embedding playgrounds |
+| **Admin UI** | `http://localhost:6130/` | Fleet board, servers, projects & keys, spend, observability, settings (served by the `frontend` container) |
+| **Sign in** | `http://localhost:6130/login` | Login page for administrators & tenants |
+| **Interactive Playgrounds** | `http://localhost:6130/playground` | API tester, chat, compare and embedding playgrounds |
+| **Gateway API (direct)** | `http://localhost:6131` | The gateway without the UI container in front (dev compose; debugging) |
 | **REST API Documentation** | `http://localhost:6130/docs` | Interactive OpenAPI / Swagger interface |
 | **Phoenix Observability** | `http://localhost:6006` | Arize Phoenix tracing UI (if enabled) |
 | **Prometheus Metrics** | `http://localhost:6130/metrics` | Prometheus metrics scrape target |

@@ -728,10 +728,12 @@ class LiveStats:
         otherwise the series is stamped with 1970 and cannot be joined with the
         idle-model series the history endpoint synthesises.
         """
-        epoch0 = (now if now > 1_000_000_000 else time.time()) - cur_sec
+        # Whole wall-clock seconds: the stamp of a bucket must not drift between polls
+        # (the chart would jitter) and must match the other replicas' stamps (merge).
+        offset = 0.0 if now > 1_000_000_000 else time.time() - now
 
         def fmt(s: int) -> str:
-            return datetime.fromtimestamp(epoch0 + s, tz=timezone.utc).replace(tzinfo=None).isoformat()
+            return datetime.fromtimestamp(int(s + offset), tz=timezone.utc).replace(tzinfo=None).isoformat()
 
         return fmt
 
@@ -1372,3 +1374,53 @@ def get_hardware_stats() -> HardwareStats:
             if _HW_STATS is None:
                 _HW_STATS = HardwareStats()
     return _HW_STATS
+
+
+_H1S_SUM = ("requests", "errors", "tokens", "deltas", "rps", "tok_s", "delta_s")
+_H1S_MEAN = ("ttft_p50_ms", "ttft_p90_ms", "ttft_avg_ms", "itl_ms")
+_H1S_GAUGE = ("server_running", "server_waiting", "kv_cache_pct")
+
+
+def merge_1s_history(local: list[dict], remotes: list[list[dict]]) -> list[dict]:
+    """Merge per-second windows of several replicas, aligned by timestamp.
+
+    Counts and rates are summed; latencies are the mean of the replicas that saw a
+    sample in that second; server gauges come from whichever replica scraped
+    (only the leader does), first non-null wins. Points a remote has not published
+    yet (its snapshot is up to a second old) keep the local value.
+    """
+    if not remotes:
+        return local
+    by_key: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    for rows in [local, *remotes]:
+        for m in rows or []:
+            key = (m.get("server"), m.get("model"))
+            if key not in by_key:
+                by_key[key] = {**m, "series": [dict(p) for p in m.get("series") or []]}
+                order.append(key)
+                continue
+            acc = by_key[key]
+            idx = {p.get("timestamp"): p for p in acc["series"]}
+            for p in m.get("series") or []:
+                q = idx.get(p.get("timestamp"))
+                if q is None:
+                    continue  # outside the local window: the local clock decides the window
+                for f in _H1S_SUM:
+                    if p.get(f) is not None:
+                        q[f] = (q.get(f) or 0) + p[f]
+                for f in _H1S_MEAN:
+                    a, b = q.get(f), p.get(f)
+                    if b is not None:
+                        q[f] = b if a is None else round((a + b) / 2, 1)
+                for f in _H1S_GAUGE:
+                    if q.get(f) is None and p.get(f) is not None:
+                        q[f] = p[f]
+    out = []
+    for key in order:
+        m = by_key[key]
+        pts = m["series"]
+        if isinstance(m.get("summary"), dict) and pts:
+            m["summary"] = {**m["summary"], "peak_rps": float(max(p.get("requests") or 0 for p in pts))}
+        out.append(m)
+    return out

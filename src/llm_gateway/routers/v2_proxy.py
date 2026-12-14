@@ -602,6 +602,16 @@ async def dynamic_proxy(
                 backend, model, headers, body = ctx.backend, ctx.model, ctx.headers, ctx.body
                 ctx_report = dict(ctx.report)
 
+        # Tool-call loop circuit breaker (services/loop_guard).
+        if isinstance(body, dict) and "chat/completions" in path:
+            from ..services import loop_guard
+            body, _loop, _loop_stop = await loop_guard.guard(
+                body, request=request, session=session, config_service=config_service,
+                model=model or "unknown", owner_id=owner_id, span=span)
+            if _loop_stop is not None:
+                return _loop_stop
+            ctx_report.update(_loop.headers)
+
         if isinstance(body, dict):
             messages = body.get("messages", [])
             prompt = body.get("prompt", "")

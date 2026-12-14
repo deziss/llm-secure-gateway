@@ -79,6 +79,12 @@ MAX_BACKOFF_S = 30.0
 CONNECT_TIMEOUT_S = 2.5
 READ_TIMEOUT_S = 3.5
 LIVE_KEY_PREFIX = "obs:live:"
+# Per-second history shared between replicas, published only while someone watches
+# a 1s view (the reader refreshes WANT_KEY on each request).
+H1S_KEY_PREFIX = "obs:h1s:"
+H1S_WANT_KEY = "obs:h1s:want"
+H1S_TTL_S = 4
+H1S_WANT_TTL_S = 10
 LIVE_TTL_S = 10
 TRACES_KEY_PREFIX = "obs:traces:"
 TRACES_TTL_S = 120
@@ -822,6 +828,70 @@ async def publish_replica() -> None:
         client.set(f"{LIVE_KEY_PREFIX}{payload['instance']}", json.dumps(payload, default=str), ex=LIVE_TTL_S),
         timeout=2.0,
     )
+
+
+async def publish_history_1s() -> None:
+    """Write this replica's per-second window for the cluster's 1s view."""
+    client = await _get_redis()
+    if client is None:
+        return
+    from ..store import get_live_stats
+
+    payload = {"instance": _instance(), "models": get_live_stats().get_1s_history()}
+    await asyncio.wait_for(
+        client.set(f"{H1S_KEY_PREFIX}{payload['instance']}", json.dumps(payload, default=str), ex=H1S_TTL_S),
+        timeout=1.0,
+    )
+
+
+async def history_1s_publisher_loop() -> None:
+    """Every second, publish the per-second window while a 1s view is open anywhere."""
+    while True:
+        await asyncio.sleep(1.0)
+        try:
+            client = await _get_redis()
+            if client is None:
+                await asyncio.sleep(30.0)
+                continue
+            if await asyncio.wait_for(client.get(H1S_WANT_KEY), timeout=0.5):
+                await publish_history_1s()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - best effort, never stop the loop
+            logger.debug("observability: 1s history publish skipped: %s", e)
+
+
+async def read_replica_history_1s() -> dict[str, list[dict]] | None:
+    """{instance: models} from the other replicas' per-second windows; marks the view as watched.
+
+    None when Redis is not configured or unreachable (single replica view).
+    """
+    client = await _get_redis()
+    if client is None:
+        return None
+    try:
+        async def _read() -> dict[str, list[dict]]:
+            await client.set(H1S_WANT_KEY, "1", ex=H1S_WANT_TTL_S)
+            out: dict[str, list[dict]] = {}
+            keys = [k async for k in client.scan_iter(match=f"{H1S_KEY_PREFIX}*", count=100)]
+            for key in keys:
+                if key == H1S_WANT_KEY:
+                    continue
+                raw = await client.get(key)
+                if not raw:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("models"), list):
+                    out[str(data.get("instance") or key)] = data["models"]
+            return out
+
+        return await asyncio.wait_for(_read(), timeout=1.0)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("observability: 1s history read skipped: %s", e)
+        return None
 
 
 _traces_published_version = -1

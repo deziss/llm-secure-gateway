@@ -244,6 +244,17 @@ async def anthropic_messages_endpoint(
                 str(getattr(backend.backend_type, "value", backend.backend_type)).lower() == "anthropic"
             )
 
+    # Tool-call loop circuit breaker (services/loop_guard): warn the model, then stop
+    # the run with a final answer instead of another identical round trip.
+    from ..services import loop_guard
+    body, _loop, _loop_stop = await loop_guard.guard(
+        body, request=request, session=session, config_service=config_service,
+        model=model or "unknown", owner_id=owner_id, anthropic=True)
+    if _loop_stop is not None:
+        await release_rate_limit_concurrency(request)
+        return _loop_stop
+    _ctx_report.update(_loop.headers)
+
     headers = await build_backend_auth_headers(request, backend, session, owner_id, backend.name)
     headers["Content-Type"] = "application/json"
 
@@ -945,6 +956,20 @@ async def _proxy_request_core(
             backend, model, headers, body = ctx.backend, ctx.model, ctx.headers, ctx.body
             body_compressed = True  # the answer no longer matches the cache key
             recovery_headers.update(ctx.report)
+
+    # 1f. Tool-call loop circuit breaker (services/loop_guard): an agent repeating one
+    # tool call gets a warning note, then a final answer instead of another round trip.
+    if isinstance(body, dict) and "chat/completions" in path:
+        from ..services import loop_guard
+        body, _loop, _loop_stop = await loop_guard.guard(
+            body, request=request, session=session, config_service=config_service,
+            model=model or "unknown", owner_id=owner_id)
+        if _loop_stop is not None:
+            await release_rate_limit_concurrency(request)
+            return _loop_stop
+        if _loop.tripped:
+            body_compressed = True  # the warned prompt must not fill the cache
+            recovery_headers.update(_loop.headers)
 
     # Text-only model already seen rejecting images: drop them before sending.
     from ..services import multimodal_recovery

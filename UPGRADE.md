@@ -1,5 +1,12 @@
 # Upgrade Guide
 
+## Upgrading to 2.8.0: separate frontend container
+
+- **Compose users:** pull or build the new `frontend` service (`docker compose -f docker-compose.prod.yml up -d --build`). Replace your `nginx.conf` with the new one (it adds the `frontend` upstream and UI locations) if you run your own copy. The gateways now run with `SERVE_UI=false`.
+- **Dev compose:** the UI stays on `http://localhost:6130`; the gateway's direct port moves from 6130 to 6131.
+- **Single container / your own proxy:** nothing changes. `SERVE_UI` defaults to `true`, so the gateway keeps serving the UI. To split it, run `ghcr.io/deziss/llm-secure-gateway-frontend` with `GATEWAY_UPSTREAM=<gateway host:port>` in front of the gateway and set `SERVE_UI=false`.
+- **Live charts:** the gateway image now sets `UVICORN_TIMEOUT_KEEP_ALIVE=75`. If your own proxy keeps upstream keepalives longer than 75 s, lower it below that.
+
 ## Upgrading to v2.7.2: per-model options, KV and queue gaps
 
 Gateway and frontend are `2.7.2`. Run migrations (`python scripts/migrate.py`, or let the container do it on start): `030_model_options_scrape_counts`, additive with downgrade support. It adds `model_server.model_options` and three sample counters to each telemetry rollup table. Restart every replica.

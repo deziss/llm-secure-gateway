@@ -35,6 +35,8 @@ client -> nginx -> gateway-1 --\
                       +-----> redis
 ```
 
+In `docker-compose.prod.yml` nginx also sends the admin UI pages and `/assets/` to the `frontend` container (the React build on nginx, `frontend/Dockerfile`); every other path goes to the gateways, which run with `SERVE_UI=false`. The UI is static, so one frontend container is enough for any number of gateways.
+
 Each replica is a full gateway. Replicas share Postgres and Redis. Set:
 
 ```

@@ -1,4 +1,17 @@
-## [Unreleased]
+## [2.8.0] - 2026-12-14
+
+### ✨ Added
+
+- **Admin UI as a separate container.** `frontend/Dockerfile` builds the React UI and serves it with nginx; every non-UI path (API, `/v1`, `/mcp`, `/auth`, `/admin/*`, OAuth, health) is proxied to the gateway (`GATEWAY_UPSTREAM`, default `gateway:8000`), with the same security headers and no-store HTML caching the gateway used. Both compose files run it as the `frontend` service: dev publishes it on 6130 (the gateway's own port moves to 6131), and in `docker-compose.prod.yml` the load balancer sends UI pages and `/assets/` to it and everything else to the gateways. CI publishes `ghcr.io/deziss/llm-secure-gateway-frontend` (amd64 and arm64) with the gateway's tags.
+- **`SERVE_UI`** (default `true`): with `SERVE_UI=false` the gateway answers only `/admin/ui/context` for the UI and no longer serves pages or bundles. The compose files set it to `false`; the gateway image still contains the UI, so a single gateway container keeps working unchanged.
+- **Tool-call loop breaker for coding agents.** When an agent keeps repeating one tool call with the same arguments (for example 40 identical "Find files matching **/governor.rs" calls), the gateway now steps in on `/v1/chat/completions` and `/v1/messages`. Each call is fingerprinted by tool name and canonical arguments. Once the newest call has been made 3 times with the same result, a short note is appended to the last tool result telling the model to use what it has or change approach. At 6, the gateway does not call the model and answers with a final assistant message (no tool calls, `finish_reason: stop`, streamed when the request streams) explaining why the step was stopped. Calls whose result keeps changing (polling a running command) get twice the room. The response carries `X-Gateway-Loop-Guard: warned|broken; tool=…; repeats=…`. On by default; switch it off in Settings → Routing → System resilience or with `LOOP_GUARD_ENABLED=false`, tune it with `LOOP_GUARD_WARN_AT`, `LOOP_GUARD_BREAK_AT` and `LOOP_GUARD_WINDOW`, or skip it per request with `X-Gateway-Loop-Guard: off`. See docs/ROUTING.md.
+
+### 🐛 Fixed
+
+- **Live charts no longer restart mid-view.** The gateway image now keeps idle connections for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE=75`). uvicorn's 5 s default closed them before nginx (60 s upstream keepalive) stopped reusing them, so nginx hit "Connection reset by peer", retried on the other replica, and the admin UI briefly showed that replica's in-memory per-second data: lines redrawn from the start and bars with only recent requests.
+- **The 1s view is the same on every replica.** With `REDIS_URL` set, each replica publishes its per-second window every second while a 1s view is open (`obs:h1s:*`, idle otherwise), and the history endpoint merges them: counts and token rates summed, latencies averaged, server gauges taken from the replica that scraped them.
+- **Per-second timestamps are whole wall-clock seconds,** stable from one poll to the next (no x-axis jitter) and equal across replicas.
+- **MCP servers that need credentials say so.** A 401/403 without a JSON-RPC body now reads "Upstream requires authentication (HTTP 401): <upstream text>. Set Upstream auth on this server: …", or that the configured auth was rejected; other bodies are quoted in the error.
 
 ## [2.7.3] - 2026-12-14
 
