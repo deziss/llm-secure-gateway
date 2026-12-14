@@ -143,8 +143,11 @@ export interface HistoryPoint {
   requests: number;
   errors: number;
   tokens: number;
+  /** Streaming token chunks seen in this second (1 s window only). */
+  deltas?: number;
   rps: number;
   tok_s: number;
+  delta_s?: number;
   ttft_avg_ms?: number | null;
   ttft_p50_ms: number | null;
   ttft_p90_ms: number | null;

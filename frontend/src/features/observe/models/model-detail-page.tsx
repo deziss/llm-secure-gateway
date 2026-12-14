@@ -9,7 +9,7 @@ import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page"
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { modelRows } from "@/features/dashboard/fleet";
-import { historyQuery, LIVE_WINDOW_S, trimLiveWindow } from "@/features/observability/api";
+import { historyQuery, LIVE_WINDOW_S, useLiveSeries } from "@/features/observability/api";
 import { fmtFixed } from "@/features/observability/fmt";
 import { LockedPanel } from "@/features/observability/locked";
 import { effectiveRange, LockedInline, ProRangePicker } from "@/features/observability/pro-gate";
@@ -69,10 +69,14 @@ export function ModelDetailPage() {
   const entry: HistoryModel | undefined = hist.data?.models.find(
     (m) => m.model === model && m.server === server,
   );
-  const series = useMemo(() => {
-    const all = entry?.series ?? [];
-    return timeframe === "1s" ? trimLiveWindow(all, ts) : all;
-  }, [entry, timeframe]);
+  // The live view keeps seconds it has already drawn when a poll comes back emptier
+  // (another replica answered), so the chart never blanks and redraws.
+  const series = useLiveSeries(
+    entry?.series,
+    timeframe === "1s",
+    `${server}/${model}/${timeframe}`,
+    ts,
+  );
 
   const totals = useMemo(() => {
     const requests = series.reduce((a, p) => a + p.requests, 0);

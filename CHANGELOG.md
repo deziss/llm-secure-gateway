@@ -1,3 +1,10 @@
+## [Unreleased]
+
+### 🐛 Fixed
+
+- **Live (1s) charts keep what they already drew.** Each poll replaced the whole chart with only what that reply carried, so a reply from a second gateway replica (or any reply that came back lighter) blanked seconds that were already on screen: bars and TTFT/ITL/Tok-s disappeared while Queue stayed, and panels went empty a few seconds after requests. Both live views now merge each poll into the window they hold: counts and deltas keep the larger value, latencies and gauges keep the last real sample, and the window is trimmed to the newest 30 seconds. Switching model, server or timeframe starts a fresh window.
+- **No more 403s for the favicon.** The page asked for `/app/favicon.png`, which the gateway refuses when `SERVE_UI=false` (the load balancer and frontend containers serve `/favicon.png`); it now asks for `/favicon.png`.
+
 ## [2.8.0] - 2026-12-14
 
 ### ✨ Added
