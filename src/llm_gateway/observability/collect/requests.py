@@ -112,7 +112,8 @@ class RequestTracker:
         if self.finished or self.first_token_at is not None:
             return
         self.first_token_at = self._store.now()
-        self._store.first_token(self.key)
+        self._store.first_token(self.key, now=self.first_token_at,
+                                ttft=self.first_token_at - self.start)
 
     def set_inflight_bytes(self, total: int) -> None:
         if self.finished:
@@ -204,6 +205,7 @@ class RequestTracker:
             already_counted=self._live_tokens,
             delta_events=delta_events,
             already_counted_deltas=self._live_deltas,
+            ttft_recorded_live=self.first_token_at is not None,
             now=now,
         )
         if self._inflight:

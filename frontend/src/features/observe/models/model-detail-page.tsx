@@ -175,7 +175,10 @@ export function ModelDetailPage() {
       />
 
       <dl className="grid grid-cols-2 gap-4 rounded-panel border border-hairline bg-raised p-4 sm:grid-cols-3 lg:grid-cols-6">
-        <Stat label={`Requests (${timeframe})`} value={fmtNumber(totals.requests)} />
+        <Stat
+          label={`Requests (${timeframe === "1s" ? `${LIVE_WINDOW_S} s` : timeframe})`}
+          value={fmtNumber(totals.requests)}
+        />
         <Stat label="Error rate" value={`${fmtFixed(totals.errorPct, 2)}%`} />
         <Stat label="Peak RPS" value={fmtFixed(totals.peak, 2)} />
         <Stat label="Live TTFT p50" value={row?.ttft == null ? "—" : `${num(row.ttft)} ms`} />

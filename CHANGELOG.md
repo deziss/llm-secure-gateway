@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [2.7.3] - 2026-12-14
+
+Release Notes: the live (1s) model view now fills every chart: TTFT, inter-token latency, KV cache and queue depth, with throughput as real generated tokens per second. History is unaffected. Gateway, frontend and `llm-gpu-agent` are 2.7.3; no migration.
+
+### 🐛 Fixed
+
+- **Live model charts were empty for TTFT, ITL, KV cache and queue depth.** The per-second window carried only requests, tokens and a TTFT recorded when the request finished (often a minute later, outside the 30 s view). TTFT is now recorded in the second the first token arrives (minute rollups unchanged), each second carries its average/p50/p90 TTFT and gateway-measured ITL, and the server's running/waiting/KV-cache gauges are filled per second from the latest scrape (blank after 30 s without one, and blank when the engine never reports them).
+- **Live throughput is real tokens per second.** The 1s view's Tok/s now counts tokens generated in each second (streamed progress included) instead of the decode speed of requests that happened to finish that second.
+- **"Requests (1s)" read as one second.** The live stat now says "Requests (30 s)", matching the window drawn.
+
 ## [2.7.2] - 2026-12-14
 
 Release Notes: prompts too long for a model now get a fallback model, optional trimming or a clear `context_length_exceeded` error instead of a bare vLLM 400; agent steps show the upstream's error message; streaming replies that are checked for emptiness no longer go silent (keep-alives, a 20 s cap, a shorter replay); text-only model memory is shared across replicas; KV-cache and queue charts show gaps instead of a false 0. Gateway, frontend and `llm-gpu-agent` are 2.7.2; migration 030.

@@ -201,6 +201,9 @@ class _KeyState:
     last_active: float = 0.0
 
 
+GAUGE_STALE_S = 30  # a scrape older than this no longer fills per-second gauge points
+
+
 class LiveStats:
     def __init__(
         self,
@@ -216,6 +219,9 @@ class LiveStats:
         # and keys whose flush is in-flight (not yet confirmed/released).
         self._rollup_stored: dict[tuple[datetime, str, str], dict] = {}
         self._rollup_inflight: dict[tuple[datetime, str, str], float] = {}
+        # Latest server-scrape gauges per (server, model) for the per-second view:
+        # (monotonic second, running, waiting, kv_cache_pct), newest last.
+        self._gauge_samples: dict[tuple[str, str], list[tuple[int, Optional[int], Optional[int], Optional[float]]]] = {}
 
     # ------------------------------------------------------------------ helpers
     def now(self) -> float:
@@ -324,12 +330,19 @@ class LiveStats:
             mb_new = self._get_or_create_minute_bucket(b_time, new[0], new[1], new[2])
             mb_new.requests += 1
 
-    def first_token(self, key: Key, now: Optional[float] = None) -> None:
+    def first_token(self, key: Key, now: Optional[float] = None, ttft: Optional[float] = None) -> None:
+        raw_now = self.now() if now is None else now
         with self._lock:
             st = self._state(key)
             if st.waiting > 0:
                 st.waiting -= 1
             st.generating += 1
+            # The per-second view shows TTFT in the second the first token arrived,
+            # not when the (possibly minute-long) request finishes.
+            if ttft is not None and ttft >= 0:
+                b = self._bucket(st, raw_now)
+                if len(b.ttft) < TTFT_SAMPLES_PER_BUCKET:
+                    b.ttft.append(ttft)
 
     def progress(self, key: Key, tokens: int, deltas: int = 0, now: Optional[float] = None) -> None:
         """Partial output tokens (and SSE delta events) for a still-running request.
@@ -367,6 +380,7 @@ class LiveStats:
         already_counted: int = 0,
         delta_events: int = 0,
         already_counted_deltas: int = 0,
+        ttft_recorded_live: bool = False,
         now: Optional[float | datetime] = None,
     ) -> None:
         raw_now = self.now() if now is None or isinstance(now, datetime) else now
@@ -397,7 +411,8 @@ class LiveStats:
             elif decode_seconds and decode_seconds > 0 and output_tokens - already_counted > 1 and output_tokens > 1:
                 b.itl_sum_ms += (decode_seconds / (output_tokens - 1)) * 1000.0
                 b.itl_n += 1
-            if ttft is not None and ttft >= 0 and len(b.ttft) < TTFT_SAMPLES_PER_BUCKET:
+            if (ttft is not None and ttft >= 0 and not ttft_recorded_live
+                    and len(b.ttft) < TTFT_SAMPLES_PER_BUCKET):
                 b.ttft.append(ttft)
             if estimated:
                 b.estimated = True
@@ -467,6 +482,12 @@ class LiveStats:
         now: Optional[float | datetime] = None,
     ) -> None:
         with self._lock:
+            if server_running is not None or server_waiting is not None or kv_cache_pct is not None:
+                sec = int(self.now())
+                ring = self._gauge_samples.setdefault((server, model), [])
+                ring.append((sec, server_running, server_waiting, kv_cache_pct))
+                while ring and ring[0][0] < sec - WINDOW_S - GAUGE_STALE_S:
+                    ring.pop(0)
             b_time = self._bucket_time(now)
             mb = self._get_or_create_minute_bucket(b_time, server, server_type, model)
             if server_rps is not None:
@@ -747,17 +768,29 @@ class LiveStats:
                 deltas_short = sum(b.deltas for b in short_)
                 ttfts = [t for b in long_ for t in b.ttft]
 
+                ring = self._gauge_samples.get((k_server, k_model), [])
+                gi = 0
+                last_g = None
                 points = []
                 for s in range(cur_sec - (WINDOW_S - 1), cur_sec + 1):
+                    # Forward-fill the latest scrape at or before this second (scrapes
+                    # come every few seconds); stale after GAUGE_STALE_S.
+                    while gi < len(ring) and ring[gi][0] <= s:
+                        last_g = ring[gi]
+                        gi += 1
+                    g = last_g if last_g is not None and s - last_g[0] <= GAUGE_STALE_S else None
                     b = st.buckets[s % WINDOW_S]
                     if b.sec == s:
                         p_req = b.requests
                         p_err = b.errors
                         p_tok = b.out_tokens
                         p_del = b.deltas
-                        p_tps = round(b.decode_tps_sum / b.decode_n, 2) if b.decode_n else 0.0
+                        # Generated tokens in this second (streamed progress included).
+                        p_tps = float(b.out_tokens)
                         p_p50 = round(statistics.median(b.ttft) * 1000, 1) if b.ttft else None
                         p_p90 = round(calculate_percentile([t * 1000 for t in b.ttft], 0.9), 1) if b.ttft else None
+                        p_avg = round(statistics.fmean(b.ttft) * 1000, 1) if b.ttft else None
+                        p_itl = round(b.itl_sum_ms / b.itl_n, 1) if b.itl_n else None
                     else:
                         p_req = 0
                         p_err = 0
@@ -766,6 +799,8 @@ class LiveStats:
                         p_tps = 0.0
                         p_p50 = None
                         p_p90 = None
+                        p_avg = None
+                        p_itl = None
 
                     points.append({
                         "sec_offset": s - cur_sec,
@@ -779,6 +814,11 @@ class LiveStats:
                         "delta_s": float(p_del),
                         "ttft_p50_ms": p_p50,
                         "ttft_p90_ms": p_p90,
+                        "ttft_avg_ms": p_avg,
+                        "itl_ms": p_itl,
+                        "server_running": g[1] if g else None,
+                        "server_waiting": g[2] if g else None,
+                        "kv_cache_pct": g[3] if g else None,
                     })
 
                 peak_rps = max((p["requests"] for p in points), default=0)
