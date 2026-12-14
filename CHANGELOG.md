@@ -1,4 +1,6 @@
-## [Unreleased]
+## [2.8.1] - 2026-12-14
+
+Release Notes: the live (1s) charts no longer empty themselves a few seconds after traffic; each poll is merged into the seconds already on screen. The favicon no longer 403s when `SERVE_UI=false`. Gateway, frontend and `llm-gpu-agent` are 2.8.1; no migration. See [UPGRADE.md](UPGRADE.md) for the Redis switch that also fixes this server-side.
 
 ### 🐛 Fixed
 

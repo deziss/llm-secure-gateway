@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to 2.8.1: live charts on more than one replica
+
+Nothing new to install; the live (1s) views are fixed on both sides.
+
+- **Frontend:** pull the `frontend` image (or rebuild it) and restart the service. Live charts now keep the seconds they already drew, so a poll that comes back lighter — typically the other gateway replica's empty window — cannot blank them any more. No Redis needed.
+- **Gateway (optional, recommended with 2+ replicas):** the server-side merge added in 2.8.0 is only active with `REDIS_URL` set. In `docker-compose.prod.yml` that means `REDIS_URL=redis://redis:6379/0` and running docker compose with `--profile redis`. Check it works by opening a 1s view and running `redis-cli keys 'obs:h1s:*'`: keys appear while a view is open and disappear a few seconds after you close it.
+- **Favicon:** the page requests `/favicon.png` now. If you proxy the UI yourself, serve that path (the included nginx configs do).
+
 ## Upgrading to 2.8.0: separate frontend container
 
 - **Compose users:** pull or build the new `frontend` service (`docker compose -f docker-compose.prod.yml up -d --build`). Replace your `nginx.conf` with the new one (it adds the `frontend` upstream and UI locations) if you run your own copy. The gateways now run with `SERVE_UI=false`.
