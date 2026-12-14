@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-14
+
+Release Notes: the model graphs no longer poll stored history every 30 seconds, and the live per-second view keeps only the last 30 seconds on screen. Gateway, frontend and `llm-gpu-agent` are 2.7.1; no migration.
+
+### 🔧 Changed
+
+- **Live model graphs show the last 30 seconds.** On the model detail page and the model dialog, the 1s range now draws only the newest 30 seconds of per-second data and still updates every second. Older points are dropped from the chart only; the metrics are still stored and the longer ranges read them as before.
+- **Stored history is no longer polled.** The 1h–30d ranges load once when the page opens or the range changes, instead of refetching every 30 seconds. The badge under the graphs now says which of the two you are looking at.
+
 ## [2.7.0] - 2026-12-12
 
 Release Notes: MCP gateway (beta) with OAuth for MCP clients and upstream servers, OIDC single sign-on (Pro), prefix-cache-aware routing, live observability on Community, and a provider catalog with Azure OpenAI, AWS Bedrock and Google Vertex adapters. Two security fixes: backend API keys and the browser session no longer leak to other upstreams. Gateway, frontend and `llm-gpu-agent` are 2.7.0; migrations 027–029.

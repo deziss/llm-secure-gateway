@@ -45,9 +45,27 @@ export const historyQuery = (timeframe: string, server?: string, model?: string)
   queryOptions({
     queryKey: ["observability", "history", timeframe, server ?? "", model ?? ""],
     queryFn: () => api<History>(`/admin/observability/history${qs({ timeframe, server, model })}`),
+    // Stored history is read once per range; it is not polled. The live 1s view sets its own
+    // 1 s refetch at the call site.
     staleTime: 30_000,
-    refetchInterval: 30_000,
+    refetchInterval: false,
   });
+
+/** Seconds of per-second data the live graphs keep on screen. Older points are dropped from
+ *  the chart only; the metrics stay in the database for the stored ranges. */
+export const LIVE_WINDOW_S = 30;
+
+/** Keep the last LIVE_WINDOW_S seconds of a per-second series, anchored on its newest point
+ *  so a client/server clock skew cannot empty the chart. */
+export function trimLiveWindow<T extends { timestamp: string }>(
+  series: T[],
+  toSeconds: (iso: string) => number,
+): T[] {
+  if (series.length === 0) return series;
+  const newest = Math.max(...series.map((p) => toSeconds(p.timestamp)));
+  const cutoff = newest - LIVE_WINDOW_S;
+  return series.filter((p) => toSeconds(p.timestamp) > cutoff);
+}
 
 export const gpuHistoryQuery = (timeframe: string) =>
   queryOptions({

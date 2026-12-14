@@ -9,7 +9,7 @@ import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page"
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { modelRows } from "@/features/dashboard/fleet";
-import { historyQuery } from "@/features/observability/api";
+import { historyQuery, LIVE_WINDOW_S, trimLiveWindow } from "@/features/observability/api";
 import { fmtFixed } from "@/features/observability/fmt";
 import { LockedPanel } from "@/features/observability/locked";
 import { effectiveRange, LockedInline, ProRangePicker } from "@/features/observability/pro-gate";
@@ -29,8 +29,8 @@ const TIMEFRAMES = [
   { value: "30d", label: "30d" },
 ] as const;
 
-/** "1s" is a rolling 60-bucket per-second view, so copy should not read "the last 1s". */
-const timeframeSpan = (tf: string) => (tf === "1s" ? "60 s (per second)" : tf);
+/** "1s" is a rolling per-second view, so copy should not read "the last 1s". */
+const timeframeSpan = (tf: string) => (tf === "1s" ? `${LIVE_WINDOW_S} s (per second)` : tf);
 
 const ts = (iso: string) => (parseUtc(iso)?.getTime() ?? 0) / 1000;
 const num = (v: number | null | undefined, digits = 0) =>
@@ -69,7 +69,10 @@ export function ModelDetailPage() {
   const entry: HistoryModel | undefined = hist.data?.models.find(
     (m) => m.model === model && m.server === server,
   );
-  const series = entry?.series ?? [];
+  const series = useMemo(() => {
+    const all = entry?.series ?? [];
+    return timeframe === "1s" ? trimLiveWindow(all, ts) : all;
+  }, [entry, timeframe]);
 
   const totals = useMemo(() => {
     const requests = series.reduce((a, p) => a + p.requests, 0);
@@ -179,7 +182,7 @@ export function ModelDetailPage() {
       </dl>
 
       {mode !== "full" && (
-        <LockedInline title="History beyond the last 60 seconds">
+        <LockedInline title={`History beyond the last ${LIVE_WINDOW_S} seconds`}>
           Longer ranges are stored history and need the Pro plan.
         </LockedInline>
       )}
@@ -426,7 +429,11 @@ export function ModelDetailPage() {
         </div>
       )}
 
-      <Badge>History refreshes every 30 s</Badge>
+      <Badge>
+        {timeframe === "1s"
+          ? `Live: last ${LIVE_WINDOW_S} s, updates every second`
+          : "Stored history: loads when the range changes"}
+      </Badge>
     </Page>
   );
 }
