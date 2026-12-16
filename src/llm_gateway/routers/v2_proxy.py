@@ -22,6 +22,7 @@ from ..proxy_helpers import (
     passthrough_response_headers,
     get_owner_id_from_request,
     apply_rate_limit,
+    release_rate_limit_on_completion,
     check_owner_permissions,
     build_backend_auth_headers,
     get_target_backend,
@@ -40,6 +41,7 @@ router = APIRouter(tags=["v2-proxy"], dependencies=[Depends(set_ui_user)])
 
 
 @router.get("/v1/models")
+@release_rate_limit_on_completion
 async def get_federated_models(
     request: Request,
     config_service: ConfigService = Depends(get_config_service),
@@ -69,6 +71,7 @@ async def get_federated_models(
 @router.api_route("/direct/{backend_name}/{path:path}", methods=["PUT"])
 @router.api_route("/direct/{backend_name}/{path:path}", methods=["DELETE"])
 @router.api_route("/direct/{backend_name}/{path:path}", methods=["PATCH"])
+@release_rate_limit_on_completion
 async def direct_proxy(
     backend_name: str,
     path: str,
@@ -328,6 +331,7 @@ async def direct_proxy(
 
 
 @router.get("/provider/{provider}/api/tags")
+@release_rate_limit_on_completion
 async def aggregate_v2_ollama_tags(
     provider: str,
     request: Request,
@@ -369,6 +373,7 @@ async def aggregate_v2_ollama_tags(
 
 
 @router.get("/provider/{provider}/v1/models")
+@release_rate_limit_on_completion
 async def aggregate_v2_openai_models(
     provider: str,
     request: Request,
@@ -405,6 +410,7 @@ async def aggregate_v2_openai_models(
 @router.api_route("/provider/{provider}/{path:path}", methods=["PUT"])
 @router.api_route("/provider/{provider}/{path:path}", methods=["DELETE"])
 @router.api_route("/provider/{provider}/{path:path}", methods=["PATCH"])
+@release_rate_limit_on_completion
 async def dynamic_proxy(
     provider: str,
     path: str,

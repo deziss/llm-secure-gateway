@@ -27,6 +27,17 @@ class LocalRateLimiter:
         self._token_records: Dict[str, List[Tuple[float, int]]] = {}
         self._last_cleanup: float = time.time()
 
+    def refund_rate_limit(self, key: str) -> None:
+        """Give back one request charged by :meth:`check_rate_limit`.
+
+        Used when a later tier (the project) refuses a request the key bucket
+        already paid for.
+        """
+        entry = self._buckets.get(key)
+        if entry is not None:
+            tokens, _last = entry
+            self._buckets[key] = (tokens + 1.0, time.time())
+
     def _cleanup_stale_buckets(self) -> None:
         now = time.time()
         if now - self._last_cleanup < 60:
@@ -156,6 +167,9 @@ class LocalRateLimiter:
     async def check_rate_limit_async(self, key: str, limit_rpm: int) -> tuple[bool, float]:
         return self.check_rate_limit(key, limit_rpm)
 
+    async def refund_rate_limit_async(self, key: str) -> None:
+        self.refund_rate_limit(key)
+
     async def acquire_concurrency_async(self, key: str, max_concurrent: int) -> tuple[bool, int]:
         return self.acquire_concurrency(key, max_concurrent)
 
@@ -214,6 +228,21 @@ class RedisRateLimiter:
             logger.warning("Redis rate limiter failed (%s), falling back to local", exc)
             self._healthy = False
             return await self._fallback.check_rate_limit_async(key, limit_rpm)
+
+    async def refund_rate_limit_async(self, key: str) -> None:
+        """Undo one INCR from the current minute window (see LocalRateLimiter.refund_rate_limit)."""
+        if not self._healthy:
+            await self._fallback.refund_rate_limit_async(key)
+            return
+        try:
+            window_key = f"rl:{key}:{int(time.time()) // 60}"
+            val = await self._redis.decr(window_key)
+            if val <= 0:
+                await self._redis.delete(window_key)
+        except Exception as exc:
+            logger.warning("Redis refund_rate_limit failed (%s), falling back to local", exc)
+            self._healthy = False
+            await self._fallback.refund_rate_limit_async(key)
 
     async def acquire_concurrency_async(self, key: str, max_concurrent: int) -> tuple[bool, int]:
         """Atomic concurrency tracking via Redis INCR / DECR with local fallback."""

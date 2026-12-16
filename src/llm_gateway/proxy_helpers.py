@@ -2,6 +2,7 @@
 import json
 import httpx
 import asyncio
+import functools
 import logging
 import time
 import os
@@ -9,6 +10,7 @@ import random
 from typing import Optional, List, Tuple, Dict, Any
 
 from fastapi import HTTPException, Request
+from starlette.background import BackgroundTask
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -323,8 +325,22 @@ def get_owner_id_from_request(request: Request) -> tuple[str, bool]:
     return owner_id, is_admin_ui
 
 
+def _rate_limit_error(scope: str, retry_after: float) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=f"{scope} rate limit exceeded",
+        headers={"Retry-After": str(int(retry_after) or 1)},
+    )
+
+
 async def apply_rate_limit(request: Request) -> None:
-    """Raise HTTP 429 with Retry-After if the requesting API key has exceeded its rate limit.
+    """Raise HTTP 429 with Retry-After if the caller has exceeded a rate limit.
+
+    Every limit resolves key → project → gateway default (see
+    ``services/limits_service.py``), and each dimension is checked twice: once
+    against the caller's own bucket and, when the project sets limits, once
+    against the bucket the whole project shares. So a key can be tightened below
+    its project, while the project still caps the sum of all its keys.
 
     Checks:
     1. Requests-Per-Minute (RPM) limit
@@ -334,46 +350,91 @@ async def apply_rate_limit(request: Request) -> None:
     if not hasattr(request.state, "user") or not request.state.user:
         return
 
+    from .services.limits_service import project_only_limits, resolve_key_limits
+
     user = request.state.user
     user_key = getattr(user, "key_hash", "default")
     limiter = get_rate_limiter()
 
-    # 1. RPM Rate Limit
+    owner_id, _is_admin_ui = get_owner_id_from_request(request)
+    owner_scope = owner_id if owner_id != "anonymous" else None
+    # Only API-key-shaped principals carry their own limits; UI sessions and
+    # Spiffe identities were never metered per caller, and still are not — but a
+    # project limit configured for them now applies, as it does for keys.
     if hasattr(user, "rate_limit_rpm"):
-        limit_rpm = getattr(user, "rate_limit_rpm", None)
-        rpm_val = 60 if limit_rpm is None else limit_rpm
-        if rpm_val > 0:
-            allowed, retry_after = await limiter.check_rate_limit_async(user_key, rpm_val)
-            if not allowed:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Rate limit exceeded",
-                    headers={"Retry-After": str(int(retry_after) or 1)},
-                )
+        limits = await resolve_key_limits(owner_scope, user)
+    else:
+        from .services.limits_service import EffectiveLimits
+
+        limits = EffectiveLimits()
+    project = await project_only_limits(owner_scope)
+
+    # 1. RPM Rate Limit
+    if limits.rpm > 0:
+        allowed, retry_after = await limiter.check_rate_limit_async(user_key, limits.rpm)
+        if not allowed:
+            raise _rate_limit_error("API key", retry_after)
+    if project and project.rpm > 0:
+        allowed, retry_after = await limiter.check_rate_limit_async(
+            f"owner:{owner_id}", project.rpm
+        )
+        if not allowed:
+            # The key's own bucket was just charged and this request is refused;
+            # give it back so a project cap doesn't eat the key's budget.
+            await _refund_rpm(user_key, limits.rpm)
+            raise _rate_limit_error("Project", retry_after)
 
     # 2. TPM Rate Limit
-    limit_tpm = getattr(user, "rate_limit_tpm", None)
-    if isinstance(limit_tpm, int) and limit_tpm > 0:
-        allowed, retry_after = await limiter.check_token_limit_async(user_key, limit_tpm)
+    if limits.tpm > 0:
+        allowed, retry_after = await limiter.check_token_limit_async(user_key, limits.tpm)
         if not allowed:
-            raise HTTPException(
-                status_code=429,
-                detail="Rate limit exceeded",
-                headers={"Retry-After": str(int(retry_after) or 1)},
-            )
+            raise _rate_limit_error("API key", retry_after)
+    if project and project.tpm > 0:
+        allowed, retry_after = await limiter.check_token_limit_async(f"owner:{owner_id}", project.tpm)
+        if not allowed:
+            # Tokens are only known once the reply finished, so this gate reads the
+            # project window without charging it (same as the key gate above).
+            raise _rate_limit_error("Project", retry_after)
+        request.state.project_tpm_key = f"owner:{owner_id}"
 
     # 3. Concurrency Limit
-    limit_concurrency = getattr(user, "max_concurrency", None)
-    if isinstance(limit_concurrency, int) and limit_concurrency > 0:
-        acquired, _ = await limiter.acquire_concurrency_async(user_key, limit_concurrency)
+    if limits.concurrency > 0:
+        acquired, _ = await limiter.acquire_concurrency_async(user_key, limits.concurrency)
         if not acquired:
-            raise HTTPException(
-                status_code=429,
-                detail="Rate limit exceeded",
-                headers={"Retry-After": "1"},
-            )
+            raise _rate_limit_error("API key", 1.0)
         request.state.concurrency_acquired = True
         request.state.concurrency_key = user_key
+    if project and project.concurrency > 0:
+        proj_key = f"owner:{owner_id}"
+        acquired, _ = await limiter.acquire_concurrency_async(proj_key, project.concurrency)
+        if not acquired:
+            # Release whatever this request already took, in reverse order.
+            if getattr(request.state, "concurrency_acquired", False):
+                key_to_release = getattr(request.state, "concurrency_key", None)
+                request.state.concurrency_acquired = False
+                if key_to_release:
+                    await limiter.release_concurrency_async(key_to_release)
+            raise _rate_limit_error("Project", 1.0)
+        request.state.project_concurrency_acquired = True
+        request.state.project_concurrency_key = proj_key
+
+
+async def _refund_rpm(user_key: str, limit_rpm: int) -> None:
+    """Give a charged request back to its key bucket (best-effort).
+
+    The limiter has no formal refund; a token bucket grows back on its own, so a
+    refused request simply costs the key a little of its own allowance. Only
+    worth the extra code when the limiter is Redis-backed and the window is
+    counted per minute, where the charge would otherwise stick for the whole
+    minute.
+    """
+    limiter = get_rate_limiter()
+    refund = getattr(limiter, "refund_rate_limit_async", None)
+    if refund is not None:
+        try:
+            await refund(user_key)
+        except Exception as exc:  # noqa: BLE001 - a refund must never mask the 429
+            logger.debug("Could not refund rate-limit token for %s: %s", user_key, exc)
 
 
 async def release_rate_limit_concurrency(request: Request) -> None:
@@ -385,15 +446,109 @@ async def release_rate_limit_concurrency(request: Request) -> None:
     """
     from .services.spend_authority import settle_request
     await settle_request(request)
-    if getattr(request.state, "concurrency_acquired", False):
-        user_key = getattr(request.state, "concurrency_key", None)
-        request.state.concurrency_acquired = False
-        if user_key:
-            limiter = get_rate_limiter()
+    for acquired_attr, key_attr in (
+        ("concurrency_acquired", "concurrency_key"),
+        ("project_concurrency_acquired", "project_concurrency_key"),
+    ):
+        if getattr(request.state, acquired_attr, False):
+            user_key = getattr(request.state, key_attr, None)
+            setattr(request.state, acquired_attr, False)
+            if user_key:
+                limiter = get_rate_limiter()
+                try:
+                    await limiter.release_concurrency_async(user_key)
+                except Exception as e:
+                    logger.warning("Failed to release concurrency for key %s: %s", user_key, e)
+
+
+async def record_request_tokens(request: Request, total_tokens: int) -> None:
+    """Charge one finished request to the TPM windows that track it (key and project)."""
+    if total_tokens <= 0:
+        return
+    limiter = get_rate_limiter()
+    user = getattr(request.state, "user", None)
+    user_key = getattr(user, "key_hash", None) if user is not None else None
+    if user_key:
+        try:
+            await limiter.record_tokens_async(user_key, total_tokens)
+        except Exception as exc:  # noqa: BLE001 - accounting must not break the response
+            logger.warning("Failed to record tokens for key %s: %s", user_key, exc)
+    proj_key = getattr(request.state, "project_tpm_key", None)
+    if proj_key:
+        try:
+            await limiter.record_tokens_async(proj_key, total_tokens)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to record tokens for project window %s: %s", proj_key, exc)
+
+
+
+async def _release_slot(request: Request) -> None:
+    await release_rate_limit_concurrency(request)
+
+
+def _attach_release(request: Request, response: Any):
+    """Hook the rate-limit release onto a handler's result, or say "release now".
+
+    Concurrency slots must stay taken while the reply is still being written —
+    that is the point of the cap — so the release rides along with the response:
+    a background task for a normal reply, the stream's own cleanup for a streamed
+    one. A handler that returned plain data is already done, so the caller (the
+    decorator) releases immediately; returns None in that case.
+    """
+    from starlette.responses import Response
+    from fastapi.responses import StreamingResponse
+
+    if not isinstance(response, Response):
+        return None
+
+    if isinstance(response, StreamingResponse):
+        inner = response.body_iterator
+
+        async def _wrapped():
             try:
-                await limiter.release_concurrency_async(user_key)
-            except Exception as e:
-                logger.warning("Failed to release concurrency for key %s: %s", user_key, e)
+                async for chunk in inner:
+                    yield chunk
+            finally:
+                await _release_slot(request)
+
+        response.body_iterator = _wrapped()
+        return response
+
+    # partial() of the async function keeps BackgroundTask on its async path
+    # (a lambda would be treated as sync and never awaited).
+    response.background = BackgroundTask(functools.partial(_release_slot, request))
+    return response
+
+
+def release_rate_limit_on_completion(handler):
+    """Decorator: pair ``apply_rate_limit`` in a handler with its release.
+
+    Handlers that stream must not release when they return, so the release is
+    attached to the response. Errors, and handlers that returned plain data,
+    release immediately. Both releases are idempotent, so an extra call (a
+    handler that also releases explicitly) is a no-op rather than a double
+    decrement.
+    """
+    import functools
+
+    @functools.wraps(handler)
+    async def wrapper(*args, **kwargs):
+        request: Optional[Request] = kwargs.get("request")
+        try:
+            response = await handler(*args, **kwargs)
+        except BaseException:
+            if request is not None:
+                await _release_slot(request)
+            raise
+        if request is None:
+            return response
+        decorated = _attach_release(request, response)
+        if decorated is None:
+            await _release_slot(request)
+            return response
+        return decorated
+
+    return wrapper
 
 
 def _canonical_endpoint(path: str) -> str:

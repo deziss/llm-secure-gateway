@@ -1,5 +1,15 @@
 # Upgrade Guide
 
+## Upgrading to the next release: rate limits per project and per key
+
+Run migrations (`python scripts/migrate.py`, or let the container do it on start): `031_owner_rate_limits`, additive with downgrade support. Nothing else changes for existing data.
+
+- **Nothing tightens on upgrade.** Every existing key keeps the limit stored in its row (60 rpm included), and every project starts with blank limits, which mean "use the gateway default". Requests behave exactly as before until you set something.
+- **The gateway default is now a setting.** Settings › Access › Gateway rate-limit defaults, or `DEFAULT_RATE_LIMIT_RPM` / `DEFAULT_RATE_LIMIT_TPM` / `DEFAULT_MAX_CONCURRENCY` (env also works). Raising RPM above 60 lifts every key that has no explicit limit of its own — existing keys that carry `60` in the database are not affected; clear their limit (Admin › project › keys › limits) to let them inherit.
+- **Project limits are shared.** They count all of a project's traffic at once, so set them from what the project needs in total, not per key. With two or more replicas set `REDIS_URL`, or each replica enforces the cap on its own.
+- **Downgrade is safe for data**: dropping those three columns leaves projects and keys otherwise intact; a pre-upgrade gateway ignores them.
+- **`/direct/*` and `/provider/*` now release concurrency slots** when the response ends. If you had `max_concurrency` set on a key served through those routes, you may have seen requests refused for no reason; that stops.
+
 ## Upgrading to 2.8.1: live charts on more than one replica
 
 Nothing new to install; the live (1s) views are fixed on both sides.

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Ban, Code2, RotateCw } from "lucide-react";
+import { Ban, Code2, Gauge, RotateCw } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
@@ -13,7 +13,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 type ScopeOption = UIContext["scope_options"][number];
 
-import { type UIContext, useUIContext } from "@/features/session/api";
+import { atLeast, type UIContext, useUIContext } from "@/features/session/api";
 import { fmtAge } from "@/lib/format";
 import { useApiMutation } from "@/lib/mutation";
 import {
@@ -26,8 +26,9 @@ import {
   ownersQuery,
   revokeKey,
   rotateKey,
+  updateKey,
 } from "./api";
-import { activeKeys } from "./projects-logic";
+import { activeKeys, keyLimitSummary, limitToText, parseLimit } from "./projects-logic";
 
 /** Keys for one project: list, issue, rotate, revoke. The one-time key goes to onIssued. */
 export function KeysDialog({
@@ -65,6 +66,8 @@ function KeysBody({
 }) {
   const ctx = useUIContext();
   const confirm = useConfirm();
+  const canEditLimits = atLeast(ctx, "manager");
+  const [limitsFor, setLimitsFor] = useState<ApiKey | null>(null);
   const keys = useQuery(ownerKeysQuery(owner.id));
   const live = activeKeys(keys.data ?? []);
   const expiryDays = useQuery(keyExpiryDaysQuery).data ?? 0;
@@ -136,6 +139,15 @@ function KeysBody({
                         loading: rotate.isPending && rotate.variables === k.prefix,
                         onClick: () => void onRotate(k),
                       },
+                      ...(canEditLimits
+                        ? [
+                            {
+                              icon: Gauge,
+                              label: `Limits for ${k.prefix}`,
+                              onClick: () => setLimitsFor(k),
+                            },
+                          ]
+                        : []),
                       {
                         icon: Ban,
                         label: `Revoke ${k.prefix}`,
@@ -159,12 +171,15 @@ function KeysBody({
                   {k.monthly_budget_usd != null && (
                     <span className="readout">Budget ${k.monthly_budget_usd}/mo</span>
                   )}
+                  <KeyLimitBadge k={k} owner={owner} />
                 </div>
               </li>
             ))}
           </ul>
         )}
       </section>
+
+      <KeyLimitsDialog owner={owner} apiKey={limitsFor} onClose={() => setLimitsFor(null)} />
 
       <IssueKeyForm
         owner={owner}
@@ -268,7 +283,10 @@ function IssueKeyForm({
           {scopes.find((s) => selected.includes(s.value))?.help ?? "Choose what the key may call."}
         </p>
       </fieldset>
-      <Field label="Requests per minute" hint="Blank uses the gateway default (60).">
+      <Field
+        label="Requests per minute"
+        hint="Blank uses this project's limit, then the gateway default. 0 means unlimited."
+      >
         {(p) => (
           <Input
             {...p}
@@ -279,7 +297,10 @@ function IssueKeyForm({
           />
         )}
       </Field>
-      <Field label="Tokens per minute" hint="Blank means unlimited.">
+      <Field
+        label="Tokens per minute"
+        hint="Blank uses the project, then the gateway default. 0 means unlimited."
+      >
         {(p) => (
           <Input
             {...p}
@@ -290,7 +311,10 @@ function IssueKeyForm({
           />
         )}
       </Field>
-      <Field label="Max concurrent requests" hint="Blank means unlimited.">
+      <Field
+        label="Max concurrent requests"
+        hint="Blank uses the project, then the gateway default. 0 means unlimited."
+      >
         {(p) => (
           <Input
             {...p}
@@ -378,5 +402,129 @@ export function KeyRevealDialog({
         </div>
       )}
     </Dialog>
+  );
+}
+
+/** Edit an issued key's rate limits. Blank returns the key to its project's limit. */
+function KeyLimitsDialog({
+  owner,
+  apiKey,
+  onClose,
+}: {
+  owner: Owner;
+  apiKey: ApiKey | null;
+  onClose: () => void;
+}) {
+  return (
+    <Dialog
+      open={apiKey !== null}
+      onOpenChange={(o) => !o && onClose()}
+      title={apiKey ? `Rate limits · ${apiKey.prefix}` : "Rate limits"}
+      description="A limit here applies to this key alone and can only be tighter than the project's."
+      size="sm"
+    >
+      {apiKey && <KeyLimitsForm owner={owner} apiKey={apiKey} onDone={onClose} />}
+    </Dialog>
+  );
+}
+
+function KeyLimitsForm({
+  owner,
+  apiKey,
+  onDone,
+}: {
+  owner: Owner;
+  apiKey: ApiKey;
+  onDone: () => void;
+}) {
+  const [rpm, setRpm] = useState(limitToText(apiKey.rate_limit_rpm));
+  const [tpm, setTpm] = useState(limitToText(apiKey.rate_limit_tpm));
+  const [conc, setConc] = useState(limitToText(apiKey.max_concurrency));
+  const refresh = [ownerKeysQuery(owner.id).queryKey, ownersQuery.queryKey];
+  const save = useApiMutation(
+    () =>
+      updateKey(apiKey.prefix, {
+        rate_limit_rpm: parseLimit(rpm),
+        rate_limit_tpm: parseLimit(tpm),
+        max_concurrency: parseLimit(conc),
+      }),
+    { success: "Key limits updated.", invalidate: refresh },
+  );
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    save.mutate();
+  }
+
+  return (
+    <form onSubmit={submit} className="grid gap-3">
+      <LimitBox
+        label="Requests per minute"
+        value={rpm}
+        onChange={setRpm}
+        limit={owner.rate_limit_rpm}
+      />
+      <LimitBox
+        label="Tokens per minute"
+        value={tpm}
+        onChange={setTpm}
+        limit={owner.rate_limit_tpm}
+      />
+      <LimitBox
+        label="Max concurrent requests"
+        value={conc}
+        onChange={setConc}
+        limit={owner.max_concurrency}
+      />
+      <div className="flex justify-end gap-2 border-t border-hairline pt-4">
+        <Button onClick={onDone}>Cancel</Button>
+        <Button type="submit" variant="primary" loading={save.isPending}>
+          Save limits
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+/** One numeric limit box for a key, with the project value it falls back to. */
+function LimitBox({
+  label,
+  value,
+  onChange,
+  limit,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  limit: number | null | undefined;
+}) {
+  return (
+    <Field
+      label={label}
+      hint={`Blank inherits the project (${limit == null ? "gateway default" : limit}); 0 is unlimited.`}
+    >
+      {(p) => (
+        <Input
+          {...p}
+          type="number"
+          min={0}
+          className="readout"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </Field>
+  );
+}
+
+/** The limits a key is held to; "(project)" marks anything it inherits. */
+function KeyLimitBadge({ k, owner }: { k: ApiKey; owner: Owner }) {
+  const lim = keyLimitSummary(k, owner);
+  if (!lim) return null;
+  return (
+    <span className="readout">
+      {lim.parts.join(" · ")}
+      {lim.inherited && <span className="text-ink-faint"> (project)</span>}
+    </span>
   );
 }

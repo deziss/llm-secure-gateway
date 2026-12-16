@@ -14,6 +14,10 @@ export interface Owner {
   is_active: boolean;
   max_keys: number;
   monthly_budget_usd?: number | null;
+  /** Project-wide limits: null = the gateway default, 0 = unlimited. */
+  rate_limit_rpm?: number | null;
+  rate_limit_tpm?: number | null;
+  max_concurrency?: number | null;
   created_at: string;
   updated_at: string | null;
   /** Not in the current OwnerResponse; read it only if the API starts returning it. */
@@ -59,7 +63,19 @@ export interface BackendName {
   name: string;
 }
 
-export interface ProjectBody {
+/**
+ * Rate-limit fields shared by projects and keys. Sending a number sets that
+ * limit, 0 means unlimited, and null clears it so the value is inherited —
+ * a key from its project, a project from the gateway default
+ * (Settings › Limits). Omitting the key leaves the stored value alone.
+ */
+export interface LimitsFields {
+  rate_limit_rpm?: number | null;
+  rate_limit_tpm?: number | null;
+  max_concurrency?: number | null;
+}
+
+export interface ProjectBody extends LimitsFields {
   id?: string;
   name: string;
   email: string | null;
@@ -71,12 +87,14 @@ export interface ProjectBody {
   is_active?: boolean;
 }
 
-export interface KeyCreateBody {
+export interface KeyCreateBody extends LimitsFields {
   owner: string;
   scopes: string[];
-  rate_limit_rpm?: number;
-  rate_limit_tpm?: number;
-  max_concurrency?: number;
+  monthly_budget_usd?: number | null;
+}
+
+/** Edit an existing key's limits or budget. Only the fields you send change. */
+export interface KeyUpdateBody extends LimitsFields {
   monthly_budget_usd?: number | null;
 }
 
@@ -162,6 +180,12 @@ export const deleteProject = (id: string) =>
 export const issueKey = (body: KeyCreateBody) =>
   api<IssuedKey>("/admin/keys", {
     method: "POST",
+    body: body as unknown as Record<string, unknown>,
+  });
+
+export const updateKey = (prefix: string, body: KeyUpdateBody) =>
+  api<ApiKey>(`/admin/keys/${enc(prefix)}`, {
+    method: "PATCH",
     body: body as unknown as Record<string, unknown>,
   });
 

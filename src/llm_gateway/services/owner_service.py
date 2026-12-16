@@ -10,7 +10,12 @@ from ..models import Owner, OwnerType, ProviderKey
 logger = logging.getLogger(__name__)
 
 
-_NULLABLE_OWNER_FIELDS = frozenset({"monthly_budget_usd", "description", "email"})
+_NULLABLE_OWNER_FIELDS = frozenset({
+    "monthly_budget_usd", "description", "email",
+    # A project limit set back to NULL means "inherit the gateway default"
+    # again, so clearing it must be possible.
+    "rate_limit_rpm", "rate_limit_tpm", "max_concurrency",
+})
 
 
 class OwnerService:

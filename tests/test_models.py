@@ -52,7 +52,8 @@ class TestModels:
         data = APIKeyCreate(owner="user:123")
         
         assert data.scopes == ["chat"]
-        assert data.rate_limit_rpm == 60
+        # Unset means "inherit the project, then the gateway default".
+        assert data.rate_limit_rpm is None
         assert data.expires_at is None
 
     def test_owner_creation(self, sample_owner_data):

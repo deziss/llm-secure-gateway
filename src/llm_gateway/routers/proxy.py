@@ -17,6 +17,7 @@ from ..proxy_helpers import (
     get_owner_id_from_request,
     apply_rate_limit,
     release_rate_limit_concurrency,
+    record_request_tokens,
     check_owner_permissions,
     build_backend_auth_headers,
     get_target_backend,
@@ -27,7 +28,6 @@ from ..proxy_helpers import (
     clean_target_url,
     serialize_json_body,
 )
-from ..rate_limit import get_rate_limiter
 from ..services.url_ledger import record_routed_url
 from ..services.error_sanitizer import format_step_error, log_upstream_error, upstream_http_exception
 import time
@@ -379,13 +379,7 @@ async def anthropic_messages_endpoint(
         async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes] = None, cancelled: bool = False):
             await release_rate_limit_concurrency(request)
             total_tokens = in_tokens + out_tokens
-            if total_tokens > 0 and hasattr(request.state, "user"):
-                user_key = getattr(request.state.user, "key_hash", None)
-                if user_key:
-                    try:
-                        await get_rate_limiter().record_tokens_async(user_key, total_tokens)
-                    except Exception as e:
-                        logger.warning("Failed to record tokens for TPM: %s", e)
+            await record_request_tokens(request, total_tokens)
 
             if str(enable_spend).lower() == "true":
                 try:
@@ -1167,13 +1161,7 @@ async def _proxy_request_core(
             async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes], cancelled: bool = False):
                 await release_rate_limit_concurrency(request)
                 total_tokens = in_tokens + out_tokens
-                if total_tokens > 0 and hasattr(request.state, "user"):
-                    user_key = getattr(request.state.user, "key_hash", None)
-                    if user_key:
-                        try:
-                            await get_rate_limiter().record_tokens_async(user_key, total_tokens)
-                        except Exception as e:
-                            logger.warning("Failed to record tokens for TPM: %s", e)
+                await record_request_tokens(request, total_tokens)
 
                 if str(enable_spend).lower() == "true":
                     try:

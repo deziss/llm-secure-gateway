@@ -1008,16 +1008,53 @@ All errors return JSON:
 
 ## Rate Limiting
 
-Rate limits are enforced per API key using a token-bucket algorithm.
+Rate limits are enforced per API key **and** per project using a token-bucket algorithm
+(RPM), a 60-second sliding window (TPM) and an in-flight counter (concurrency).
 
-- Default: `60` requests/minute (configurable per key via `rate_limit_rpm`)
-- Set `rate_limit_rpm=0` to disable limits for a key
-- Exceeded requests return `429` with the response body: `{"detail": "Rate limit exceeded"}`
+Each limit resolves in three tiers:
 
-Configure per key at creation time:
+1. **API key** — `rate_limit_rpm`, `rate_limit_tpm`, `max_concurrency` on the key.
+2. **Project** — the same three fields on the project (Owner). These are shared: they
+   count every request made with every key in the project, so a project cannot exceed
+   them by spreading load across keys.
+3. **Gateway default** — the `DEFAULT_RATE_LIMIT_RPM`, `DEFAULT_RATE_LIMIT_TPM` and
+   `DEFAULT_MAX_CONCURRENCY` system settings (Settings › Access, or
+   `PATCH /admin/settings/{key}`; env fallbacks of the same name, RPM defaults to 60).
+
+A value of `null` inherits the next tier; `0` means unlimited for that tier. So a key can
+be tightened below its project but cannot exceed it, and clearing a project's limit hands
+it back to the gateway default.
+
+Exceeded requests return `429` with `Retry-After` and `{"detail": "API key rate limit exceeded"}`
+or `{"detail": "Project rate limit exceeded"}`, depending on which tier refused.
+
+Configure per key at creation time (omit a field to inherit, `0` to disable it):
 ```json
-{ "owner": "user:alice", "scopes": ["chat"], "rate_limit_rpm": 120 }
+{ "owner": "user:alice", "scopes": ["chat"], "rate_limit_rpm": 120, "max_concurrency": 8 }
 ```
+
+and per project:
+```json
+{ "rate_limit_rpm": 3000, "rate_limit_tpm": 4000000, "max_concurrency": 40 }
+```
+
+With `REDIS_URL` set, all counters are shared across replicas. Without it they are
+per-replica, as they have always been.
+
+### Notes added in 2.9.0
+
+- Project-level limits: `POST/PATCH /admin/projects[/{id}]` accept `rate_limit_rpm`,
+  `rate_limit_tpm` and `max_concurrency` (also on `GET /admin/projects`, which now returns
+  them). Changing any of them needs an admin or manager; a project owner gets `403`.
+- `DEFAULT_RATE_LIMIT_RPM`, `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` are new
+  admin settings (`GET /admin/settings`, `PATCH /admin/settings/{key}`) with env fallbacks of
+  the same names. A non-integer, negative or oversized value is rejected with `422`.
+- `PATCH /admin/keys/{prefix}`: sending `null` now *clears* a key's limit so it inherits its
+  project. Previously a key always carried its own `rate_limit_rpm` (60 by default).
+- Keys created without `rate_limit_rpm` inherit instead of getting `60`. Pass `60` explicitly
+  to pin it. Existing keys are untouched: their stored value still applies.
+- The `429` body now names the tier that refused: `API key rate limit exceeded` or
+  `Project rate limit exceeded`.
 
 ---
 

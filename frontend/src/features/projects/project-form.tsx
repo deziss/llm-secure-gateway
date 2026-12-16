@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Checkbox, Field, Select, Switch } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { atLeast, useUIContext } from "@/features/session/api";
 import { useApiMutation } from "@/lib/mutation";
 import { createProject, type Owner, ownersQuery, updateProject } from "./api";
 import {
@@ -45,6 +46,10 @@ export function ProjectFormDialog({
 }
 
 function ProjectForm({ editing, onDone }: { editing: Owner | null; onDone: () => void }) {
+  // Only admins and managers may set a project's limits; everyone else sees the
+  // project inheriting the gateway default, with the boxes disabled.
+  const ctx = useUIContext();
+  const canSetLimits = atLeast(ctx, "manager");
   const [values, setValues] = useState<ProjectFormValues>(() =>
     editing ? projectToForm(editing) : EMPTY_PROJECT,
   );
@@ -168,6 +173,68 @@ function ProjectForm({ editing, onDone }: { editing: Owner | null; onDone: () =>
             />
           )}
         </Field>
+      </div>
+      <div className="grid gap-3 rounded-control border border-hairline p-4">
+        <div>
+          <h3 className="text-sm font-semibold text-ink">Rate limits</h3>
+          <p className="text-caption text-ink-muted">
+            Shared by every key in this project: spreading load across keys cannot pass these. Blank
+            uses the gateway default (Settings › Limits); 0 means unlimited. A key can be set lower,
+            but not higher than its project.
+          </p>
+        </div>
+        {!canSetLimits && (
+          <p className="text-caption text-ink-faint">
+            Limits are shown for reference; only admins and managers can change them.
+          </p>
+        )}
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field label="Requests per minute" error={errors.rateLimitRpm}>
+            {(pd) => (
+              <Input
+                {...pd}
+                type="number"
+                inputMode="numeric"
+                min={0}
+                placeholder="Default"
+                disabled={!canSetLimits}
+                value={values.rateLimitRpm}
+                onChange={(e) => set("rateLimitRpm", e.target.value)}
+                className="readout max-w-32"
+              />
+            )}
+          </Field>
+          <Field label="Tokens per minute" error={errors.rateLimitTpm}>
+            {(pd) => (
+              <Input
+                {...pd}
+                type="number"
+                inputMode="numeric"
+                min={0}
+                placeholder="Default"
+                disabled={!canSetLimits}
+                value={values.rateLimitTpm}
+                onChange={(e) => set("rateLimitTpm", e.target.value)}
+                className="readout max-w-32"
+              />
+            )}
+          </Field>
+          <Field label="Max concurrent" error={errors.maxConcurrency}>
+            {(pd) => (
+              <Input
+                {...pd}
+                type="number"
+                inputMode="numeric"
+                min={0}
+                placeholder="Default"
+                disabled={!canSetLimits}
+                value={values.maxConcurrency}
+                onChange={(e) => set("maxConcurrency", e.target.value)}
+                className="readout max-w-32"
+              />
+            )}
+          </Field>
+        </div>
       </div>
       <Checkbox
         label="Security hardening: block dangerous endpoints for this project"

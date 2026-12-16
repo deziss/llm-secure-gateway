@@ -195,6 +195,10 @@ erDiagram
         bool block_endpoints
         bool is_active
         int max_keys
+        float monthly_budget_usd
+        int rate_limit_rpm
+        int rate_limit_tpm
+        int max_concurrency
     }
 
     APIKEY {

@@ -1,3 +1,20 @@
+## [Unreleased]
+
+Release Notes: rate limits are now set per project and per API key, with a gateway default behind them: `DEFAULT_RATE_LIMIT_RPM` (60), `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` (both unlimited) replace the hardcoded 60 requests/minute. A project's limits are shared by all its keys, so a project cannot exceed them by spreading load across keys. Needs migration `031_owner_rate_limits` ([UPGRADE.md](UPGRADE.md)).
+
+### ✨ Added
+
+- **Rate limits on a project.** `rate_limit_rpm`, `rate_limit_tpm` and `max_concurrency` on a project (Admin › Projects, `PATCH /admin/projects/{id}`) cap every request its keys make **together** — the counters are per project, so ten keys at 60 rpm each still stop at a 300 rpm project ceiling. `0` is unlimited, blank inherits the gateway default. Only admins and managers can change them, as with budgets.
+- **Gateway rate-limit defaults.** `DEFAULT_RATE_LIMIT_RPM` (default 60), `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` (both 0 = unlimited), in Settings › Access or `PATCH /admin/settings/{key}`, with env fallbacks of the same names. This is the first place an operator can lift or tighten the 60 rpm every key used to get hardcoded. Changing a limit is refused with `422` unless it is a whole number in range.
+- **Limits resolve key → project → gateway.** A key's own value wins; otherwise its project's; otherwise the default. `null` inherits, `0` means unlimited at that tier, so a key can be tightened below its project but never above it. `PATCH /admin/keys/{prefix}` now accepts `null` to clear a key's limit and hand it back to the project. Per-key limits can be edited from the UI: each key row has a limits action (managers and admins).
+- **Which tier refused.** A `429` now says `API key rate limit exceeded` or `Project rate limit exceeded` in `detail` (`Retry-After` as before), so a client can tell "slow down" from "your project is at its cap".
+- **Concurrency on `/direct/*` and `/provider/*` releases properly.** Those routes took a concurrency slot and never gave it back (Redis masked it after an hour); the slot is now released when the response finishes, streamed replies included.
+
+### 🔧 Changed
+
+- A key created without `rate_limit_rpm` now inherits instead of getting `60` stored in its row. Existing keys are untouched — their stored value (60 included) keeps applying. Pass `60` explicitly to pin today's behaviour on new keys.
+- With `REDIS_URL` set, project counters (`rl:owner:<id>`, `tpm:owner:<id>`, `concurrency:owner:<id>`) are shared across replicas like key counters are; without it they are per replica. Project limits are cached 60 s per replica and the cache is busted by the pub/sub channel on edit.
+
 ## [2.8.1] - 2026-12-14
 
 Release Notes: the live (1s) charts no longer empty themselves a few seconds after traffic; each poll is merged into the seconds already on screen. The favicon no longer 403s when `SERVE_UI=false`. Gateway, frontend and `llm-gpu-agent` are 2.8.1; no migration. See [UPGRADE.md](UPGRADE.md) for the Redis switch that also fixes this server-side.

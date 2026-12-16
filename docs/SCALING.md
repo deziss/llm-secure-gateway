@@ -88,7 +88,7 @@ Set `REDIS_URL` as soon as you run two or more replicas. Redis is used for:
 
 | Feature | Without Redis (per replica) | With Redis (shared) |
 | :--- | :--- | :--- |
-| Rate limits (`rate_limit_rpm`, `rate_limit_tpm`) | each replica counts on its own | shared counters |
+| Rate limits (`rate_limit_rpm`, `rate_limit_tpm`), including a project's shared counters (`owner:<id>`) | each replica counts on its own | shared counters |
 | Concurrency caps (`max_concurrency`), spend holds | each replica | shared |
 | Cache invalidation (API keys, settings, scope rules, policy profiles) | caches expire by TTL (30 to 60 s) | pub/sub channel `gw:cache:invalidate`, applied within a second or so |
 | Observability leader lease (scraping, alerts, 1 h/1 d rollups, retention, rotation reminders) | Postgres advisory lock only | Redis lease `obs:leader`, which the holder must also hold on Postgres |

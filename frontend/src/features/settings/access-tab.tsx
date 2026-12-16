@@ -18,6 +18,7 @@ import { fmtAge } from "@/lib/format";
 import { useApiMutation } from "@/lib/mutation";
 import { type Invite, invitesQuery, settingsKeys } from "./api";
 import { SettingSwitch, type SettingValues } from "./controls";
+import { LimitsPanel } from "./limits-panel";
 import { Divider } from "./parts";
 
 export function AccessTab({
@@ -45,6 +46,7 @@ export function AccessTab({
           </div>
         </Panel>
       )}
+      {isAdmin && <LimitsPanel values={values} />}
       <InvitesPanel enabled={invitesOn} />
     </div>
   );

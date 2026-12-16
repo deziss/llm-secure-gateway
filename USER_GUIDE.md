@@ -142,6 +142,12 @@ curl -X POST http://localhost:6130/admin/keys \
   }'
 ```
 
+> **Rate limits resolve key → project → gateway.** Omit a limit to inherit the project's
+> (`PATCH /admin/projects/{id}` also takes `rate_limit_rpm`, `rate_limit_tpm` and
+> `max_concurrency`, and those count everything the project's keys do together); a blank
+> project limit falls back to the gateway default (`DEFAULT_RATE_LIMIT_RPM`, 60). `0`
+> means unlimited at that tier.
+
 ---
 
 ## 4. Making LLM Requests (Proxying)
