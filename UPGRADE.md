@@ -1,6 +1,6 @@
 # Upgrade Guide
 
-## Upgrading to the next release: rate limits per project and per key
+## Upgrading to 2.9.0: rate limits per project and per key
 
 Run migrations (`python scripts/migrate.py`, or let the container do it on start): `031_owner_rate_limits`, additive with downgrade support. Nothing else changes for existing data.
 

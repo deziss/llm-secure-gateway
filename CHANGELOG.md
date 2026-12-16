@@ -1,6 +1,6 @@
-## [Unreleased]
+## [2.9.0] - 2026-12-16
 
-Release Notes: rate limits are now set per project and per API key, with a gateway default behind them: `DEFAULT_RATE_LIMIT_RPM` (60), `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` (both unlimited) replace the hardcoded 60 requests/minute. A project's limits are shared by all its keys, so a project cannot exceed them by spreading load across keys. Needs migration `031_owner_rate_limits` ([UPGRADE.md](UPGRADE.md)).
+Release Notes: rate limits are now set per project and per API key, with a gateway default behind them: `DEFAULT_RATE_LIMIT_RPM` (60), `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` (both unlimited) replace the hardcoded 60 requests/minute. A project's limits are shared by all its keys, so a project cannot exceed them by spreading load across keys. Gateway, frontend and `llm-gpu-agent` are 2.9.0; needs migration `031_owner_rate_limits` ([UPGRADE.md](UPGRADE.md)).
 
 ### ✨ Added
 
