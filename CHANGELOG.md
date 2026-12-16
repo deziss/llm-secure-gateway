@@ -1,3 +1,11 @@
+## [2.9.2] - 2026-12-16
+
+Release Notes: paired form fields line up again. A Field with a hint next to one without pushed the second field's input down by a row — most visible in Edit project, where **Type** sat below **Contact email**. Gateway, frontend and `llm-gpu-agent` are 2.9.2; no migration. This release is frontend-only.
+
+### 🐛 Fixed
+
+- **Two-column forms align again.** The shared `Field` component now pins its rows to the top of its grid cell (`content-start`). Because grid columns share row lines, a sibling's hint or error row stretched the taller cell and CSS handed the surplus to the *smaller* Field's rows — growing its label row and sliding its control down. Every dialog built on `Field` had this (project form, server form, MCP dialogs, SSO settings, …), not just the one that was reported.
+
 ## [2.9.1] - 2026-12-16
 
 Release Notes: time-of-day is shown on the viewer's clock again. The **Live traffic · 15 min** chart was stamped with the gateway container's (UTC) clock, and Reports › Custom range sent the browser's local wall time to the API as if it were UTC, shifting every custom window by the operator's offset. Gateway, frontend and `llm-gpu-agent` are 2.9.1; no migration.

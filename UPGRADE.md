@@ -1,5 +1,9 @@
 # Upgrade Guide
 
+## Upgrading to 2.9.2: form fields line up again
+
+Frontend-only change. Pull the `frontend` image (or rebuild) and restart that service; the gateway and agent move to 2.9.2 with no behaviour change and no migration.
+
 ## Upgrading to 2.9.1: local time on the Live Traffic chart and custom reports
 
 Nothing new to install and no migration. Pull the `gateway` and `frontend` images (or rebuild) and restart both.
