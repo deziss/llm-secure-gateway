@@ -4,6 +4,8 @@ Tests for the requester-detail enrichment in llm_gateway.tracking
 client-tool detection, per-IP models) driven through raw ASGI scopes.
 """
 import asyncio
+import os
+import time
 
 import pytest
 
@@ -203,3 +205,57 @@ def test_get_active_ips_backward_compatible_keys():
     tracking_mod._active_ips["1.2.3.4"] = _IpRecord(__import__("time").time())
     entry = tracking_mod.get_active_ips()[0]
     assert "ip" in entry and "last_seen_seconds_ago" in entry
+
+
+class TestTrafficHistory:
+    """Live-traffic buckets must carry a machine-readable minute and a UTC label.
+
+    Regression: the label used to be time.localtime() of the *server*, so an
+    operator in IST looked at a 15-minute chart stamped 5.5 hours in the past.
+    """
+
+    def setup_method(self):
+        tracking_mod._traffic_buckets.clear()
+
+    def teardown_method(self):
+        tracking_mod._traffic_buckets.clear()
+
+    def test_shape_minute_label_count(self):
+        now_minute = int(time.time()) // 60
+        tracking_mod._traffic_buckets[now_minute] = 7
+        history = tracking_mod.get_traffic_history(15)
+        assert len(history) == 15
+        last = history[-1]
+        assert last["count"] == 7
+        assert last["minute"] == now_minute * 60
+        assert last["minute"] % 60 == 0
+        assert last["label"] == time.strftime("%H:%M", time.gmtime(last["minute"]))
+
+    def test_minutes_are_consecutive(self):
+        history = tracking_mod.get_traffic_history(4)
+        minutes = [h["minute"] for h in history]
+        assert minutes == list(range(minutes[-1] - 180, minutes[-1] + 60, 60))
+
+    @pytest.mark.skipif(not hasattr(time, "tzset"), reason="POSIX tz handling")
+    def test_label_ignores_the_servers_own_timezone(self):
+        """With TZ=Asia/Kolkata the label must stay UTC, as it was not before."""
+        previous = os.environ.get("TZ")
+        os.environ["TZ"] = "Asia/Kolkata"
+        time.tzset()
+        try:
+            now_minute = int(time.time()) // 60
+            tracking_mod._traffic_buckets[now_minute] = 1
+            entry = tracking_mod.get_traffic_history(15)[-1]
+            assert entry["minute"] == now_minute * 60
+            assert entry["label"] == time.strftime("%H:%M", time.gmtime(entry["minute"]))
+            # IST is +05:30 from UTC, so the old localtime label could never match.
+            assert entry["label"] != time.strftime("%H:%M", time.localtime(entry["minute"]))
+        finally:
+            if previous is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+    def test_missing_minutes_filled_with_zero(self):
+        assert [h["count"] for h in tracking_mod.get_traffic_history(3)] == [0, 0, 0]

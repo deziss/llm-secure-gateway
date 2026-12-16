@@ -14,13 +14,22 @@ export function toTimeInput(d: Date): string {
 
 /**
  * Combine a date and optional clock input into the naive-UTC string the backend
- * parses. Date-only stays date-only (the backend reads an end date as end-of-day).
+ * parses. The clock inputs hold the operator's *local* wall time (that is what
+ * `toDateInput`/`toTimeInput` prefill), so a time-of-day is converted to UTC
+ * here; a date-only bound stays date-only, since "2026-05-01" has no local
+ * instant to convert and the backend reads an end date as end-of-day UTC.
  */
 export function pinTime(date: string, time?: string): string | undefined {
   if (!date) return undefined;
   const day = date.slice(0, 10);
   if (!time) return day;
-  return `${day}T${time.slice(0, 5)}`;
+  const hh = Number(time.slice(0, 2));
+  const mm = Number(time.slice(3, 5));
+  if (!Number.isInteger(hh) || !Number.isInteger(mm)) return day;
+  const d = new Date(Date.parse(`${day}T${time.slice(0, 5)}:00`));
+  if (Number.isNaN(d.getTime())) return `${day}T${time.slice(0, 5)}`;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}T${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
 }
 
 /** What the query client / requests actually send for a filter set. */

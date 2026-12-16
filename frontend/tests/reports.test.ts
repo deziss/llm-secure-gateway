@@ -27,15 +27,32 @@ describe("reports logic", () => {
 
   it("pinTime joins date and clock, date-only stays date-only", () => {
     expect(pinTime("2026-05-01")).toBe("2026-05-01");
-    expect(pinTime("2026-05-01", "09:30")).toBe("2026-05-01T09:30");
     expect(pinTime("")).toBeUndefined();
     expect(pinTime("", "09:30")).toBeUndefined();
+  });
+
+  // The clock inputs hold local wall time; the backend only understands naive
+  // UTC, so a half-hour/5.5-hour zone used to shift every custom range. Asserted
+  // against the runner's own zone so the suite passes wherever it runs.
+  const utcBound = (year: number, month: number, day: number, hh: number, mm: number) => {
+    const d = new Date(year, month - 1, day, hh, mm);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}T${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  };
+
+  it("pinTime converts the local clock into the naive-UTC bound", () => {
+    expect(pinTime("2026-05-01", "09:30")).toBe(utcBound(2026, 5, 1, 9, 30));
+    expect(pinTime("2026-12-16", "23:45")).toBe(utcBound(2026, 12, 16, 23, 45));
   });
 
   it("custom range is ready only with two different bounds", () => {
     expect(customReady("2026-05-01", "", "00:00", "00:00").ready).toBe(false);
     const ok = customReady("2026-05-01", "2026-05-02", "08:00", "09:00");
-    expect(ok).toEqual({ start: "2026-05-01T08:00", end: "2026-05-02T09:00", ready: true });
+    expect(ok).toEqual({
+      start: utcBound(2026, 5, 1, 8, 0),
+      end: utcBound(2026, 5, 2, 9, 0),
+      ready: true,
+    });
     expect(customReady("2026-05-01", "2026-05-01", "08:00", "08:00").ready).toBe(false);
   });
 

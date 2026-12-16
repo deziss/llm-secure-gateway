@@ -1,3 +1,12 @@
+## [Unreleased]
+
+Release Notes: time-of-day is shown on the viewer's clock again. The **Live traffic · 15 min** chart was stamped with the gateway container's (UTC) clock, and Reports › Custom range sent the browser's local wall time to the API as if it were UTC, shifting every custom window by the operator's offset.
+
+### 🐛 Fixed
+
+- **Live Traffic axis is local time.** `get_traffic_history` no longer formats HH:MM with `time.localtime()` — a container running UTC printed 05:30 for an operator at 11:00. Each bucket now carries `minute` (epoch seconds); the API still ships a UTC `label` as a fallback, and the dashboard formats `minute` with the browser's own zone, matching the Inference Telemetry chart above it.
+- **Reports › Custom range means what it shows.** The From/To clock inputs are labelled "Your local time" and converted to the naive-UTC bounds the backend expects. Before, an IST operator picking "last hour at 11:00" got the window at 05:30 UTC — five and a half hours of nothing (or the wrong day near midnight).
+
 ## [2.9.0] - 2026-12-16
 
 Release Notes: rate limits are now set per project and per API key, with a gateway default behind them: `DEFAULT_RATE_LIMIT_RPM` (60), `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` (both unlimited) replace the hardcoded 60 requests/minute. A project's limits are shared by all its keys, so a project cannot exceed them by spreading load across keys. Gateway, frontend and `llm-gpu-agent` are 2.9.0; needs migration `031_owner_rate_limits` ([UPGRADE.md](UPGRADE.md)).

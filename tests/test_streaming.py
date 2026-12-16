@@ -116,7 +116,9 @@ class TestSSEEndpoint:
             assert "label" in entry
             assert "count" in entry
             assert isinstance(entry["count"], int)
-            assert ":" in entry["label"]  # HH:MM format
+            assert ":" in entry["label"]  # HH:MM format, UTC
+            # epoch-second bucket start so the browser can render local time
+            assert entry["minute"] % 60 == 0
 
 
 # ── Regression: normalize_thinking corrupted bodies split across chunks ──

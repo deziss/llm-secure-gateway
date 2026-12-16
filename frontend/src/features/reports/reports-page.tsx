@@ -452,7 +452,7 @@ export function ReportsPage() {
                 className="w-auto"
                 aria-label="End time"
               />
-              <span className="pb-2 text-caption text-ink-faint">UTC</span>
+              <span className="pb-2 text-caption text-ink-faint">Your local time</span>
               {pinTime(startDate, startClock) && pinTime(endDate, endClock) && !custom.ready && (
                 <span className="pb-2 text-caption text-down">Pick a start and end.</span>
               )}

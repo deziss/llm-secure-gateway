@@ -172,6 +172,12 @@ cadence is floored by a server-defined minimum; all responses carry `Cache-Contr
 | `GET /admin/dashboard/summary?range=…` | All of the above in one payload — kept for compatibility, no longer used by the dashboard | — |
 | `GET /admin/metrics/live` and `GET /admin/metrics/stream` | **Live Traffic** card + active-IP table: instantaneous token rates and edge IPs. `stream` is an SSE push that emits every second the moment the poller records data; `live` is the same payload over one-shot polling for non-SSE clients | push (SSE, 1 s), 1 s floor |
 
+`traffic` in both payloads is 15 per-minute buckets, oldest first:
+`{"minute": 1765890000, "label": "06:20", "count": 3}`. `minute` is the start of the
+bucket in epoch **seconds** — chart it with that, so the axis renders in the viewer's
+time zone. `label` is the same minute as `HH:MM` in **UTC** (never the server's local
+clock) and exists only as a fallback for readers without a time-zone formatter.
+
 ### `GET /admin/active-ips`
 List IP addresses active within the last 5 minutes, with requester detail.
 
@@ -843,7 +849,7 @@ Query parameters:
 | Parameter | Values | Notes |
 |---|---|---|
 | `range` | `1h`, `24h`, `7d`, `30d`, `custom` | default `24h`; an unknown value falls back to `24h` |
-| `start` | `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` | only with `range=custom`; **naive UTC** (a trailing `Z` is stripped, a space separator is accepted) |
+| `start` | `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` | only with `range=custom`; **naive UTC** (a trailing `Z` is stripped, a space separator is accepted). Reports › Custom in the UI takes your local clock and converts it to UTC before sending |
 | `end` | same formats | date-only `end` means end-of-day; a future `end` is clamped to now |
 
 A custom window must span at least 60 seconds and at most 366 days; anything else returns `400`

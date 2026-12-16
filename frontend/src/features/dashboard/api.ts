@@ -127,10 +127,18 @@ export interface ActiveIp {
   models: string[];
 }
 
+export interface LiveTrafficPoint {
+  /** Start of the minute bucket in epoch seconds; the axis renders it in the viewer's zone. */
+  minute: number;
+  /** Same minute as "HH:MM" in UTC — a fallback for readers without a local formatter. */
+  label: string;
+  count: number;
+}
+
 export interface LiveMetrics {
   active_ips: ActiveIp[];
   total_active_ips: number;
-  traffic: { label: string; count: number }[];
+  traffic: LiveTrafficPoint[];
 }
 
 export interface SystemMetrics extends LiveMetrics {

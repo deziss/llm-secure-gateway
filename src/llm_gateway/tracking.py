@@ -233,17 +233,21 @@ def get_active_ips() -> list[dict]:
 def get_traffic_history(minutes: int = 15) -> list[dict]:
     """Return per-minute request counts for the last N minutes.
 
-    Returns a list of {"label": "HH:MM", "count": N} sorted chronologically.
-    Missing minutes are filled with 0.
+    Returns a list of {"minute": <unix seconds>, "label": "HH:MM", "count": N}
+    sorted chronologically. Missing minutes are filled with 0.
+
+    `minute` is the start of the bucket as epoch seconds, which is what the
+    dashboard plots so it can render the axis in the viewer's own timezone.
+    `label` is that minute in **UTC** (not `time.localtime`, which used to
+    stamp the clock of whichever container produced the frame: an IST operator
+    saw 06:04 at 11:49). Clients that cannot format time zones fall back to it.
     """
     now_minute = int(time.time()) // 60
     result = []
     for offset in range(minutes - 1, -1, -1):
         minute_key = now_minute - offset
         count = _traffic_buckets.get(minute_key, 0)
-        # Convert to HH:MM label
         ts = minute_key * 60
-        t = time.localtime(ts)
-        label = f"{t.tm_hour:02d}:{t.tm_min:02d}"
-        result.append({"label": label, "count": count})
+        t = time.gmtime(ts)
+        result.append({"minute": ts, "label": f"{t.tm_hour:02d}:{t.tm_min:02d}", "count": count})
     return result

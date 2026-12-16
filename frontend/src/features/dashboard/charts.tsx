@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import type { AlignedData } from "uplot";
 import { axis, barsPath, smoothPath, token, UPlotChart } from "@/components/chart/uplot-chart";
 import { parseUtc } from "@/lib/format";
-import type { Spend, Traffic } from "./api";
+import type { LiveTrafficPoint, Spend, Traffic } from "./api";
 
 const ts = (iso: string) => (parseUtc(iso)?.getTime() ?? 0) / 1000;
 
@@ -69,11 +69,29 @@ export function TelemetryChart({ traffic, height = 240 }: { traffic: Traffic; he
   );
 }
 
+// h23 keeps the compact "06:20" form of the old labels, now read off the
+// viewer's clock instead of the container's.
+const minuteFmt = new Intl.DateTimeFormat(undefined, {
+  hourCycle: "h23",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+/**
+ * Axis label for one live-traffic minute bucket. `minute` is epoch seconds, so
+ * `toLocaleString` lands in the viewer's zone; the UTC `label` is only used if
+ * an older backend frame has no `minute`.
+ */
+export function liveTrafficLabel(p: LiveTrafficPoint | undefined): string {
+  if (!p) return "";
+  return p.minute ? minuteFmt.format(new Date(p.minute * 1000)) : (p.label ?? "");
+}
+
 export function LiveTrafficChart({
   points,
   height = 180,
 }: {
-  points: { label: string; count: number }[];
+  points: LiveTrafficPoint[];
   height?: number;
 }) {
   const data = useMemo<AlignedData>(
@@ -90,7 +108,9 @@ export function LiveTrafficChart({
         cursor: { points: { show: false } },
         scales: { x: { time: false } },
         axes: [
-          axis({ values: (_u, v) => v.map((i) => points[i]?.label ?? "") }),
+          // Fixed index spacing (not a time scale) keeps empty minutes visible;
+          // the label itself comes from each bucket's own timestamp.
+          axis({ values: (_u, v) => v.map((i) => liveTrafficLabel(points[i])) }),
           axis({ size: 36 }),
         ],
         series: [
