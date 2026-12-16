@@ -151,6 +151,9 @@ class ModelServer(SQLModel, table=True):
     provider_id: Optional[str] = Field(default=None, max_length=64, index=True, description="Provider catalog id (null = plain server)")
     provider_config: Optional[Dict] = Field(default_factory=dict, sa_column=Column(JSON), description="Non-secret provider settings")
     provider_secrets: Optional[str] = Field(default=None, sa_column=Column(EncryptedString(), nullable=True), description="Provider secrets: a JSON object, encrypted at rest; masked in responses")
+    # Per-model options (2.7.2, migration 030), keyed by model name:
+    # {"<model>": {"text_only": bool, "max_context": int, "context_fallback": "<model or alias>"}}.
+    model_options: Optional[Dict] = Field(default_factory=dict, sa_column=Column(JSON), description="Per-model options keyed by model name (text_only, max_context, context_fallback)")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
 
@@ -211,9 +214,10 @@ class APIKeyCreate(SQLModel):
     owner: str = Field(description="Owner of the key (user/team)")
     scopes: List[str] = Field(default=["chat"])
     expires_at: Optional[datetime] = None
-    rate_limit_rpm: Optional[int] = Field(default=60, description="Requests per minute limit")
-    rate_limit_tpm: Optional[int] = Field(default=None, description="Tokens per minute limit (None=unlimited)")
-    max_concurrency: Optional[int] = Field(default=None, description="Max concurrent in-flight requests (None=unlimited)")
+    # None = inherit the project's limit, then the gateway default (DEFAULT_RATE_LIMIT_*).
+    rate_limit_rpm: Optional[int] = Field(default=None, description="Requests per minute limit (None=inherit project, then gateway default)")
+    rate_limit_tpm: Optional[int] = Field(default=None, description="Tokens per minute limit (None=inherit project, then gateway default)")
+    max_concurrency: Optional[int] = Field(default=None, description="Max concurrent in-flight requests (None=inherit project, then gateway default)")
     rotate_interval_days: Optional[int] = Field(default=None, description="Auto-rotate: schedule a replacement every N days (None=disabled)")
     rotation_grace_days: int = Field(default=7, description="Overlap window in days when this key is rotated")
     monthly_budget_usd: Optional[float] = Field(default=None, description="Monthly spend limit in USD (None=unlimited)")
@@ -224,9 +228,11 @@ class APIKey(SQLModel, table=True):
     owner_id: str = Field(foreign_key="owner.id", index=True, description="Owner of the key")
     scopes: List[str] = Field(sa_column=Column(JSON))
     expires_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
-    rate_limit_rpm: Optional[int] = Field(default=60)
-    rate_limit_tpm: Optional[int] = Field(default=None, description="Tokens per minute limit (None=unlimited)")
-    max_concurrency: Optional[int] = Field(default=None, description="Max concurrent in-flight requests (None=unlimited)")
+    # None = inherit the project's limit, then the gateway default (DEFAULT_RATE_LIMIT_*).
+    # Rows created before 2.9.0 keep their stored 60, so nothing changes for them.
+    rate_limit_rpm: Optional[int] = Field(default=None, description="Requests per minute limit (None=inherit project, then gateway default)")
+    rate_limit_tpm: Optional[int] = Field(default=None, description="Tokens per minute limit (None=inherit project, then gateway default)")
+    max_concurrency: Optional[int] = Field(default=None, description="Max concurrent in-flight requests (None=inherit project, then gateway default)")
     monthly_budget_usd: Optional[float] = Field(default=None, description="Monthly spend limit in USD (None=unlimited)")
     rotated_from: Optional[str] = Field(default=None, description="Prefix of the API key this key replaced (rotation lineage)")
     rotate_interval_days: Optional[int] = Field(default=None, description="Auto-rotation interval in days (None=disabled)")
@@ -262,6 +268,12 @@ class Owner(SQLModel, table=True):
     description: Optional[str] = Field(default=None, description="Description of this owner/project")
     max_keys: int = Field(default=5, description="Maximum number of active API keys allowed")
     monthly_budget_usd: Optional[float] = Field(default=None, description="Monthly spend limit in USD (None=unlimited)")
+    # Limits every key in this project shares. None inherits the gateway default
+    # (DEFAULT_RATE_LIMIT_*); 0 means unlimited for the whole project. A key may
+    # set its own, tighter value; the project ceiling still caps all its keys together.
+    rate_limit_rpm: Optional[int] = Field(default=None, description="Project-wide requests per minute (None=gateway default, 0=unlimited)")
+    rate_limit_tpm: Optional[int] = Field(default=None, description="Project-wide tokens per minute (None=gateway default, 0=unlimited)")
+    max_concurrency: Optional[int] = Field(default=None, description="Project-wide in-flight requests (None=gateway default, 0=unlimited)")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     
@@ -282,6 +294,9 @@ class OwnerResponse(SQLModel):
     description: Optional[str] = None
     max_keys: int = 5
     monthly_budget_usd: Optional[float] = None
+    rate_limit_rpm: Optional[int] = None
+    rate_limit_tpm: Optional[int] = None
+    max_concurrency: Optional[int] = None
     # Linked auth user, so the UI can show who a project belongs to.
     user_id: Optional[str] = None
     created_at: datetime
@@ -493,6 +508,9 @@ class ModelTelemetryRollup(SQLModel, table=True):
     server_waiting_sum: int = Field(default=0)
     kv_cache_pct_sum: float = Field(default=0.0)
     server_scrape_count: int = Field(default=0)
+    server_running_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    server_waiting_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    kv_cache_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     prefix_hit_pct_sum: float = Field(default=0.0)
     prefix_hit_count: int = Field(default=0)
     spec_accept_pct_sum: float = Field(default=0.0)
@@ -634,6 +652,9 @@ class ModelTelemetry1h(SQLModel, table=True):
     server_waiting_sum: int = Field(default=0)
     kv_cache_pct_sum: float = Field(default=0.0)
     server_scrape_count: int = Field(default=0)
+    server_running_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    server_waiting_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    kv_cache_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     prefix_hit_pct_sum: float = Field(default=0.0)
     prefix_hit_count: int = Field(default=0)
     spec_accept_pct_sum: float = Field(default=0.0)
@@ -679,6 +700,9 @@ class ModelTelemetry1d(SQLModel, table=True):
     server_waiting_sum: int = Field(default=0)
     kv_cache_pct_sum: float = Field(default=0.0)
     server_scrape_count: int = Field(default=0)
+    server_running_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    server_waiting_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    kv_cache_count: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     prefix_hit_pct_sum: float = Field(default=0.0)
     prefix_hit_count: int = Field(default=0)
     spec_accept_pct_sum: float = Field(default=0.0)

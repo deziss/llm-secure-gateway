@@ -40,7 +40,7 @@ from .collect import k8s as k8s_mod
 from .collect import poller
 from .collect import servers as servers_mod
 from .collect.groups import OVERRIDES_KEY, group_key, load_overrides, validate_overrides
-from .store import calculate_percentile
+from .store import calculate_percentile, gauge_average
 from .traces import get_trace_buffer
 
 logger = logging.getLogger(__name__)
@@ -661,10 +661,9 @@ def _downsample_rollups(
         itl_cnt = sum(r.itl_count for r in b_rows)
         itl = round(sum(r.itl_sum_ms for r in b_rows) / itl_cnt, 1) if itl_cnt > 0 else None
 
-        sc = sum(r.server_scrape_count for r in b_rows)
-        s_run = round(sum(r.server_running_sum for r in b_rows) / sc, 2) if sc > 0 else None
-        s_wait = round(sum(r.server_waiting_sum for r in b_rows) / sc, 2) if sc > 0 else None
-        kv = round(sum(r.kv_cache_pct_sum for r in b_rows) / sc, 2) if sc > 0 else None
+        s_run = gauge_average(b_rows, "server_running_sum", "server_running_count")
+        s_wait = gauge_average(b_rows, "server_waiting_sum", "server_waiting_count")
+        kv = gauge_average(b_rows, "kv_cache_pct_sum", "kv_cache_count")
         pfx_c = sum(r.prefix_hit_count for r in b_rows)
         pfx = round(sum(r.prefix_hit_pct_sum for r in b_rows) / pfx_c, 2) if pfx_c > 0 else None
         spec_c = sum(r.spec_accept_count for r in b_rows)
@@ -723,9 +722,9 @@ def _downsample_rollups(
     all_sc = sum(r.server_scrape_count for r in rows)
     server_rps = round(sum(r.server_rps_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
     server_tok_s = round(sum(r.server_tok_s_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
-    server_running_avg = round(sum(r.server_running_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
-    server_waiting_avg = round(sum(r.server_waiting_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
-    kv_cache_pct_avg = round(sum(r.kv_cache_pct_sum for r in rows) / all_sc, 2) if all_sc > 0 else None
+    server_running_avg = gauge_average(rows, "server_running_sum", "server_running_count")
+    server_waiting_avg = gauge_average(rows, "server_waiting_sum", "server_waiting_count")
+    kv_cache_pct_avg = gauge_average(rows, "kv_cache_pct_sum", "kv_cache_count")
     pfx_avg_c = sum(r.prefix_hit_count for r in rows)
     prefix_hit_avg = round(sum(r.prefix_hit_pct_sum for r in rows) / pfx_avg_c, 2) if pfx_avg_c > 0 else None
     spec_avg_c = sum(r.spec_accept_count for r in rows)
@@ -783,6 +782,19 @@ async def history(
 
     if timeframe == "1s":
         models = get_live_stats().get_1s_history(server=server, model=model)
+        # Several replicas each hold only the requests they served: merge their windows
+        # (published through Redis while a 1s view is open) so every replica answers alike.
+        remote = await poller.read_replica_history_1s()
+        if remote:
+            me = _instance()
+            others = [
+                [m for m in rows if (server is None or m.get("server") == server)
+                 and (model is None or m.get("model") == model)]
+                for inst, rows in remote.items() if inst != me
+            ]
+            if others:
+                from .store import merge_1s_history
+                models = merge_1s_history(models, others)
         snapshot = poller.get_snapshot()
         servers_snap = {s["name"]: s for s in snapshot.get("servers", [])}
         existing_keys = {(m["server"], m["model"]) for m in models}

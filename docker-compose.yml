@@ -41,7 +41,8 @@ services:
     - seccomp=unconfined
     - apparmor=unconfined
     ports:
-    - "6130:8000"
+    # Direct API port (debugging); browsers use the frontend service on 6130.
+    - "6131:8000"
     environment:
     # Telemetry is opt-in. Left off, the gateway creates no OTLP exporters, so
     # there is nothing to retry against a collector that is not running.
@@ -75,6 +76,7 @@ services:
     - CONTEXT_RECOVERY_MODEL=${CONTEXT_RECOVERY_MODEL:-}
     - CONTEXT_RECOVERY_MAX_CHUNKS=${CONTEXT_RECOVERY_MAX_CHUNKS:-12}
     - CONTEXT_RECOVERY_SUMMARY_TOKENS=${CONTEXT_RECOVERY_SUMMARY_TOKENS:-512}
+    - CONTEXT_TRIM_ENABLED=${CONTEXT_TRIM_ENABLED:-false}
     - LOG_LEVEL=debug
     # Loop unset: uvicorn's default "auto" picks uvloop (from uvicorn[standard]),
     # matching production and UPGRADE.md's "the event loop is now uvloop".
@@ -98,6 +100,8 @@ services:
     - EMAILS_FROM_EMAIL=${EMAILS_FROM_EMAIL:-admin@llmgateway.io}
     - ADMIN_EMAIL=${ADMIN_EMAIL:-superadmin@example.com}
     - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+    # UI pages come from the `frontend` service; SERVE_UI=true serves them here too.
+    - SERVE_UI=${SERVE_UI:-false}
     depends_on:
       postgres:
         condition: service_healthy
@@ -124,6 +128,23 @@ services:
     networks:
     - default
     - phoenix_net
+    restart: unless-stopped
+
+  # ── Admin UI ────────────────────────────────────────────────────────
+  # The React build on nginx (frontend/Dockerfile). Serves UI pages and
+  # bundles on :6130 and proxies every other path (API, /v1, /mcp, /auth...)
+  # to the gateway. For hot reload use `pnpm -C frontend dev` instead.
+  frontend:
+    build:
+      context: ./frontend
+    container_name: llm-gateway-frontend
+    ports:
+    - "6130:80"
+    environment:
+    - GATEWAY_UPSTREAM=gateway:8000
+    depends_on:
+      gateway:
+        condition: service_healthy
     restart: unless-stopped
 
   # ── PostgreSQL ──────────────────────────────────────────────────────

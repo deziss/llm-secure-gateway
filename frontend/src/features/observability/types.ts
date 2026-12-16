@@ -143,8 +143,11 @@ export interface HistoryPoint {
   requests: number;
   errors: number;
   tokens: number;
+  /** Streaming token chunks seen in this second (1 s window only). */
+  deltas?: number;
   rps: number;
   tok_s: number;
+  delta_s?: number;
   ttft_avg_ms?: number | null;
   ttft_p50_ms: number | null;
   ttft_p90_ms: number | null;
@@ -167,6 +170,8 @@ export interface HistoryModel {
   total_tokens: number;
   itl_ms: number | null;
   series: HistoryPoint[];
+  /** Why a field stays blank for this engine, keyed by point field (e.g. kv_cache_pct). */
+  metric_notes?: Record<string, string>;
 }
 
 export interface History {

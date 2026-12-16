@@ -100,6 +100,68 @@ def _apply_provider(spec, config: dict, secrets_raw: Optional[str], base_url: Op
 
 router = APIRouter(prefix="/admin/backends", tags=["admin-backends"])
 
+_MODEL_OPTION_FIELDS = {"text_only", "max_context", "context_fallback"}
+_MAX_CONTEXT_RANGE = (256, 10_000_000)
+
+
+def _clean_model_options(raw) -> dict:
+    """Validate per-model options (2.7.2) and drop entries with nothing set.
+
+    Shape: {"<model>": {"text_only": bool, "max_context": int, "context_fallback": str}}.
+    Unknown option keys are rejected so a typo cannot silently do nothing. A model
+    whose options are all unset (or text_only false, the default) is dropped.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=422, detail="model_options must be an object keyed by model name")
+    out: dict = {}
+    for key, opts in raw.items():
+        name = str(key).strip() if isinstance(key, str) else ""
+        if not name or len(name) > 128:
+            raise HTTPException(status_code=422, detail="model_options keys must be model names of 1-128 characters")
+        if opts is None:
+            continue
+        if not isinstance(opts, dict):
+            raise HTTPException(status_code=422, detail=f"model_options['{name}'] must be an object")
+        unknown = sorted(set(opts) - _MODEL_OPTION_FIELDS)
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=f"model_options['{name}'] has unknown key(s): {', '.join(unknown)}",
+            )
+        clean: dict = {}
+        text_only = opts.get("text_only")
+        if text_only is not None:
+            if not isinstance(text_only, bool):
+                raise HTTPException(status_code=422, detail=f"model_options['{name}'].text_only must be a boolean")
+            if text_only:
+                clean["text_only"] = True
+        max_context = opts.get("max_context")
+        if max_context is not None:
+            lo, hi = _MAX_CONTEXT_RANGE
+            if isinstance(max_context, bool) or not isinstance(max_context, int) or not lo <= max_context <= hi:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"model_options['{name}'].max_context must be an integer from {lo} to {hi}",
+                )
+            clean["max_context"] = max_context
+        fallback = opts.get("context_fallback")
+        if fallback is not None:
+            if not isinstance(fallback, str):
+                raise HTTPException(status_code=422, detail=f"model_options['{name}'].context_fallback must be a string")
+            fallback = fallback.strip()
+            if len(fallback) > 128:
+                raise HTTPException(status_code=422, detail=f"model_options['{name}'].context_fallback is longer than 128 characters")
+            if fallback == name:
+                raise HTTPException(status_code=422, detail=f"model_options['{name}'].context_fallback cannot be the model itself")
+            if fallback:
+                clean["context_fallback"] = fallback
+        if clean:
+            out[name] = clean
+    return out
+
+
 class BackendUpdate(BaseModel):
     base_url: Optional[str] = None
     fallback_urls: Optional[List[str]] = None
@@ -117,6 +179,8 @@ class BackendUpdate(BaseModel):
     provider_id: Optional[str] = None
     provider_config: Optional[dict] = None
     provider_secrets: Optional[dict] = None
+    # Per-model options (2.7.2); validated by _clean_model_options.
+    model_options: Optional[dict] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -182,6 +246,7 @@ async def register_backend(
             backend.allowed_endpoints = ["*"]
         if backend.models is None:
             backend.models = []
+        backend.model_options = _clean_model_options(backend.model_options)
 
         new_backend = await service.register_backend(session, backend)
         await session.commit()
@@ -278,6 +343,8 @@ async def update_backend(
     for url_field in ("metrics_url", "dashboard_url"):
         if url_field in updates:
             updates[url_field] = _clean_optional_url(updates[url_field])
+    if "model_options" in updates:
+        updates["model_options"] = _clean_model_options(updates["model_options"])
     existing = await service.get_backend(session, name)
     if not existing:
         raise HTTPException(status_code=404, detail="Backend not found")

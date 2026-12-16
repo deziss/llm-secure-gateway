@@ -1,0 +1,9 @@
+node_modules
+dist
+coverage
+e2e
+test-results
+playwright-report
+tsconfig.tsbuildinfo
+.env
+.env.*

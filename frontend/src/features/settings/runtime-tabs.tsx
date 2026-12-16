@@ -219,12 +219,20 @@ export function RoutingTab({ values }: { values: SettingValues }) {
       </Panel>
       <Panel>
         <PanelHeader title="System resilience" description="Recovery when a provider fails." />
-        <div className="p-4">
+        <div className="grid gap-5 p-4">
           <SettingSwitch
             settingKey="ENABLE_RETRY_BACKOFF"
             values={values}
             label="Exponential backoff retries"
             description="Automatic recovery from transient provider failures."
+          />
+          <Divider />
+          <SettingSwitch
+            settingKey="LOOP_GUARD_ENABLED"
+            values={values}
+            defaultOn
+            label="Tool-call loop breaker"
+            description="When an agent repeats the same tool call with the same arguments, warn the model after 3 repeats and end the step after 6 instead of calling the model again."
           />
         </div>
       </Panel>

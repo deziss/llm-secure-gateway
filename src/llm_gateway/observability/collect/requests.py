@@ -112,7 +112,8 @@ class RequestTracker:
         if self.finished or self.first_token_at is not None:
             return
         self.first_token_at = self._store.now()
-        self._store.first_token(self.key)
+        self._store.first_token(self.key, now=self.first_token_at,
+                                ttft=self.first_token_at - self.start)
 
     def set_inflight_bytes(self, total: int) -> None:
         if self.finished:
@@ -204,6 +205,7 @@ class RequestTracker:
             already_counted=self._live_tokens,
             delta_events=delta_events,
             already_counted_deltas=self._live_deltas,
+            ttft_recorded_live=self.first_token_at is not None,
             now=now,
         )
         if self._inflight:
@@ -255,7 +257,9 @@ class RequestTracker:
                 total_tokens=tot_tok,
                 cost_usd=float(cost_usd or 0.0),
                 cache_hit=bool(cache_hit),
-                error_type=trace_error,
+                # The trace keeps the bare class ("bad_request"); the upstream message
+                # after ": " goes only on the agent step, so trace grouping stays bounded.
+                error_type=trace_error.split(": ", 1)[0] if trace_error else trace_error,
                 phases=phases or {},
             )
             get_trace_buffer().record(trace)

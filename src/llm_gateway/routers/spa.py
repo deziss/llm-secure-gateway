@@ -22,6 +22,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.users import fastapi_users
+import os
+
 from ..config import ALLOW_INSECURE_HTTP, REMEMBER_ME_DAYS
 from ..database import get_session
 from ..licensing.client import get_licencia_client
@@ -32,6 +34,15 @@ from ..observability import VERSION
 from .ui import _SCOPE_HELP, _template_caps, _tier_name
 
 APP_DIR = pathlib.Path(__file__).resolve().parent.parent / "static" / "app"
+
+
+def serve_ui() -> bool:
+    """False when the admin UI runs as its own container (``SERVE_UI=false``).
+
+    The gateway then answers only ``/admin/ui/context`` here; pages and bundles come
+    from the frontend service (frontend/Dockerfile).
+    """
+    return os.getenv("SERVE_UI", "true").strip().lower() not in ("0", "false", "no", "off")
 
 router = APIRouter()
 # Vite content-hashes every bundle name, so a cached copy can never be stale.
@@ -263,12 +274,10 @@ def is_spa_path(path: str) -> bool:
     )
 
 
-@router.get("/", include_in_schema=False)
 async def spa_root():
     return _index()
 
 
-@router.get("/assets/{path:path}", include_in_schema=False)
 async def spa_asset(path: str):
     # Missing hashed bundles must 404, not return HTML (a stale tab would
     # otherwise try to execute index.html as JavaScript).
@@ -279,7 +288,6 @@ async def spa_asset(path: str):
     return PlainTextResponse("Not found", status_code=404)
 
 
-@router.get("/favicon.png", include_in_schema=False)
 async def spa_favicon():
     app_root = APP_DIR.resolve()
     target = (app_root / "favicon.png").resolve()
@@ -288,14 +296,11 @@ async def spa_favicon():
     return PlainTextResponse("Not found", status_code=404)
 
 
-@router.get("/app", include_in_schema=False)
-@router.get("/app/", include_in_schema=False)
 async def legacy_app_root(request: Request):
     query = request.url.query
     return RedirectResponse(f"/?{query}" if query else "/", status_code=302)
 
 
-@router.get("/app/{path:path}", include_in_schema=False)
 async def legacy_app_subpath(path: str, request: Request):
     query = request.url.query
     # Strip leading "/", "\\" and whitespace/control chars (browsers drop tabs and
@@ -310,7 +315,7 @@ async def _spa_page():
     return _index()
 
 
-for _route in (
+_PAGE_ROUTES = (
     "/login",
     "/register",
     "/forgot-password",
@@ -334,5 +339,19 @@ for _route in (
     "/observe/{path:path}",
     "/playground",
     "/playground/{path:path}",
-):
-    router.add_api_route(_route, _spa_page, methods=["GET"], include_in_schema=False)
+)
+
+
+def _register_ui_routes() -> None:
+    router.add_api_route("/", spa_root, methods=["GET"], include_in_schema=False)
+    router.add_api_route("/assets/{path:path}", spa_asset, methods=["GET"], include_in_schema=False)
+    router.add_api_route("/favicon.png", spa_favicon, methods=["GET"], include_in_schema=False)
+    router.add_api_route("/app", legacy_app_root, methods=["GET"], include_in_schema=False)
+    router.add_api_route("/app/", legacy_app_root, methods=["GET"], include_in_schema=False)
+    router.add_api_route("/app/{path:path}", legacy_app_subpath, methods=["GET"], include_in_schema=False)
+    for route in _PAGE_ROUTES:
+        router.add_api_route(route, _spa_page, methods=["GET"], include_in_schema=False)
+
+
+if serve_ui():
+    _register_ui_routes()

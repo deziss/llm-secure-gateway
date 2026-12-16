@@ -9,7 +9,7 @@ import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page"
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { modelRows } from "@/features/dashboard/fleet";
-import { historyQuery } from "@/features/observability/api";
+import { historyQuery, LIVE_WINDOW_S, useLiveSeries } from "@/features/observability/api";
 import { fmtFixed } from "@/features/observability/fmt";
 import { LockedPanel } from "@/features/observability/locked";
 import { effectiveRange, LockedInline, ProRangePicker } from "@/features/observability/pro-gate";
@@ -29,8 +29,8 @@ const TIMEFRAMES = [
   { value: "30d", label: "30d" },
 ] as const;
 
-/** "1s" is a rolling 60-bucket per-second view, so copy should not read "the last 1s". */
-const timeframeSpan = (tf: string) => (tf === "1s" ? "60 s (per second)" : tf);
+/** "1s" is a rolling per-second view, so copy should not read "the last 1s". */
+const timeframeSpan = (tf: string) => (tf === "1s" ? `${LIVE_WINDOW_S} s (per second)` : tf);
 
 const ts = (iso: string) => (parseUtc(iso)?.getTime() ?? 0) / 1000;
 const num = (v: number | null | undefined, digits = 0) =>
@@ -69,7 +69,14 @@ export function ModelDetailPage() {
   const entry: HistoryModel | undefined = hist.data?.models.find(
     (m) => m.model === model && m.server === server,
   );
-  const series = entry?.series ?? [];
+  // The live view keeps seconds it has already drawn when a poll comes back emptier
+  // (another replica answered), so the chart never blanks and redraws.
+  const series = useLiveSeries(
+    entry?.series,
+    timeframe === "1s",
+    `${server}/${model}/${timeframe}`,
+    ts,
+  );
 
   const totals = useMemo(() => {
     const requests = series.reduce((a, p) => a + p.requests, 0);
@@ -113,6 +120,12 @@ export function ModelDetailPage() {
     ],
     [series],
   );
+  // A gauge the engine never reports is null on every point. Draw a note in its
+  // panel instead of an empty flat chart. The 1s live window carries no gauge
+  // fields at all, so it is never treated as "not reported".
+  const kvReported = timeframe === "1s" || series.some((p) => p.kv_cache_pct != null);
+  const queueReported =
+    timeframe === "1s" || series.some((p) => p.server_waiting != null || p.server_running != null);
   const tokData = useMemo<AlignedData>(
     () => [series.map((p) => ts(p.timestamp)), series.map((p) => p.tok_s)],
     [series],
@@ -166,7 +179,10 @@ export function ModelDetailPage() {
       />
 
       <dl className="grid grid-cols-2 gap-4 rounded-panel border border-hairline bg-raised p-4 sm:grid-cols-3 lg:grid-cols-6">
-        <Stat label={`Requests (${timeframe})`} value={fmtNumber(totals.requests)} />
+        <Stat
+          label={`Requests (${timeframe === "1s" ? `${LIVE_WINDOW_S} s` : timeframe})`}
+          value={fmtNumber(totals.requests)}
+        />
         <Stat label="Error rate" value={`${fmtFixed(totals.errorPct, 2)}%`} />
         <Stat label="Peak RPS" value={fmtFixed(totals.peak, 2)} />
         <Stat label="Live TTFT p50" value={row?.ttft == null ? "—" : `${num(row.ttft)} ms`} />
@@ -179,7 +195,7 @@ export function ModelDetailPage() {
       </dl>
 
       {mode !== "full" && (
-        <LockedInline title="History beyond the last 60 seconds">
+        <LockedInline title={`History beyond the last ${LIVE_WINDOW_S} seconds`}>
           Longer ranges are stored history and need the Pro plan.
         </LockedInline>
       )}
@@ -290,31 +306,37 @@ export function ModelDetailPage() {
               title="KV cache utilisation"
               description="Engine KV cache occupancy (%)."
             />
-            <div className="p-4">
-              <UPlotChart
-                data={kvData}
-                height={220}
-                label={`KV cache percentage for ${model} over the last ${timeframeLabel}`}
-                build={() => ({
-                  legend: { show: true, live: true },
-                  cursor: { points: { show: false } },
-                  scales: { x: { time: true }, y: { range: [0, 100] } },
-                  axes: [axis(), axis({ size: 48, values: (_u, v) => v.map((n) => `${n}%`) })],
-                  series: [
-                    {},
-                    {
-                      label: "KV cache %",
-                      stroke: token("chart-1"),
-                      fill: `color-mix(in oklab, ${token("chart-1")} 16%, transparent)`,
-                      width: 2,
-                      paths: smoothPath,
-                      points: { show: false },
-                      spanGaps: true,
-                    },
-                  ],
-                })}
-              />
-            </div>
+            {kvReported ? (
+              <div className="p-4">
+                <UPlotChart
+                  data={kvData}
+                  height={220}
+                  label={`KV cache percentage for ${model} over the last ${timeframeLabel}`}
+                  build={() => ({
+                    legend: { show: true, live: true },
+                    cursor: { points: { show: false } },
+                    scales: { x: { time: true }, y: { range: [0, 100] } },
+                    axes: [axis(), axis({ size: 48, values: (_u, v) => v.map((n) => `${n}%`) })],
+                    series: [
+                      {},
+                      {
+                        label: "KV cache %",
+                        stroke: token("chart-1"),
+                        fill: `color-mix(in oklab, ${token("chart-1")} 16%, transparent)`,
+                        width: 2,
+                        paths: smoothPath,
+                        points: { show: false },
+                        spanGaps: true,
+                      },
+                    ],
+                  })}
+                />
+              </div>
+            ) : (
+              <p className="p-4 text-sm text-ink-muted">
+                {entry?.metric_notes?.kv_cache_pct ?? "This server reports no KV-cache metric"}
+              </p>
+            )}
           </Panel>
 
           <Panel>
@@ -322,41 +344,48 @@ export function ModelDetailPage() {
               title="Queue depth"
               description="Waiting and running requests reported by the inference engine."
             />
-            <div className="p-4">
-              <UPlotChart
-                data={queueData}
-                height={220}
-                label={`Waiting and running queue depth for ${model} over the last ${timeframeLabel}`}
-                build={() => ({
-                  legend: { show: true, live: true },
-                  cursor: { points: { show: false } },
-                  scales: {
-                    x: { time: true },
-                    y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
-                  },
-                  axes: [axis(), axis({ size: 48 })],
-                  series: [
-                    {},
-                    {
-                      label: "Waiting",
-                      stroke: token("warn"),
-                      width: 2,
-                      paths: smoothPath,
-                      points: { show: false },
-                      spanGaps: true,
+            {queueReported ? (
+              <div className="p-4">
+                <UPlotChart
+                  data={queueData}
+                  height={220}
+                  label={`Waiting and running queue depth for ${model} over the last ${timeframeLabel}`}
+                  build={() => ({
+                    legend: { show: true, live: true },
+                    cursor: { points: { show: false } },
+                    scales: {
+                      x: { time: true },
+                      y: { range: (_u, _min, max) => [0, Math.max(max ?? 0, 1)] },
                     },
-                    {
-                      label: "Running",
-                      stroke: token("chart-3"),
-                      width: 2,
-                      paths: smoothPath,
-                      points: { show: false },
-                      spanGaps: true,
-                    },
-                  ],
-                })}
-              />
-            </div>
+                    axes: [axis(), axis({ size: 48 })],
+                    series: [
+                      {},
+                      {
+                        label: "Waiting",
+                        stroke: token("warn"),
+                        width: 2,
+                        paths: smoothPath,
+                        points: { show: false },
+                        spanGaps: true,
+                      },
+                      {
+                        label: "Running",
+                        stroke: token("chart-3"),
+                        width: 2,
+                        paths: smoothPath,
+                        points: { show: false },
+                        spanGaps: true,
+                      },
+                    ],
+                  })}
+                />
+              </div>
+            ) : (
+              <p className="p-4 text-sm text-ink-muted">
+                {entry?.metric_notes?.server_waiting ??
+                  "This server reports no queue depth or running count"}
+              </p>
+            )}
           </Panel>
 
           <Panel>
@@ -426,7 +455,11 @@ export function ModelDetailPage() {
         </div>
       )}
 
-      <Badge>History refreshes every 30 s</Badge>
+      <Badge>
+        {timeframe === "1s"
+          ? `Live: last ${LIVE_WINDOW_S} s, updates every second`
+          : "Stored history: loads when the range changes"}
+      </Badge>
     </Page>
   );
 }

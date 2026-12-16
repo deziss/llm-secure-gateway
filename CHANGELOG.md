@@ -1,4 +1,85 @@
-## [Unreleased]
+## [2.9.0] - 2026-12-16
+
+Release Notes: rate limits are now set per project and per API key, with a gateway default behind them: `DEFAULT_RATE_LIMIT_RPM` (60), `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` (both unlimited) replace the hardcoded 60 requests/minute. A project's limits are shared by all its keys, so a project cannot exceed them by spreading load across keys. Gateway, frontend and `llm-gpu-agent` are 2.9.0; needs migration `031_owner_rate_limits` ([UPGRADE.md](UPGRADE.md)).
+
+### ✨ Added
+
+- **Rate limits on a project.** `rate_limit_rpm`, `rate_limit_tpm` and `max_concurrency` on a project (Admin › Projects, `PATCH /admin/projects/{id}`) cap every request its keys make **together** — the counters are per project, so ten keys at 60 rpm each still stop at a 300 rpm project ceiling. `0` is unlimited, blank inherits the gateway default. Only admins and managers can change them, as with budgets.
+- **Gateway rate-limit defaults.** `DEFAULT_RATE_LIMIT_RPM` (default 60), `DEFAULT_RATE_LIMIT_TPM` and `DEFAULT_MAX_CONCURRENCY` (both 0 = unlimited), in Settings › Access or `PATCH /admin/settings/{key}`, with env fallbacks of the same names. This is the first place an operator can lift or tighten the 60 rpm every key used to get hardcoded. Changing a limit is refused with `422` unless it is a whole number in range.
+- **Limits resolve key → project → gateway.** A key's own value wins; otherwise its project's; otherwise the default. `null` inherits, `0` means unlimited at that tier, so a key can be tightened below its project but never above it. `PATCH /admin/keys/{prefix}` now accepts `null` to clear a key's limit and hand it back to the project. Per-key limits can be edited from the UI: each key row has a limits action (managers and admins).
+- **Which tier refused.** A `429` now says `API key rate limit exceeded` or `Project rate limit exceeded` in `detail` (`Retry-After` as before), so a client can tell "slow down" from "your project is at its cap".
+- **Concurrency on `/direct/*` and `/provider/*` releases properly.** Those routes took a concurrency slot and never gave it back (Redis masked it after an hour); the slot is now released when the response finishes, streamed replies included.
+
+### 🔧 Changed
+
+- A key created without `rate_limit_rpm` now inherits instead of getting `60` stored in its row. Existing keys are untouched — their stored value (60 included) keeps applying. Pass `60` explicitly to pin today's behaviour on new keys.
+- With `REDIS_URL` set, project counters (`rl:owner:<id>`, `tpm:owner:<id>`, `concurrency:owner:<id>`) are shared across replicas like key counters are; without it they are per replica. Project limits are cached 60 s per replica and the cache is busted by the pub/sub channel on edit.
+
+## [2.8.1] - 2026-12-14
+
+Release Notes: the live (1s) charts no longer empty themselves a few seconds after traffic; each poll is merged into the seconds already on screen. The favicon no longer 403s when `SERVE_UI=false`. Gateway, frontend and `llm-gpu-agent` are 2.8.1; no migration. See [UPGRADE.md](UPGRADE.md) for the Redis switch that also fixes this server-side.
+
+### 🐛 Fixed
+
+- **Live (1s) charts keep what they already drew.** Each poll replaced the whole chart with only what that reply carried, so a reply from a second gateway replica (or any reply that came back lighter) blanked seconds that were already on screen: bars and TTFT/ITL/Tok-s disappeared while Queue stayed, and panels went empty a few seconds after requests. Both live views now merge each poll into the window they hold: counts and deltas keep the larger value, latencies and gauges keep the last real sample, and the window is trimmed to the newest 30 seconds. Switching model, server or timeframe starts a fresh window.
+- **No more 403s for the favicon.** The page asked for `/app/favicon.png`, which the gateway refuses when `SERVE_UI=false` (the load balancer and frontend containers serve `/favicon.png`); it now asks for `/favicon.png`.
+
+## [2.8.0] - 2026-12-14
+
+### ✨ Added
+
+- **Admin UI as a separate container.** `frontend/Dockerfile` builds the React UI and serves it with nginx; every non-UI path (API, `/v1`, `/mcp`, `/auth`, `/admin/*`, OAuth, health) is proxied to the gateway (`GATEWAY_UPSTREAM`, default `gateway:8000`), with the same security headers and no-store HTML caching the gateway used. Both compose files run it as the `frontend` service: dev publishes it on 6130 (the gateway's own port moves to 6131), and in `docker-compose.prod.yml` the load balancer sends UI pages and `/assets/` to it and everything else to the gateways. CI publishes `ghcr.io/deziss/llm-secure-gateway-frontend` (amd64 and arm64) with the gateway's tags.
+- **`SERVE_UI`** (default `true`): with `SERVE_UI=false` the gateway answers only `/admin/ui/context` for the UI and no longer serves pages or bundles. The compose files set it to `false`; the gateway image still contains the UI, so a single gateway container keeps working unchanged.
+- **Tool-call loop breaker for coding agents.** When an agent keeps repeating one tool call with the same arguments (for example 40 identical "Find files matching **/governor.rs" calls), the gateway now steps in on `/v1/chat/completions` and `/v1/messages`. Each call is fingerprinted by tool name and canonical arguments. Once the newest call has been made 3 times with the same result, a short note is appended to the last tool result telling the model to use what it has or change approach. At 6, the gateway does not call the model and answers with a final assistant message (no tool calls, `finish_reason: stop`, streamed when the request streams) explaining why the step was stopped. Calls whose result keeps changing (polling a running command) get twice the room. The response carries `X-Gateway-Loop-Guard: warned|broken; tool=…; repeats=…`. On by default; switch it off in Settings → Routing → System resilience or with `LOOP_GUARD_ENABLED=false`, tune it with `LOOP_GUARD_WARN_AT`, `LOOP_GUARD_BREAK_AT` and `LOOP_GUARD_WINDOW`, or skip it per request with `X-Gateway-Loop-Guard: off`. See docs/ROUTING.md.
+
+### 🐛 Fixed
+
+- **Live charts no longer restart mid-view.** The gateway image now keeps idle connections for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE=75`). uvicorn's 5 s default closed them before nginx (60 s upstream keepalive) stopped reusing them, so nginx hit "Connection reset by peer", retried on the other replica, and the admin UI briefly showed that replica's in-memory per-second data: lines redrawn from the start and bars with only recent requests.
+- **The 1s view is the same on every replica.** With `REDIS_URL` set, each replica publishes its per-second window every second while a 1s view is open (`obs:h1s:*`, idle otherwise), and the history endpoint merges them: counts and token rates summed, latencies averaged, server gauges taken from the replica that scraped them.
+- **Per-second timestamps are whole wall-clock seconds,** stable from one poll to the next (no x-axis jitter) and equal across replicas.
+- **MCP servers that need credentials say so.** A 401/403 without a JSON-RPC body now reads "Upstream requires authentication (HTTP 401): <upstream text>. Set Upstream auth on this server: …", or that the configured auth was rejected; other bodies are quoted in the error.
+
+## [2.7.3] - 2026-12-14
+
+Release Notes: the live (1s) model view now fills every chart: TTFT, inter-token latency, KV cache and queue depth, with throughput as real generated tokens per second. History is unaffected. Gateway, frontend and `llm-gpu-agent` are 2.7.3; no migration.
+
+### 🐛 Fixed
+
+- **Live model charts were empty for TTFT, ITL, KV cache and queue depth.** The per-second window carried only requests, tokens and a TTFT recorded when the request finished (often a minute later, outside the 30 s view). TTFT is now recorded in the second the first token arrives (minute rollups unchanged), each second carries its average/p50/p90 TTFT and gateway-measured ITL, and the server's running/waiting/KV-cache gauges are filled per second from the latest scrape (blank after 30 s without one, and blank when the engine never reports them).
+- **Live throughput is real tokens per second.** The 1s view's Tok/s now counts tokens generated in each second (streamed progress included) instead of the decode speed of requests that happened to finish that second.
+- **"Requests (1s)" read as one second.** The live stat now says "Requests (30 s)", matching the window drawn.
+
+## [2.7.2] - 2026-12-14
+
+Release Notes: prompts too long for a model now get a fallback model, optional trimming or a clear `context_length_exceeded` error instead of a bare vLLM 400; agent steps show the upstream's error message; streaming replies that are checked for emptiness no longer go silent (keep-alives, a 20 s cap, a shorter replay); text-only model memory is shared across replicas; KV-cache and queue charts show gaps instead of a false 0. Gateway, frontend and `llm-gpu-agent` are 2.7.2; migration 030.
+
+### 🐛 Fixed
+
+- **Coding agents no longer stall on a reply the gateway is checking for emptiness.** A streaming reply was held with nothing sent until text or a tool call arrived, and an empty one was then replayed without streaming, so Copilot subagents saw silence for up to two whole generations and cancelled. Now the reply is judged for at most `EMPTY_REPLY_HOLD_S` (2 s) before the response starts; after that the gateway sends `: gateway-keepalive` SSE comments every `EMPTY_REPLY_KEEPALIVE_S` (5 s), releases the held bytes unchecked after `EMPTY_REPLY_PEEK_MAX_S` (20 s), and keeps sending keep-alives during a replay. A replay error after the response has started arrives as an SSE `error` event. Keep-alives do not count as the first token in telemetry.
+- **Shorter empty-reply replay.** The replay's `max_tokens` is capped at twice what the first attempt generated (at least 2048, never above the request's own limit).
+
+- **Gauges a server never reports show as no data, not 0.** A vLLM production-stack router has no KV-cache or queue-depth series, so the Models charts drew a flat 0% KV line and 0 waiting. They now show a gap and a short note, and the averages (per bucket and in the summary) skip samples that were never reported. Rows written before this release are averaged the same way as before.
+
+### ✨ Added
+
+- **Per-model options on a model server.** `model_options` sets, per model, `text_only` (describe images before sending), `max_context` and `context_fallback`. The server form has a "Per-model options" section, and the admin API validates the values. Needs migration `030_model_options_scrape_counts` ([UPGRADE.md](UPGRADE.md)).
+- **Upstream error reason in Traces.** When an upstream answers 4xx/5xx, the provider's message (vLLM, OpenAI, Anthropic, Ollama and FastAPI bodies) is sanitised and kept after the error class: the agent step error reads `bad_request: This model's maximum context length is ...`. The Traces Error column shows the class and expands to the message. The message is also logged once at WARNING with server, model and status.
+- **Text-only model memory shared across replicas.** A model learned to reject images is remembered in Redis when `REDIS_URL` is set (`gw:textonly:<server>:<model>`, same 6 h TTL), so a second replica or a restart skips the failed round trip. Without Redis, or on a Redis error, it stays per process.
+- **`model_options.text_only` is honoured before the first call.** Images are described (or dropped) up front for a model marked text-only, with no upstream 400.
+- **Context-window handling.** A prompt that cannot fit the model's window now follows one chain: `model_options.context_fallback` (once, if that model is bigger), then opt-in middle trim (`CONTEXT_TRIM_ENABLED`, or `X-Gateway-Context-Strategy: trim`), then the opt-in digest, then a clear `400 context_length_exceeded` (Anthropic shape on `/v1/messages`). The window comes from `model_options.max_context`, the upstream's `max_model_len`, or an earlier context-length error. Pre-flight rejection skips the upstream wait. `X-Gateway-Context-Strategy: none` disables fallback, trim and digest for one request. See [docs/REQUEST_SIZE_LIMITS.md](docs/REQUEST_SIZE_LIMITS.md).
+
+### 🔧 Changed
+
+- **Per-request routing choice logs at DEBUG.** The "selected backend" lines (least-busy, smart, cost-aware, GPU-aware, prefix-aware) and the complexity-router line no longer print at INFO on every request.
+
+## [2.7.1] - 2026-12-14
+
+Release Notes: the model graphs no longer poll stored history every 30 seconds, and the live per-second view keeps only the last 30 seconds on screen. Gateway, frontend and `llm-gpu-agent` are 2.7.1; no migration.
+
+### 🔧 Changed
+
+- **Live model graphs show the last 30 seconds.** On the model detail page and the model dialog, the 1s range now draws only the newest 30 seconds of per-second data and still updates every second. Older points are dropped from the chart only; the metrics are still stored and the longer ranges read them as before.
+- **Stored history is no longer polled.** The 1h–30d ranges load once when the page opens or the range changes, instead of refetching every 30 seconds. The badge under the graphs now says which of the two you are looking at.
 
 ## [2.7.0] - 2026-12-12
 

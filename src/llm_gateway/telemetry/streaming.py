@@ -18,10 +18,14 @@ from ..observability.collect.usage import (
     usage_from_event,
 )
 from ..observability.export.semconv import set_llm_attributes
+from ..services.error_sanitizer import (
+    extract_upstream_message, format_step_error, log_upstream_error)
 from ..translation import translate_response_stream
 from ..translation.think_tag_parser import ThinkTagParser
 
 logger = logging.getLogger(__name__)
+
+_ERROR_BODY_PROBE_BYTES = 8192
 
 # Telemetry Helpers
 def flatten_attributes(data: Dict, prefix: str = "llm.input_messages", max_attrs: int = 64) -> Dict[str, str]:
@@ -183,6 +187,8 @@ async def stream_with_telemetry(
     server = server_name or backend_url
     accumulated_chunks = []
     accumulated_bytes = 0
+    # First bytes of an upstream error body: the message is read from here at _record.
+    error_body = bytearray()
     time_to_first_token = None
     first_token_wall = None
     has_error = False
@@ -671,6 +677,13 @@ async def stream_with_telemetry(
                 err_type = "upstream_overload"
             else:
                 err_type = "upstream_failure"
+            # Upstream said why (e.g. "maximum context length is ..."): keep the class
+            # as prefix so existing filters match, and log the message once.
+            if not upstream_ok and not cancelled:
+                detail = extract_upstream_message(bytes(error_body))
+                if detail:
+                    log_upstream_error(server, model, resp_status, detail)
+                    err_type = format_step_error(err_type, detail)
 
         out_text = None
         try:
@@ -727,6 +740,11 @@ async def stream_with_telemetry(
 
     try:
         async for chunk in response_stream:
+            if time_to_first_token is None and chunk[:1] == b":" and all(
+                    not ln.strip() or ln.startswith(b":") for ln in chunk.split(b"\n")):
+                # SSE comment keep-alive (empty-reply guard): pass it on, but it is not a token.
+                yield chunk
+                continue
             if time_to_first_token is None:
                 first_token_wall = time.time()
                 time_to_first_token = first_token_wall - start_time
@@ -735,6 +753,8 @@ async def stream_with_telemetry(
                     span.set_attribute("llm.time_to_first_token", time_to_first_token)
 
             accumulated_bytes += len(chunk)
+            if not upstream_ok and len(error_body) < _ERROR_BODY_PROBE_BYTES:
+                error_body.extend(chunk[:_ERROR_BODY_PROBE_BYTES - len(error_body)])
             if tracker is not None:
                 tracker.set_inflight_bytes(accumulated_bytes)
 

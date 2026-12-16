@@ -71,6 +71,46 @@ function duration(r: AgentRun) {
   return s < 120 ? `${s}s` : `${Math.round(s / 60)}m`;
 }
 
+/** Step errors read "<class>: <upstream message>" (class is a snake_case token). */
+function splitStepError(error: string | null | undefined): { cls: string; msg: string | null } {
+  if (!error) return { cls: "", msg: null };
+  const i = error.indexOf(": ");
+  if (i > 0 && /^[a-z][a-z0-9_]*$/.test(error.slice(0, i))) {
+    return { cls: error.slice(0, i), msg: error.slice(i + 2) };
+  }
+  return { cls: error, msg: null };
+}
+
+/** Class always visible; the upstream message is truncated and expands on click. */
+function StepErrorCell({ error }: { error: string | null }) {
+  const [open, setOpen] = useState(false);
+  if (!error) return <span className="text-caption text-ink-muted">—</span>;
+  const { cls, msg } = splitStepError(error);
+  if (!msg) {
+    return (
+      <span className="block max-w-64 truncate text-caption text-down" title={error}>
+        {cls}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      title={error}
+      aria-expanded={open}
+      onClick={() => setOpen((v) => !v)}
+      className="block max-w-96 text-left"
+    >
+      <span className="block text-caption font-semibold text-down">{cls}</span>
+      <span
+        className={`block text-caption text-ink-muted ${open ? "whitespace-pre-wrap break-words" : "truncate"}`}
+      >
+        {msg}
+      </span>
+    </button>
+  );
+}
+
 function isStepError(s: AgentStep): boolean {
   if (s.error) return true;
   if (!s.status) return false;
@@ -687,9 +727,7 @@ function RunDetail({ runId, onClose }: { runId: string; onClose: () => void }) {
       id: "error",
       header: "Error",
       sortValue: (s) => s.error ?? "",
-      cell: (s) => (
-        <span className="block max-w-64 truncate text-caption text-down">{s.error ?? "—"}</span>
-      ),
+      cell: (s) => <StepErrorCell error={s.error ?? null} />,
     },
   ];
 

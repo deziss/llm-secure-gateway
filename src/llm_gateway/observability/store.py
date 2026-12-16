@@ -63,6 +63,31 @@ def merge_histograms(hists: list[Optional[list[int]]]) -> list[int]:
     return out
 
 
+def gauge_average(rows, sum_attr: str, count_attr: str, ndigits: int = 2) -> Optional[float]:
+    """Average of a server-reported gauge over telemetry rows.
+
+    Each row contributes ``sum_attr`` over ``count_attr`` samples. A row with no
+    count but a non-zero sum is a legacy row written before per-gauge counts
+    existed; its sum is divided by ``server_scrape_count`` instead. Returns None
+    when no row ever reported the gauge, so an engine without that metric reads
+    as "no data" rather than 0.
+    """
+    total_s = 0.0
+    total_n = 0
+    for r in rows:
+        s = float(getattr(r, sum_attr, 0) or 0)
+        c = int(getattr(r, count_attr, 0) or 0)
+        if c > 0:
+            total_s += s
+            total_n += c
+        elif s > 0:
+            scrapes = int(getattr(r, "server_scrape_count", 0) or 0)
+            if scrapes > 0:
+                total_s += s
+                total_n += scrapes
+    return round(total_s / total_n, ndigits) if total_n > 0 else None
+
+
 def percentile_from_hist(hist: Optional[list[int]], p: float) -> Optional[float]:
     """Compute approximate percentile p in [0, 1] from a fixed TTFT histogram."""
     if not hist:
@@ -153,6 +178,11 @@ class _MinuteBucket:
     server_waiting_sum: int = 0
     kv_cache_pct_sum: float = 0.0
     server_scrape_count: int = 0
+    # Per-gauge sample counts: a gauge the engine never reports (e.g. no KV-cache
+    # series on the vLLM production-stack router) must average to "no data", not 0.
+    server_running_count: int = 0
+    server_waiting_count: int = 0
+    kv_cache_count: int = 0
     # Efficiency ratios carry their own sample counts: engines without prefix
     # counters (or spec decoding on) must not dilute the average.
     prefix_hit_pct_sum: float = 0.0
@@ -171,6 +201,9 @@ class _KeyState:
     last_active: float = 0.0
 
 
+GAUGE_STALE_S = 30  # a scrape older than this no longer fills per-second gauge points
+
+
 class LiveStats:
     def __init__(
         self,
@@ -186,6 +219,9 @@ class LiveStats:
         # and keys whose flush is in-flight (not yet confirmed/released).
         self._rollup_stored: dict[tuple[datetime, str, str], dict] = {}
         self._rollup_inflight: dict[tuple[datetime, str, str], float] = {}
+        # Latest server-scrape gauges per (server, model) for the per-second view:
+        # (monotonic second, running, waiting, kv_cache_pct), newest last.
+        self._gauge_samples: dict[tuple[str, str], list[tuple[int, Optional[int], Optional[int], Optional[float]]]] = {}
 
     # ------------------------------------------------------------------ helpers
     def now(self) -> float:
@@ -294,12 +330,19 @@ class LiveStats:
             mb_new = self._get_or_create_minute_bucket(b_time, new[0], new[1], new[2])
             mb_new.requests += 1
 
-    def first_token(self, key: Key, now: Optional[float] = None) -> None:
+    def first_token(self, key: Key, now: Optional[float] = None, ttft: Optional[float] = None) -> None:
+        raw_now = self.now() if now is None else now
         with self._lock:
             st = self._state(key)
             if st.waiting > 0:
                 st.waiting -= 1
             st.generating += 1
+            # The per-second view shows TTFT in the second the first token arrived,
+            # not when the (possibly minute-long) request finishes.
+            if ttft is not None and ttft >= 0:
+                b = self._bucket(st, raw_now)
+                if len(b.ttft) < TTFT_SAMPLES_PER_BUCKET:
+                    b.ttft.append(ttft)
 
     def progress(self, key: Key, tokens: int, deltas: int = 0, now: Optional[float] = None) -> None:
         """Partial output tokens (and SSE delta events) for a still-running request.
@@ -337,6 +380,7 @@ class LiveStats:
         already_counted: int = 0,
         delta_events: int = 0,
         already_counted_deltas: int = 0,
+        ttft_recorded_live: bool = False,
         now: Optional[float | datetime] = None,
     ) -> None:
         raw_now = self.now() if now is None or isinstance(now, datetime) else now
@@ -367,7 +411,8 @@ class LiveStats:
             elif decode_seconds and decode_seconds > 0 and output_tokens - already_counted > 1 and output_tokens > 1:
                 b.itl_sum_ms += (decode_seconds / (output_tokens - 1)) * 1000.0
                 b.itl_n += 1
-            if ttft is not None and ttft >= 0 and len(b.ttft) < TTFT_SAMPLES_PER_BUCKET:
+            if (ttft is not None and ttft >= 0 and not ttft_recorded_live
+                    and len(b.ttft) < TTFT_SAMPLES_PER_BUCKET):
                 b.ttft.append(ttft)
             if estimated:
                 b.estimated = True
@@ -437,6 +482,12 @@ class LiveStats:
         now: Optional[float | datetime] = None,
     ) -> None:
         with self._lock:
+            if server_running is not None or server_waiting is not None or kv_cache_pct is not None:
+                sec = int(self.now())
+                ring = self._gauge_samples.setdefault((server, model), [])
+                ring.append((sec, server_running, server_waiting, kv_cache_pct))
+                while ring and ring[0][0] < sec - WINDOW_S - GAUGE_STALE_S:
+                    ring.pop(0)
             b_time = self._bucket_time(now)
             mb = self._get_or_create_minute_bucket(b_time, server, server_type, model)
             if server_rps is not None:
@@ -445,10 +496,13 @@ class LiveStats:
                 mb.server_tok_s_sum += server_tok_s
             if server_running is not None:
                 mb.server_running_sum += server_running
+                mb.server_running_count += 1
             if server_waiting is not None:
                 mb.server_waiting_sum += server_waiting
+                mb.server_waiting_count += 1
             if kv_cache_pct is not None:
                 mb.kv_cache_pct_sum += kv_cache_pct
+                mb.kv_cache_count += 1
             if prefix_hit_pct is not None:
                 mb.prefix_hit_pct_sum += prefix_hit_pct
                 mb.prefix_hit_count += 1
@@ -493,6 +547,9 @@ class LiveStats:
                 "server_waiting_sum": b.server_waiting_sum,
                 "kv_cache_pct_sum": b.kv_cache_pct_sum,
                 "server_scrape_count": b.server_scrape_count,
+                "server_running_count": b.server_running_count,
+                "server_waiting_count": b.server_waiting_count,
+                "kv_cache_count": b.kv_cache_count,
                 "prefix_hit_pct_sum": b.prefix_hit_pct_sum,
                 "prefix_hit_count": b.prefix_hit_count,
                 "spec_accept_pct_sum": b.spec_accept_pct_sum,
@@ -513,6 +570,7 @@ class LiveStats:
         "samples_count", "server_scrape_count", "prefix_hit_count",
         "spec_accept_count", "waiting_sum", "generating_sum",
         "server_running_sum", "server_waiting_sum",
+        "server_running_count", "server_waiting_count", "kv_cache_count",
     )
     _ROLLUP_SUM_FIELDS = (
         "ttft_sum_ms", "decode_tps_sum", "itl_sum_ms", "duration_sum_ms",
@@ -670,10 +728,12 @@ class LiveStats:
         otherwise the series is stamped with 1970 and cannot be joined with the
         idle-model series the history endpoint synthesises.
         """
-        epoch0 = (now if now > 1_000_000_000 else time.time()) - cur_sec
+        # Whole wall-clock seconds: the stamp of a bucket must not drift between polls
+        # (the chart would jitter) and must match the other replicas' stamps (merge).
+        offset = 0.0 if now > 1_000_000_000 else time.time() - now
 
         def fmt(s: int) -> str:
-            return datetime.fromtimestamp(epoch0 + s, tz=timezone.utc).replace(tzinfo=None).isoformat()
+            return datetime.fromtimestamp(int(s + offset), tz=timezone.utc).replace(tzinfo=None).isoformat()
 
         return fmt
 
@@ -710,17 +770,29 @@ class LiveStats:
                 deltas_short = sum(b.deltas for b in short_)
                 ttfts = [t for b in long_ for t in b.ttft]
 
+                ring = self._gauge_samples.get((k_server, k_model), [])
+                gi = 0
+                last_g = None
                 points = []
                 for s in range(cur_sec - (WINDOW_S - 1), cur_sec + 1):
+                    # Forward-fill the latest scrape at or before this second (scrapes
+                    # come every few seconds); stale after GAUGE_STALE_S.
+                    while gi < len(ring) and ring[gi][0] <= s:
+                        last_g = ring[gi]
+                        gi += 1
+                    g = last_g if last_g is not None and s - last_g[0] <= GAUGE_STALE_S else None
                     b = st.buckets[s % WINDOW_S]
                     if b.sec == s:
                         p_req = b.requests
                         p_err = b.errors
                         p_tok = b.out_tokens
                         p_del = b.deltas
-                        p_tps = round(b.decode_tps_sum / b.decode_n, 2) if b.decode_n else 0.0
+                        # Generated tokens in this second (streamed progress included).
+                        p_tps = float(b.out_tokens)
                         p_p50 = round(statistics.median(b.ttft) * 1000, 1) if b.ttft else None
                         p_p90 = round(calculate_percentile([t * 1000 for t in b.ttft], 0.9), 1) if b.ttft else None
+                        p_avg = round(statistics.fmean(b.ttft) * 1000, 1) if b.ttft else None
+                        p_itl = round(b.itl_sum_ms / b.itl_n, 1) if b.itl_n else None
                     else:
                         p_req = 0
                         p_err = 0
@@ -729,6 +801,8 @@ class LiveStats:
                         p_tps = 0.0
                         p_p50 = None
                         p_p90 = None
+                        p_avg = None
+                        p_itl = None
 
                     points.append({
                         "sec_offset": s - cur_sec,
@@ -742,6 +816,11 @@ class LiveStats:
                         "delta_s": float(p_del),
                         "ttft_p50_ms": p_p50,
                         "ttft_p90_ms": p_p90,
+                        "ttft_avg_ms": p_avg,
+                        "itl_ms": p_itl,
+                        "server_running": g[1] if g else None,
+                        "server_waiting": g[2] if g else None,
+                        "kv_cache_pct": g[3] if g else None,
                     })
 
                 peak_rps = max((p["requests"] for p in points), default=0)
@@ -1295,3 +1374,53 @@ def get_hardware_stats() -> HardwareStats:
             if _HW_STATS is None:
                 _HW_STATS = HardwareStats()
     return _HW_STATS
+
+
+_H1S_SUM = ("requests", "errors", "tokens", "deltas", "rps", "tok_s", "delta_s")
+_H1S_MEAN = ("ttft_p50_ms", "ttft_p90_ms", "ttft_avg_ms", "itl_ms")
+_H1S_GAUGE = ("server_running", "server_waiting", "kv_cache_pct")
+
+
+def merge_1s_history(local: list[dict], remotes: list[list[dict]]) -> list[dict]:
+    """Merge per-second windows of several replicas, aligned by timestamp.
+
+    Counts and rates are summed; latencies are the mean of the replicas that saw a
+    sample in that second; server gauges come from whichever replica scraped
+    (only the leader does), first non-null wins. Points a remote has not published
+    yet (its snapshot is up to a second old) keep the local value.
+    """
+    if not remotes:
+        return local
+    by_key: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    for rows in [local, *remotes]:
+        for m in rows or []:
+            key = (m.get("server"), m.get("model"))
+            if key not in by_key:
+                by_key[key] = {**m, "series": [dict(p) for p in m.get("series") or []]}
+                order.append(key)
+                continue
+            acc = by_key[key]
+            idx = {p.get("timestamp"): p for p in acc["series"]}
+            for p in m.get("series") or []:
+                q = idx.get(p.get("timestamp"))
+                if q is None:
+                    continue  # outside the local window: the local clock decides the window
+                for f in _H1S_SUM:
+                    if p.get(f) is not None:
+                        q[f] = (q.get(f) or 0) + p[f]
+                for f in _H1S_MEAN:
+                    a, b = q.get(f), p.get(f)
+                    if b is not None:
+                        q[f] = b if a is None else round((a + b) / 2, 1)
+                for f in _H1S_GAUGE:
+                    if q.get(f) is None and p.get(f) is not None:
+                        q[f] = p[f]
+    out = []
+    for key in order:
+        m = by_key[key]
+        pts = m["series"]
+        if isinstance(m.get("summary"), dict) and pts:
+            m["summary"] = {**m["summary"], "peak_rps": float(max(p.get("requests") or 0 for p in pts))}
+        out.append(m)
+    return out

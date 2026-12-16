@@ -2,7 +2,10 @@ import {
   activeKeys,
   EMPTY_PROJECT,
   initials,
+  keyLimitSummary,
+  limitToText,
   ownerLinkLabel,
+  parseLimit,
   parseModels,
   projectBody,
   projectToForm,
@@ -87,5 +90,73 @@ describe("projects logic", () => {
   it("keeps only active keys and parses model lists", () => {
     expect(activeKeys([{ is_active: true }, { is_active: false }])).toHaveLength(1);
     expect(parseModels(" gpt-4o, ,*, ")).toEqual(["gpt-4o", "*"]);
+  });
+});
+
+describe("project rate limits", () => {
+  it("treats blank as inherit and 0 as unlimited", () => {
+    expect(parseLimit("")).toBeNull();
+    expect(parseLimit("  ")).toBeNull();
+    expect(parseLimit("0")).toBe(0);
+    expect(parseLimit("120")).toBe(120);
+    expect(parseLimit("12.5")).toBeNull();
+    expect(parseLimit("-1")).toBeNull();
+    expect(parseLimit("abc")).toBeNull();
+    expect(limitToText(null)).toBe("");
+    expect(limitToText(undefined)).toBe("");
+    expect(limitToText(0)).toBe("0");
+  });
+
+  it("sends every limit on save so a cleared box hands the project back to the default", () => {
+    const body = projectBody(
+      { ...EMPTY_PROJECT, id: "p1", name: "P", rateLimitRpm: "300", maxConcurrency: "0" },
+      false,
+    );
+    expect(body.rate_limit_rpm).toBe(300);
+    expect(body.rate_limit_tpm).toBeNull();
+    expect(body.max_concurrency).toBe(0);
+  });
+
+  it("rejects a non-whole limit before saving", () => {
+    const errs = validateProject(
+      { ...EMPTY_PROJECT, name: "P", rateLimitTpm: "1.5", maxConcurrency: "-3" },
+      false,
+    );
+    expect(errs.rateLimitTpm).toBeTruthy();
+    expect(errs.maxConcurrency).toBeTruthy();
+    expect(errs.rateLimitRpm).toBeUndefined();
+  });
+
+  it("round-trips a project's limits through the form", () => {
+    const owner = {
+      id: "p1",
+      type: "project" as const,
+      name: "P",
+      email: null,
+      description: null,
+      block_endpoints: true,
+      is_active: true,
+      max_keys: 5,
+      created_at: "",
+      updated_at: null,
+      rate_limit_rpm: 600,
+      rate_limit_tpm: null,
+    };
+    const form = projectToForm(owner);
+    expect(form.rateLimitRpm).toBe("600");
+    expect(form.rateLimitTpm).toBe("");
+  });
+
+  it("shows what a key is held to, marking anything inherited", () => {
+    const owner = { rate_limit_rpm: 600, rate_limit_tpm: 100000, max_concurrency: null };
+    expect(
+      keyLimitSummary({ rate_limit_rpm: 60, rate_limit_tpm: null, max_concurrency: null }, owner),
+    ).toEqual({ parts: ["60 rpm", "100000 tpm"], inherited: true });
+    expect(
+      keyLimitSummary({ rate_limit_rpm: 60, rate_limit_tpm: 0, max_concurrency: 3 }, owner),
+    ).toEqual({ parts: ["60 rpm", "0 tpm", "3 in flight"], inherited: false });
+    expect(
+      keyLimitSummary({ rate_limit_rpm: null, rate_limit_tpm: null, max_concurrency: null }, {}),
+    ).toBeNull();
   });
 });

@@ -543,10 +543,12 @@ class TestModelFields:
         assert key_create.max_concurrency == 5
 
     def test_api_key_create_defaults_none(self):
+        # Every dimension defaults to None, which means "inherit": the project's
+        # limit, else the gateway default (DEFAULT_RATE_LIMIT_RPM, 60 by default).
         from llm_gateway.models import APIKeyCreate
 
         key_create = APIKeyCreate(owner="user123")
-        assert key_create.rate_limit_rpm == 60
+        assert key_create.rate_limit_rpm is None
         assert key_create.rate_limit_tpm is None
         assert key_create.max_concurrency is None
 

@@ -1,4 +1,4 @@
-import type { ModelServer, TranslationMode } from "./api";
+import type { ModelOptionsRaw, ModelServer, TranslationMode } from "./api";
 
 export interface ServerTypeOption {
   value: string;
@@ -247,6 +247,21 @@ export function parseEndpoints(text: string): string[] {
   return list.length ? list : ["*"];
 }
 
+/** One model's options as the form edits them (strings while typing). */
+export interface ModelOptionsForm {
+  textOnly: boolean;
+  maxContext: string;
+  contextFallback: string;
+}
+
+export const EMPTY_MODEL_OPTIONS: ModelOptionsForm = {
+  textOnly: false,
+  maxContext: "",
+  contextFallback: "",
+};
+
+export const MAX_CONTEXT_RANGE = { min: 256, max: 10_000_000 } as const;
+
 export interface ServerFormValues {
   name: string;
   backendType: string;
@@ -264,11 +279,60 @@ export interface ServerFormValues {
   /** Secrets typed in this session only; blank means "keep the stored value". */
   providerSecrets: Record<string, string>;
   deployments: DeploymentRow[];
+  /** Per-model options keyed by model name (2.7.2). */
+  modelOptions: Record<string, ModelOptionsForm>;
 }
 
 export type ServerFormErrors = Partial<Record<keyof ServerFormValues, string>> & {
   fields?: Record<string, string>;
 };
+
+/** Option values as the gateway stores them: empty entries dropped, numbers parsed. */
+export function toModelOptionsPayload(
+  opts: Record<string, ModelOptionsForm>,
+): Record<string, ModelOptionsRaw> {
+  const out: Record<string, ModelOptionsRaw> = {};
+  for (const [name, o] of Object.entries(opts)) {
+    const entry: ModelOptionsRaw = {};
+    if (o.textOnly) entry.text_only = true;
+    const ctx = o.maxContext.trim();
+    if (ctx) entry.max_context = Number(ctx);
+    const fallback = o.contextFallback.trim();
+    if (fallback) entry.context_fallback = fallback;
+    if (Object.keys(entry).length) out[name] = entry;
+  }
+  return out;
+}
+
+/** Stored options into form state; every stored model keeps its entry, even if not listed. */
+export function formModelOptions(
+  raw: Record<string, ModelOptionsRaw> | null | undefined,
+): Record<string, ModelOptionsForm> {
+  const out: Record<string, ModelOptionsForm> = {};
+  for (const [name, o] of Object.entries(raw ?? {})) {
+    out[name] = {
+      textOnly: o?.text_only === true,
+      maxContext: o?.max_context != null ? String(o.max_context) : "",
+      contextFallback: o?.context_fallback ?? "",
+    };
+  }
+  return out;
+}
+
+/** Same rules the gateway enforces; the first problem found is returned, or null. */
+export function modelOptionsError(opts: Record<string, ModelOptionsForm>): string | null {
+  const { min, max } = MAX_CONTEXT_RANGE;
+  for (const [name, o] of Object.entries(opts)) {
+    const ctx = o.maxContext.trim();
+    if (ctx) {
+      const n = Number(ctx);
+      if (!Number.isInteger(n) || n < min || n > max)
+        return `Max context for ${name} must be a whole number from ${min} to ${max.toLocaleString("en-US")}.`;
+    }
+    if (o.contextFallback.trim() === name) return `${name} cannot fall back to itself.`;
+  }
+  return null;
+}
 
 export function validateServerForm(
   v: ServerFormValues,
@@ -279,6 +343,8 @@ export function validateServerForm(
   if (mode === "create" && !v.name.trim()) errors.name = "Enter a name for this server.";
   if (mode === "create" && v.name.trim().length > 128)
     errors.name = "Keep the name under 128 characters.";
+  const optionsError = modelOptionsError(v.modelOptions);
+  if (optionsError) errors.modelOptions = optionsError;
   if (spec) {
     const fields: Record<string, string> = {};
     for (const f of visibleProviderFields(spec, v.authStyle || spec.auth_style, v.providerConfig)) {
@@ -308,6 +374,8 @@ export function toCreatePayload(v: ServerFormValues, spec?: ProviderSpec) {
   if (v.metricsUrl.trim()) body.metrics_url = v.metricsUrl.trim();
   if (v.dashboardUrl.trim()) body.dashboard_url = v.dashboardUrl.trim();
   if (v.apiKey.trim()) body.api_key = v.apiKey.trim();
+  const modelOptions = toModelOptionsPayload(v.modelOptions);
+  if (Object.keys(modelOptions).length) body.model_options = modelOptions;
   if (v.providerId) {
     const { config, secrets } = providerPayload(v, spec);
     body.provider_id = v.providerId;
@@ -332,6 +400,8 @@ export function toUpdatePayload(v: ServerFormValues, spec?: ProviderSpec) {
     metrics_url: v.metricsUrl.trim() || null,
     dashboard_url: v.dashboardUrl.trim() || null,
     allowed_endpoints: parseEndpoints(v.allowedEndpoints),
+    // Sent whole so that removing a model's last option clears it on the server.
+    model_options: toModelOptionsPayload(v.modelOptions),
   };
   if (v.apiKey.trim()) body.api_key = v.apiKey.trim();
   if (v.providerId) {
@@ -365,6 +435,7 @@ export function formFromServer(s: ModelServer & ServerProviderFields): ServerFor
     translationMode: s.translation_mode,
     normalizeThinking: s.normalize_thinking,
     allowedEndpoints: s.allowed_endpoints.join("\n"),
+    modelOptions: formModelOptions(s.model_options),
   };
 }
 
@@ -383,6 +454,7 @@ export const EMPTY_FORM: ServerFormValues = {
   providerConfig: {},
   providerSecrets: {},
   deployments: [],
+  modelOptions: {},
 };
 
 /** Names of the secrets stored for a server (values are always masked). */

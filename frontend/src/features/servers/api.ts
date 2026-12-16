@@ -21,8 +21,17 @@ export interface ModelServer {
   gpu_indices: number[] | null;
   metrics_url: string | null;
   dashboard_url: string | null;
+  /** Per-model options keyed by model name (2.7.2). */
+  model_options?: Record<string, ModelOptionsRaw> | null;
   created_at: string;
   updated_at: string | null;
+}
+
+/** Wire shape of one model's options (see backends router `_clean_model_options`). */
+export interface ModelOptionsRaw {
+  text_only?: boolean;
+  max_context?: number;
+  context_fallback?: string;
 }
 
 export type TranslationMode = "none" | "anthropic_to_openai" | "openai_to_anthropic";

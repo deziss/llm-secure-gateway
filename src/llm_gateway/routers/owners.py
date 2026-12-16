@@ -3,7 +3,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.routing import APIRoute
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from ..models import APIKey, APIKeyCreate, Owner, OwnerResponse, ProviderKey, OwnerType, OwnerPermission, LLMBackend
@@ -107,9 +107,11 @@ async def list_api_keys(
 
 class APIKeyUpdate(BaseModel):
     monthly_budget_usd: Optional[float] = None
-    rate_limit_rpm: Optional[int] = None
-    rate_limit_tpm: Optional[int] = None
-    max_concurrency: Optional[int] = None
+    # None clears the key's own limit so it inherits the project's, then the
+    # gateway default; 0 makes the key unlimited for that dimension.
+    rate_limit_rpm: Optional[int] = Field(default=None, ge=0)
+    rate_limit_tpm: Optional[int] = Field(default=None, ge=0)
+    max_concurrency: Optional[int] = Field(default=None, ge=0)
 
 
 @router.patch("/keys/{prefix}", response_model=APIKey)
@@ -263,8 +265,10 @@ class ProviderKeyRequest(BaseModel):
     provider: str
     key: str
 
+_OWNER_LIMIT_FIELDS = frozenset({"rate_limit_rpm", "rate_limit_tpm", "max_concurrency"})
+
 # Quota/guard-rail fields a project owner may not change on their own project.
-_ADMIN_ONLY_OWNER_FIELDS = frozenset({"max_keys", "monthly_budget_usd", "block_endpoints", "is_active"})
+_ADMIN_ONLY_OWNER_FIELDS = frozenset({"max_keys", "monthly_budget_usd", "block_endpoints", "is_active"}) | _OWNER_LIMIT_FIELDS
 
 
 class OwnerUpdate(BaseModel):
@@ -276,6 +280,11 @@ class OwnerUpdate(BaseModel):
     description: Optional[str] = None
     max_keys: Optional[int] = None
     monthly_budget_usd: Optional[float] = None
+    # Project-wide limits. None clears the limit (inherit the gateway default);
+    # 0 makes the project unlimited for that dimension.
+    rate_limit_rpm: Optional[int] = Field(default=None, ge=0)
+    rate_limit_tpm: Optional[int] = Field(default=None, ge=0)
+    max_concurrency: Optional[int] = Field(default=None, ge=0)
 
 @router.post("/owners", response_model=Owner, dependencies=_projects_gate)
 async def create_owner(
@@ -305,6 +314,11 @@ async def create_owner(
             is_active=owner.is_active,
             block_endpoints=owner.block_endpoints,
             monthly_budget_usd=owner.monthly_budget_usd,
+            # Limits are guard-rails an admin sets, so a self-service project keeps
+            # the gateway defaults at creation and inherits from there.
+            rate_limit_rpm=owner.rate_limit_rpm if is_admin_or_manager(user) else None,
+            rate_limit_tpm=owner.rate_limit_tpm if is_admin_or_manager(user) else None,
+            max_concurrency=owner.max_concurrency if is_admin_or_manager(user) else None,
         )
         await session.commit()
         await session.refresh(new_owner)
@@ -359,6 +373,9 @@ async def update_owner(
         raise HTTPException(status_code=404, detail="Owner not found")
     await session.commit()
     await session.refresh(owner)
+    if set(updates) & _OWNER_LIMIT_FIELDS:
+        from ..services.limits_service import invalidate_owner
+        invalidate_owner(owner_id)
     return owner
 
 @router.post("/owners/{owner_id}/keys", response_model=ProviderKey)

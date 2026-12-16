@@ -62,12 +62,15 @@ pytest tests/ -v --tb=short \
 | | `TestApplyRateLimit` | Allow within limit, 429 on exhaustion, no-user path |
 | | `TestCheckOwnerPermissions` | Wildcard perms, no-perm-row 403, model-restricted 403, endpoint-blocked by backend, empty whitelist 403, specific model allow |
 | `test_rate_limit.py` | `TestRateLimiter` | Allow within limit, block when exceeded, unlimited (rpm=0), token replenishment, per-user buckets, stale-bucket cleanup, singleton |
+| `test_project_rate_limits.py` | `TestResolution`, `TestEnforcement`, `TestRefund`, `TestReleaseDecorator` | Key → project → default resolution (blank inherits, 0 unlimited), shared project counters, slot release on refusal and on streamed/plain responses |
+| `test_rate_limit_admin_api.py` | project & key limits, settings | PATCH project limits (admin-only 403, null clears, cache bust), key inherit/clear, `DEFAULT_RATE_LIMIT_*` validation |
+| `test_owner_rate_limit_migration.py` | migration 031 | owner limit columns up/down/up on SQLite, data preserved across a downgrade |
 | `test_services.py` | `TestConfigService` | Backend register/get mock flows |
 | | `TestAuthService` | SHA-256 hash consistency and uniqueness |
 | | `TestOwnerService` | Fernet encrypt/decrypt roundtrip, key generation |
 | `test_tracking.py` | `TestIPTracking` | Initially empty, recent IPs returned, old IPs filtered (>5 min), `last_seen_seconds_ago` accuracy, middleware dispatch records IP, middleware cleanup of stale IPs |
 
-**Current count: 57 unit tests, all passing.**
+**Current count: 2573 unit tests passing (one skipped), collected with the command above.**
 
 ### Integration / Smoke Tests (require running gateway + database)
 

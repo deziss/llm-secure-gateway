@@ -1,11 +1,11 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-2.7.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-2.9.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg?logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/tests-1411%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-2573%20passing-brightgreen.svg)](tests/)
 [![CI](https://github.com/deziss/llm-secure-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/deziss/llm-secure-gateway/actions/workflows/ci.yml)
 [![Docker Publish](https://github.com/deziss/llm-secure-gateway/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/deziss/llm-secure-gateway/actions/workflows/docker-publish.yml)
 
@@ -75,7 +75,7 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 - **Native Ollama Protocol**: Full `/api/chat`, `/api/generate`, `/api/tags`, and `/api/version` compatibility for drop-in use with OpenWebUI and the Ollama CLI.
 
 ### 🛡️ Enterprise Security & Multi-Tenancy
-- **Multi-Dimensional Rate Limiting**: Enforces Concurrency Semaphores (`max_concurrency`), Tokens-Per-Minute (`rate_limit_tpm`), and Requests-Per-Minute (`rate_limit_rpm`) with atomic Redis storage and in-process fallback.
+- **Multi-Dimensional Rate Limiting**: Enforces Concurrency Semaphores (`max_concurrency`), Tokens-Per-Minute (`rate_limit_tpm`) and Requests-Per-Minute (`rate_limit_rpm`) per API key **and per project** (a project's counters are shared by all its keys), falling back to gateway defaults (`DEFAULT_RATE_LIMIT_*`), with atomic Redis storage and in-process fallback.
 - **Scoped Virtual API Keys**: Generate per-tenant keys restricted by model whitelist, route whitelist, CIDR IP filters, rate limits, and expiration dates.
 - **One-Click Client Setup Snippets**: Instant, interactive copy-paste setup configs in the Admin UI for Claude Code CLI, Cursor, Continue.dev, Python SDKs (OpenAI & Anthropic), and cURL.
 - **Zero-Trust Identity**: SPIFFE / mTLS identity extraction and validation support for service-to-service deployments.
@@ -199,11 +199,14 @@ The gateway container compiles and initializes Alembic database migrations autom
 
 ### 3. Service Access Points
 
+The admin UI runs as its own container (`frontend`: the React build on nginx). It serves the UI pages and bundles on port 6130 and passes every other path (API, `/v1`, `/mcp`, `/auth`, ...) to the gateway, so one URL still serves both. Set `SERVE_UI=true` on the gateway to have it serve the UI itself without the frontend container.
+
 | Service / Interface | URL | Description |
 | :--- | :--- | :--- |
-| **Admin UI** | `http://localhost:6130/app/` | Fleet board, servers, projects & keys, spend, observability, settings |
-| **Sign in** | `http://localhost:6130/app/login` | Login page for administrators & tenants |
-| **Interactive Playgrounds** | `http://localhost:6130/app/playground` | API tester, chat, compare and embedding playgrounds |
+| **Admin UI** | `http://localhost:6130/` | Fleet board, servers, projects & keys, spend, observability, settings (served by the `frontend` container) |
+| **Sign in** | `http://localhost:6130/login` | Login page for administrators & tenants |
+| **Interactive Playgrounds** | `http://localhost:6130/playground` | API tester, chat, compare and embedding playgrounds |
+| **Gateway API (direct)** | `http://localhost:6131` | The gateway without the UI container in front (dev compose; debugging) |
 | **REST API Documentation** | `http://localhost:6130/docs` | Interactive OpenAPI / Swagger interface |
 | **Phoenix Observability** | `http://localhost:6006` | Arize Phoenix tracing UI (if enabled) |
 | **Prometheus Metrics** | `http://localhost:6130/metrics` | Prometheus metrics scrape target |
@@ -275,6 +278,7 @@ curl -X POST http://localhost:6130/v1/chat/completions \
 | `DEFAULT_ADMIN_EMAIL` | **Yes** | — | Initial administrator account email |
 | `DEFAULT_ADMIN_PASSWORD` | **Yes** | — | Initial administrator account password |
 | `GATEWAY_SECRET_KEY` | No | — | Fernet key used to encrypt model-server API keys at rest. Falls back to `ENCRYPTION_KEY` / `SECRET_KEY` / `AUTH_SECRET`. Set once and back it up — see [UPGRADE.md](UPGRADE.md) |
+| `DEFAULT_RATE_LIMIT_RPM` | No | `60` | Requests/minute a key or project gets when its own limit is blank. Admin-editable (Settings › Access); see `DEFAULT_RATE_LIMIT_TPM`, `DEFAULT_MAX_CONCURRENCY` (both `0` = unlimited) |
 
 ### Performance & Scaling Options
 

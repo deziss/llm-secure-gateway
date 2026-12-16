@@ -1,5 +1,41 @@
 # Upgrade Guide
 
+## Upgrading to 2.9.0: rate limits per project and per key
+
+Run migrations (`python scripts/migrate.py`, or let the container do it on start): `031_owner_rate_limits`, additive with downgrade support. Nothing else changes for existing data.
+
+- **Nothing tightens on upgrade.** Every existing key keeps the limit stored in its row (60 rpm included), and every project starts with blank limits, which mean "use the gateway default". Requests behave exactly as before until you set something.
+- **The gateway default is now a setting.** Settings › Access › Gateway rate-limit defaults, or `DEFAULT_RATE_LIMIT_RPM` / `DEFAULT_RATE_LIMIT_TPM` / `DEFAULT_MAX_CONCURRENCY` (env also works). Raising RPM above 60 lifts every key that has no explicit limit of its own — existing keys that carry `60` in the database are not affected; clear their limit (Admin › project › keys › limits) to let them inherit.
+- **Project limits are shared.** They count all of a project's traffic at once, so set them from what the project needs in total, not per key. With two or more replicas set `REDIS_URL`, or each replica enforces the cap on its own.
+- **Downgrade is safe for data**: dropping those three columns leaves projects and keys otherwise intact; a pre-upgrade gateway ignores them.
+- **`/direct/*` and `/provider/*` now release concurrency slots** when the response ends. If you had `max_concurrency` set on a key served through those routes, you may have seen requests refused for no reason; that stops.
+
+## Upgrading to 2.8.1: live charts on more than one replica
+
+Nothing new to install; the live (1s) views are fixed on both sides.
+
+- **Frontend:** pull the `frontend` image (or rebuild it) and restart the service. Live charts now keep the seconds they already drew, so a poll that comes back lighter — typically the other gateway replica's empty window — cannot blank them any more. No Redis needed.
+- **Gateway (optional, recommended with 2+ replicas):** the server-side merge added in 2.8.0 is only active with `REDIS_URL` set. In `docker-compose.prod.yml` that means `REDIS_URL=redis://redis:6379/0` and running docker compose with `--profile redis`. Check it works by opening a 1s view and running `redis-cli keys 'obs:h1s:*'`: keys appear while a view is open and disappear a few seconds after you close it.
+- **Favicon:** the page requests `/favicon.png` now. If you proxy the UI yourself, serve that path (the included nginx configs do).
+
+## Upgrading to 2.8.0: separate frontend container
+
+- **Compose users:** pull or build the new `frontend` service (`docker compose -f docker-compose.prod.yml up -d --build`). Replace your `nginx.conf` with the new one (it adds the `frontend` upstream and UI locations) if you run your own copy. The gateways now run with `SERVE_UI=false`.
+- **Dev compose:** the UI stays on `http://localhost:6130`; the gateway's direct port moves from 6130 to 6131.
+- **Single container / your own proxy:** nothing changes. `SERVE_UI` defaults to `true`, so the gateway keeps serving the UI. To split it, run `ghcr.io/deziss/llm-secure-gateway-frontend` with `GATEWAY_UPSTREAM=<gateway host:port>` in front of the gateway and set `SERVE_UI=false`.
+- **Live charts:** the gateway image now sets `UVICORN_TIMEOUT_KEEP_ALIVE=75`. If your own proxy keeps upstream keepalives longer than 75 s, lower it below that.
+
+## Upgrading to v2.7.2: per-model options, KV and queue gaps
+
+Gateway and frontend are `2.7.2`. Run migrations (`python scripts/migrate.py`, or let the container do it on start): `030_model_options_scrape_counts`, additive with downgrade support. It adds `model_server.model_options` and three sample counters to each telemetry rollup table. Restart every replica.
+
+- **Existing history is kept.** Rollup rows written before the upgrade have zero sample counts. Their gauge averages are computed as before, so the old numbers do not change.
+- **KV and queue panels change for engines that never report them.** Those panels now show a note and a gap instead of a flat 0%. This is the intended correction, not a regression.
+- **Per-model options are empty until you set them.** Nothing changes in routing until a model has a `text_only`, `max_context` or `context_fallback` value.
+- **Context-length 400s change shape.** An upstream "maximum context length" error is now answered with the gateway's own 400 (`code: context_length_exceeded`, upstream text appended), after trying `context_fallback` and, if enabled, `CONTEXT_TRIM_ENABLED` / digest. Clients that parsed vLLM's wording should read the `code` instead.
+- **Streaming replies may carry SSE comment lines** (`: gateway-keepalive`) while the empty-reply check waits. SSE clients ignore comments; set `EMPTY_REPLY_RETRY=false` to turn the check off entirely.
+- **Agent-step errors now read `<class>: <upstream message>`** (sanitised, at every capture level), and routing-choice logs moved to DEBUG.
+
 ## Upgrading to v2.7.0: MCP gateway, SSO, prefix-aware routing, provider catalog
 
 Gateway, frontend and `llm-gpu-agent` are `2.7.0`. Run migrations (`python scripts/migrate.py`, or let the container do it on start): `027_sso`, `028_mcp_gateway`, `029_provider_catalog`, all additive with downgrade support. Restart every replica.

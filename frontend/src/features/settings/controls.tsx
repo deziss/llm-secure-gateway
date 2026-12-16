@@ -26,6 +26,7 @@ export function SettingSwitch({
   description,
   disabled,
   success,
+  defaultOn = false,
 }: {
   settingKey: string;
   values: SettingValues;
@@ -33,11 +34,14 @@ export function SettingSwitch({
   description?: string;
   disabled?: boolean;
   success?: string;
+  /** Value shown when the setting was never saved (the server's own default). */
+  defaultOn?: boolean;
 }) {
   const save = useSaveSetting(success);
+  const stored = values.get(settingKey);
   return (
     <Switch
-      checked={parseBool(values.get(settingKey))}
+      checked={stored === undefined || stored === "" ? defaultOn : parseBool(stored)}
       disabled={disabled || save.isPending}
       label={label}
       description={description}

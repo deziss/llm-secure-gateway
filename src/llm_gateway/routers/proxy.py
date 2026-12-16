@@ -17,6 +17,7 @@ from ..proxy_helpers import (
     get_owner_id_from_request,
     apply_rate_limit,
     release_rate_limit_concurrency,
+    record_request_tokens,
     check_owner_permissions,
     build_backend_auth_headers,
     get_target_backend,
@@ -27,8 +28,8 @@ from ..proxy_helpers import (
     clean_target_url,
     serialize_json_body,
 )
-from ..rate_limit import get_rate_limiter
 from ..services.url_ledger import record_routed_url
+from ..services.error_sanitizer import format_step_error, log_upstream_error, upstream_http_exception
 import time
 import json
 import logging
@@ -221,6 +222,39 @@ async def anthropic_messages_endpoint(
     is_stream = bool(body.get("stream", False))
     from ..proxy_helpers import _get_client, build_backend_auth_headers, _get_all_urls
 
+    # Context window (services/context_window), before the body is translated for the
+    # chosen backend: fall back to a larger model, trim, or answer with a clear 400.
+    # Digest is chat-only, so it is not offered on this route.
+    _ctx_report: dict = {}
+    if isinstance(body, dict) and "messages" in body:
+        from ..services.context_recovery_dispatch import preflight_context, record_context_reject
+        ctx = await preflight_context(
+            request=request, body=body, path="/v1/messages", model=model, backend=backend,
+            headers={}, session=session, owner_id=owner_id, config_service=config_service,
+            provider_id=provider or "", anthropic=True, allow_digest=False,
+        )
+        if ctx.reject is not None:
+            record_context_reject(backend, model, "/v1/messages", owner_id)
+            await release_rate_limit_concurrency(request)
+            return ctx.reject
+        if ctx.action != "none":
+            backend, model, body = ctx.backend, ctx.model, ctx.body
+            _ctx_report = dict(ctx.report)
+            is_native_anthropic = (
+                str(getattr(backend.backend_type, "value", backend.backend_type)).lower() == "anthropic"
+            )
+
+    # Tool-call loop circuit breaker (services/loop_guard): warn the model, then stop
+    # the run with a final answer instead of another identical round trip.
+    from ..services import loop_guard
+    body, _loop, _loop_stop = await loop_guard.guard(
+        body, request=request, session=session, config_service=config_service,
+        model=model or "unknown", owner_id=owner_id, anthropic=True)
+    if _loop_stop is not None:
+        await release_rate_limit_concurrency(request)
+        return _loop_stop
+    _ctx_report.update(_loop.headers)
+
     headers = await build_backend_auth_headers(request, backend, session, owner_id, backend.name)
     headers["Content-Type"] = "application/json"
 
@@ -345,13 +379,7 @@ async def anthropic_messages_endpoint(
         async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes] = None, cancelled: bool = False):
             await release_rate_limit_concurrency(request)
             total_tokens = in_tokens + out_tokens
-            if total_tokens > 0 and hasattr(request.state, "user"):
-                user_key = getattr(request.state.user, "key_hash", None)
-                if user_key:
-                    try:
-                        await get_rate_limiter().record_tokens_async(user_key, total_tokens)
-                    except Exception as e:
-                        logger.warning("Failed to record tokens for TPM: %s", e)
+            await record_request_tokens(request, total_tokens)
 
             if str(enable_spend).lower() == "true":
                 try:
@@ -403,10 +431,19 @@ async def anthropic_messages_endpoint(
                             if raw_resp.status_code >= 400:
                                 err_text = await raw_resp.aread()
                                 await raw_resp.aclose()
-                                raise HTTPException(status_code=raw_resp.status_code,
-                                                    detail=err_text.decode("utf-8", errors="ignore"))
+                                raise upstream_http_exception(raw_resp.status_code, err_text)
                         else:
-                            raise HTTPException(status_code=raw_resp.status_code, detail=err_str)
+                            from ..services.context_recovery_dispatch import upstream_context_reject
+                            _ctx_reject = await upstream_context_reject(
+                                backend=backend, model=model, body=body, status=raw_resp.status_code,
+                                text=err_str, anthropic=True)
+                            if _ctx_reject is not None:
+                                record_context_reject(backend, model, "/v1/messages", owner_id)
+                                track_done(tracker, success=False, status_code=400, error_type="bad_request")
+                                span.end()
+                                await release_rate_limit_concurrency(request)
+                                return _ctx_reject
+                            raise upstream_http_exception(raw_resp.status_code, err_text)
 
                     translation_mode = "none" if is_native_anthropic else "anthropic_to_openai"
                     async def _finish_anthropic(trk, req):
@@ -436,7 +473,7 @@ async def anthropic_messages_endpoint(
                                **(await output_pii_kwargs(session, model=model or "unknown", owner_id=owner_id))},
                         ),
                         status_code=raw_resp.status_code,
-                        headers=passthrough_response_headers(raw_resp.headers),
+                        headers={**passthrough_response_headers(raw_resp.headers), **_ctx_report},
                         media_type="text/event-stream",
                         background=BackgroundTask(_finish_anthropic, tracker, request),
                     )
@@ -457,7 +494,17 @@ async def anthropic_messages_endpoint(
                             headers=headers,
                         )
                     if resp.status_code >= 400:
-                        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+                        from ..services.context_recovery_dispatch import upstream_context_reject
+                        _ctx_reject = await upstream_context_reject(
+                            backend=backend, model=model, body=body, status=resp.status_code,
+                            text=resp.text, anthropic=True)
+                        if _ctx_reject is not None:
+                            record_context_reject(backend, model, "/v1/messages", owner_id)
+                            track_done(tracker, success=False, status_code=400, error_type="bad_request")
+                            span.end()
+                            await release_rate_limit_concurrency(request)
+                            return _ctx_reject
+                        raise upstream_http_exception(resp.status_code, resp.text)
 
                     resp_json = None
                     try:
@@ -548,7 +595,8 @@ async def anthropic_messages_endpoint(
                     await on_stream_complete(usage.prompt_tokens, usage.completion_tokens, chunks=[resp.content], cancelled=False)
                     await release_rate_limit_concurrency(request)
 
-                    return JSONResponse(content=response_content, status_code=status_code)
+                    return JSONResponse(content=response_content, status_code=status_code,
+                                        headers=_ctx_report or None)
 
             except HTTPException:
                 raise
@@ -562,7 +610,10 @@ async def anthropic_messages_endpoint(
         await release_rate_limit_concurrency(request)
         duration = time.time() - start_time if 'start_time' in locals() else 0.0
         if tracker is not None and not tracker.finished:
-            track_done(tracker, success=False, status_code=exc.status_code, error_type="upstream_failure" if exc.status_code >= 500 else "bad_request")
+            _up_msg = getattr(exc, "upstream_message", None)
+            log_upstream_error(backend.name, model, exc.status_code, _up_msg)
+            track_done(tracker, success=False, status_code=exc.status_code,
+                       error_type=format_step_error("upstream_failure" if exc.status_code >= 500 else "bad_request", _up_msg))
             record_request_metrics(
                 backend_url=backend.base_url,
                 model=model or "unknown",
@@ -882,6 +933,38 @@ async def _proxy_request_core(
             # computed from.
             body_compressed = True
 
+    # 1e. Context window (services/context_window): when the prompt cannot fit the
+    # model's window, fall back to a larger model, trim, digest, or reject clearly.
+    if isinstance(body, dict) and "messages" in body:
+        from ..services.context_recovery_dispatch import preflight_context, record_context_reject
+        ctx = await preflight_context(
+            request=request, body=body, path=path, model=model, backend=backend,
+            headers=headers, session=session, owner_id=owner_id,
+            config_service=config_service, provider_id=provider_id,
+        )
+        if ctx.reject is not None:
+            record_context_reject(backend, model, path, owner_id)
+            await release_rate_limit_concurrency(request)
+            return ctx.reject
+        if ctx.action != "none":
+            backend, model, headers, body = ctx.backend, ctx.model, ctx.headers, ctx.body
+            body_compressed = True  # the answer no longer matches the cache key
+            recovery_headers.update(ctx.report)
+
+    # 1f. Tool-call loop circuit breaker (services/loop_guard): an agent repeating one
+    # tool call gets a warning note, then a final answer instead of another round trip.
+    if isinstance(body, dict) and "chat/completions" in path:
+        from ..services import loop_guard
+        body, _loop, _loop_stop = await loop_guard.guard(
+            body, request=request, session=session, config_service=config_service,
+            model=model or "unknown", owner_id=owner_id)
+        if _loop_stop is not None:
+            await release_rate_limit_concurrency(request)
+            return _loop_stop
+        if _loop.tripped:
+            body_compressed = True  # the warned prompt must not fill the cache
+            recovery_headers.update(_loop.headers)
+
     # Text-only model already seen rejecting images: drop them before sending.
     from ..services import multimodal_recovery
     _image_ctx = {"request": request, "session": session, "config_service": config_service,
@@ -1022,18 +1105,29 @@ async def _proxy_request_core(
                         _replayed = True
                         span.set_attribute("request.images_removed", True)
             if r.status_code >= 400 and isinstance(body, dict) and "messages" in body:
-                from ..services.context_recovery_dispatch import retry_with_compressed_body
-                retry = await retry_with_compressed_body(
+                # Upstream said "prompt too long": fallback -> trim -> digest, once; else a
+                # clear context_length_exceeded 400 (services/context_recovery_dispatch).
+                from ..services.context_recovery_dispatch import (
+                    postflight_context, record_context_reject)
+                ctx = await postflight_context(
                     client=client, r=r, used_url=used_url, body=body, path=path, model=model,
                     backend=backend, headers=headers, session=session, owner_id=owner_id,
-                    request=request, config_service=config_service,
+                    request=request, config_service=config_service, provider_id=provider_id,
                 )
-                if retry is not None:
-                    r, used_url, client = retry.response, retry.used_url, retry.client
-                    recovery_headers.update(retry.headers)
-                    if retry.recovered:
-                        body_compressed = True
-                        span.set_attribute("context.recovery", "upstream_retry")
+                r, used_url, client = ctx.response, ctx.used_url, ctx.client
+                if ctx.reject is not None:
+                    span.set_attribute("context.recovery", "rejected")
+                    record_context_reject(backend, model, path, owner_id)
+                    track_done(tracker, success=False, status_code=400, error_type="bad_request")
+                    span.set_status(trace.Status(trace.StatusCode.ERROR, "context_length_exceeded"))
+                    span.end()
+                    await release_rate_limit_concurrency(request)
+                    return ctx.reject
+                if ctx.action != "none":
+                    backend, model, headers, body = ctx.backend, ctx.model, ctx.headers, ctx.body
+                    recovery_headers.update(ctx.report)
+                    body_compressed = True
+                    span.set_attribute("context.recovery", ctx.action)
             if r.status_code == 200 and not _replayed and not body_compressed and _tts_plan is None:
                 # 200 with no text and no tool calls: replay once (services/empty_reply_recovery).
                 from ..services import empty_reply_recovery
@@ -1067,13 +1161,7 @@ async def _proxy_request_core(
             async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes], cancelled: bool = False):
                 await release_rate_limit_concurrency(request)
                 total_tokens = in_tokens + out_tokens
-                if total_tokens > 0 and hasattr(request.state, "user"):
-                    user_key = getattr(request.state.user, "key_hash", None)
-                    if user_key:
-                        try:
-                            await get_rate_limiter().record_tokens_async(user_key, total_tokens)
-                        except Exception as e:
-                            logger.warning("Failed to record tokens for TPM: %s", e)
+                await record_request_tokens(request, total_tokens)
 
                 if str(enable_spend).lower() == "true":
                     try:

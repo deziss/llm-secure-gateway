@@ -61,6 +61,7 @@ class _Reply:
     status: int
     headers: httpx.Headers
     messages: list[dict]
+    text: str = ""  # start of a non-JSON-RPC body (error pages), for error messages
 
     def response_for(self, msg_id: Any) -> Optional[dict]:
         for m in self.messages:
@@ -95,6 +96,25 @@ def _parse_sse(body: bytes) -> list[dict]:
         if raw.startswith("data:"):
             data_lines.append(raw[5:].lstrip(" "))
     return out
+
+
+def _no_rpc_error(reply: "_Reply", server) -> "UpstreamError":
+    """An actionable error for a reply that carried no JSON-RPC message."""
+    detail = reply.text or (reply.headers.get("www-authenticate") or "")
+    if reply.status in (401, 403):
+        mode = (getattr(server, "auth_mode", None) or "none").lower()
+        hint = ("Set Upstream auth on this server: a static header such as "
+                "'Authorization: Bearer <token>', client credentials, or OAuth."
+                if mode == "none" else
+                f"The configured upstream auth ({mode}) was rejected; check its token or credentials.")
+        msg = f"Upstream requires authentication (HTTP {reply.status})"
+        if detail:
+            msg += f": {detail}"
+        return UpstreamError(f"{msg}. {hint}", status=reply.status)
+    msg = f"Upstream returned no JSON-RPC response (HTTP {reply.status})"
+    if detail:
+        msg += f": {detail}"
+    return UpstreamError(msg, status=reply.status)
 
 
 def _parse_body(content_type: str, body: bytes) -> list[dict]:
@@ -222,7 +242,9 @@ class McpUpstreamClient:
                     raise UpstreamError(f"Upstream answered a redirect ({resp.status_code}); redirects are not followed",
                                         status=resp.status_code)
                 body = await read_capped(resp, limit)
-                return _Reply(resp.status_code, resp.headers, _parse_body(resp.headers.get("content-type", ""), body))
+                msgs = _parse_body(resp.headers.get("content-type", ""), body)
+                text = "" if msgs else " ".join(body[:600].decode("utf-8", "replace").split())[:300]
+                return _Reply(resp.status_code, resp.headers, msgs, text)
 
         try:
             return await asyncio.wait_for(_go(), timeout=float(server.timeout_s or 30.0) + 1.0)
@@ -319,6 +341,8 @@ class McpUpstreamClient:
             }
             reply = await self._post_authed(server, principal, init, {p.HDR_PROTOCOL_VERSION: p.LATEST_LEGACY})
             resp = reply.response_for(init["id"])
+            if not resp and reply.status in (401, 403):
+                raise _no_rpc_error(reply, server)
             if reply.status >= 400 or not resp or "result" not in resp:
                 raise UpstreamError(f"Upstream initialize failed (HTTP {reply.status})", status=reply.status,
                                     rpc_error=(resp or {}).get("error"))
@@ -350,7 +374,7 @@ class McpUpstreamClient:
                 continue  # session expired upstream: initialize again once
             resp = reply.response_for(msg["id"])
             if resp is None:
-                raise UpstreamError(f"Upstream returned no JSON-RPC response (HTTP {reply.status})", status=reply.status)
+                raise _no_rpc_error(reply, server)
             return resp
         raise UpstreamError("Upstream session could not be re-established")  # pragma: no cover
 
@@ -377,8 +401,7 @@ class McpUpstreamClient:
             )
             if not falls_back:
                 if resp is None:
-                    raise UpstreamError(f"Upstream returned no JSON-RPC response (HTTP {reply.status})",
-                                        status=reply.status)
+                    raise _no_rpc_error(reply, server)
                 self._eras[server.id] = p.ERA_MODERN
                 return resp
             self._eras[server.id] = p.ERA_LEGACY

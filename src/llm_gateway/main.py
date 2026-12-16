@@ -167,9 +167,11 @@ async def lifespan(app: FastAPI):
 
     # Live model-server / GPU poller (observability). Optional: the app boots without it.
     poll_task = None
+    h1s_task = None
     try:
-        from .observability.collect.poller import poller_loop
+        from .observability.collect.poller import history_1s_publisher_loop, poller_loop
         poll_task = asyncio.create_task(poller_loop())
+        h1s_task = asyncio.create_task(history_1s_publisher_loop())
     except ImportError as exc:
         logging.getLogger(__name__).warning("observability poller unavailable: %s", exc)
     # Kubernetes clusters registered for read-only inference-workload tracking.
@@ -224,7 +226,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         fed_task.cancel()
-        for t in (poll_task, k8s_task, integ_task, ret_task, rot_task, pv_task, cache_bus_task):
+        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, cache_bus_task):
             if t is not None:
                 t.cancel()
         await flush_all_buffers()

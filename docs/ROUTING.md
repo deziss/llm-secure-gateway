@@ -115,3 +115,39 @@ Agents then send `x-llm-gateway-session-id` (or the gateway's observability run
 headers). The gateway forwards the header, and the router pins the session to one engine.
 Use `prefix_aware` in the gateway when it routes to the engines directly, and the
 router's session routing when the router owns them.
+
+## Tool-call loop breaker
+
+Coding agents on weaker models sometimes repeat one tool call with the same
+arguments for many minutes. Every repeat is another full model call with a longer
+prompt, and the loop never ends by itself. The gateway sees the whole conversation
+on every request, so it can stop the loop without help from the client.
+
+It runs on `/v1/chat/completions` (all routes) and `/v1/messages`, only when the
+request continues an agent loop, which means the last message is a tool result.
+It looks at the tool calls made since the last human message:
+
+1. Each call is fingerprinted by tool name plus canonical JSON arguments (key
+   order and whitespace do not matter). Its result is fingerprinted by its text.
+2. For the newest call, it counts identical calls among the last
+   `LOOP_GUARD_WINDOW` (20) calls. A repeat that got the same result counts 1. A
+   repeat whose result changed, such as polling a running command, counts ½.
+3. At `LOOP_GUARD_WARN_AT` (3), the gateway appends a short note to the last tool
+   result. The note says the call was already made N times and asks the model to
+   use the result, change approach, or answer. Adding it at the end keeps the
+   prompt prefix, so the server's prefix cache stays valid, and works with chat
+   templates that reject a mid-conversation system message.
+4. At `LOOP_GUARD_BREAK_AT` (6), the gateway does not call the model. It answers
+   with a final assistant message: no tool calls, `finish_reason: stop`
+   (Anthropic: `end_turn`), and SSE when the request streams. The message names
+   the tool and the arguments. The agent ends the step instead of spinning.
+
+The response carries `X-Gateway-Loop-Guard: warned|broken; tool=<name>; repeats=<n>`,
+and the gateway logs the event. On by default. To turn it off, use Settings → Routing →
+System resilience or `LOOP_GUARD_ENABLED=false`. A client can skip it for one request
+with `X-Gateway-Loop-Guard: off`.
+
+The design follows the warn-then-block escalation that agent runtimes use, such as
+OpenRouter's doom-loop detection and OpenClaw's loop detection. The thresholds are
+more forgiving, because the gateway cannot tell an idempotent call from one the
+client retries on purpose.

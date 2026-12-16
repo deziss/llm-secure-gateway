@@ -115,6 +115,47 @@ the original prompt's cache key.
 
 ---
 
+## Context window: fallback, trim, digest, then a clear error
+
+A different limit from the byte budget above: the model's own context window
+(`prompt + max_tokens`). The gateway knows the window from, in order:
+`model_options[model].max_context` on the model server, the `max_model_len`
+the upstream reports on `GET /v1/models` (vLLM; cached 5 min), or a limit
+parsed from an earlier context-length 400 (cached 30 min). When the window is
+unknown, nothing is pre-empted.
+
+When the prompt does not fit, the strategies run in this order, each at most once:
+
+1. **Fallback.** `model_options[model].context_fallback` (a model or alias) gets
+   the same request, if its window is known to be bigger. Header
+   `X-Gateway-Context: fallback:<model>`.
+2. **Middle trim (opt-in).** `CONTEXT_TRIM_ENABLED=true` (Settings or env), or
+   `X-Gateway-Context-Strategy: trim`. Keeps system/developer messages, the first
+   user turn and the newest turns; drops the oldest middle turns, with assistant
+   tool calls and their results dropped together, and inserts
+   `[gateway: N earlier messages omitted to fit the context window]`. Header
+   `X-Gateway-Context: trimmed:<n>`.
+3. **Digest (opt-in).** The map-reduce above, when `CONTEXT_RECOVERY_ENABLED=true`
+   or `X-Gateway-Context-Strategy: digest`. Header `X-Gateway-Context-Recovery: split`.
+4. **Clear error.** HTTP 400 without waiting on the upstream (pre-flight), or
+   when the upstream's own 400 says the prompt is too long:
+
+   ```json
+   {"error": {"message": "This request's prompt is ~N tokens, which exceeds the context window of M for model 'X'. ...",
+              "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
+   ```
+
+   On `/v1/messages` the shape is `{"type":"error","error":{"type":"invalid_request_error","message":...}}`.
+   The agent should compact its own history and retry.
+
+`X-Gateway-Context-Strategy: none` skips steps 1-3 for that request; step 4 still applies.
+Pre-flight checks use a 3% safety margin because the estimate is chars/4.
+
+Not handled: a request whose `max_tokens` alone exceeds the window is
+rejected, not clamped.
+
+---
+
 ## Configuration
 
 Admin **Settings** controls `CONTEXT_RECOVERY_*` at runtime (SystemSettings win
@@ -132,6 +173,7 @@ docker compose up -d    # NOT docker restart — env changes need a new containe
 | `CONTEXT_RECOVERY_MODEL` | *(empty)* | Helper model for digests. Empty = the model the request already targets. |
 | `CONTEXT_RECOVERY_MAX_CHUNKS` | `12` | Cap on digest calls; oldest context is dropped first when it binds. |
 | `CONTEXT_RECOVERY_SUMMARY_TOKENS` | `512` | `max_tokens` per digest call. |
+| `CONTEXT_TRIM_ENABLED` | `false` | Opt-in middle trim when a prompt does not fit the model's window (see *Context window* above). Settings row wins over env. |
 
 ### Choosing the helper model
 

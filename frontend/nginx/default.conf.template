@@ -1,0 +1,80 @@
+# Admin UI container. UI pages and bundles are served here; everything else
+# (API, /v1, /mcp, /auth, /admin/*, OAuth, health) goes to the gateway.
+# Keep the page list in step with SPA_EXACT_ROUTES / SPA_SUBTREE_PREFIXES in
+# src/llm_gateway/routers/spa.py (tests/test_frontend_service.py checks it).
+
+upstream gateway_backend {
+    server ${GATEWAY_UPSTREAM};
+    keepalive 32;
+    keepalive_timeout 60s;   # below the gateway's 75 s idle timeout
+}
+
+# Behind the compose load balancer the original scheme arrives in the header.
+map $http_x_forwarded_proto $fwd_proto {
+    default $http_x_forwarded_proto;
+    ""      $scheme;
+}
+
+server {
+    listen 80;
+    server_name _;
+    server_tokens off;
+    root /usr/share/nginx/html;
+    client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+
+    location = /frontend-health {
+        access_log off;
+        return 200 "ok";
+    }
+
+    # Content-hashed bundles: cache forever; a missing one is a 404, never HTML.
+    location /assets/ {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    location = /favicon.png {
+        try_files $uri =404;
+    }
+
+    # Client-side routes: the SPA shell for GET/HEAD; any other method is the gateway's.
+    location = / {
+        error_page 418 = @gateway;
+        if ($request_method !~ ^(GET|HEAD)$) { return 418; }
+        try_files /index.html =404;
+        include /etc/nginx/conf.d/spa-headers.inc;
+    }
+    location ~ ^/(login|register|forgot-password|reset-password|servers|projects|spend|reports|aliases|mcp-servers|mcp-clients|connected-apps|data-sources|users|audit|settings|observability|observe|playground|oauth/consent)$ {
+        error_page 418 = @gateway;
+        if ($request_method !~ ^(GET|HEAD)$) { return 418; }
+        try_files /index.html =404;
+        include /etc/nginx/conf.d/spa-headers.inc;
+    }
+    location ~ ^/(observability|observe|playground)/ {
+        error_page 418 = @gateway;
+        if ($request_method !~ ^(GET|HEAD)$) { return 418; }
+        try_files /index.html =404;
+        include /etc/nginx/conf.d/spa-headers.inc;
+    }
+
+    location / {
+        try_files /nonexistent @gateway;
+    }
+
+    location @gateway {
+        proxy_pass http://gateway_backend;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $fwd_proto;
+        # Streaming (SSE, chat completions): no buffering, long reads.
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_connect_timeout 10s;
+    }
+}

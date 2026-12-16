@@ -132,6 +132,9 @@ MAX_REQUEST_HARD_BYTES = _bounded_int("MAX_REQUEST_HARD_BYTES", 32 * 1024 * 1024
 # reverse-proxy-facing middleware can only see the environment, so set this one
 # when nginx must let oversized bodies through for the gateway to compress.
 CONTEXT_RECOVERY_ENABLED = os.getenv("CONTEXT_RECOVERY_ENABLED", "false").lower() == "true"
+# Opt-in lossy middle trim when the upstream rejects a prompt as too long
+# (services/context_window.middle_trim). Settings row CONTEXT_TRIM_ENABLED wins.
+CONTEXT_TRIM_ENABLED = os.getenv("CONTEXT_TRIM_ENABLED", "false").lower() == "true"
 
 # Secret encryption for backend API keys at rest (services/secret_crypto.py).
 # A Fernet key; empty = ephemeral fallback (keys won't survive restart).

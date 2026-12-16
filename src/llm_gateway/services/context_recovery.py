@@ -180,6 +180,9 @@ def upstream_says_oversized(status_code: int, text: str) -> bool:
         return True
     if status_code not in (400, 422):
         return False
+    from .context_window import is_context_length_error  # local: avoids import cycles
+    if is_context_length_error(status_code, text or ""):
+        return True
     low = (text or "").lower()
     needles = (
         "context length", "context_length", "maximum context", "context window",

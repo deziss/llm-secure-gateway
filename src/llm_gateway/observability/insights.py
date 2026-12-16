@@ -538,9 +538,26 @@ _ERROR_CLASSES = [
 ]
 
 
+# Step errors may read "<class>: <upstream message>" (see services/error_sanitizer).
+# The class prefix decides the bucket, so numbers inside a message ("1500 tokens")
+# cannot be mistaken for a 5xx.
+_ERROR_PREFIX_CLASSES = {
+    "upstream_rate_limit": "rate_limit",
+    "upstream_overload": "upstream_5xx",
+    "upstream_failure": "upstream_5xx",
+    "bad_request": "bad_request",
+    "guardrail_blocked": "guardrail",
+    "auth_failure": "auth",
+    "client_disconnect": "cancelled",
+}
+
+
 def classify_error(text: Optional[str]) -> str:
     if not text:
         return "unknown"
+    head = text.partition(":")[0].strip().lower()
+    if head in _ERROR_PREFIX_CLASSES:
+        return _ERROR_PREFIX_CLASSES[head]
     low = text.lower()
     for cls, needles in _ERROR_CLASSES:
         if any(n in low for n in needles):

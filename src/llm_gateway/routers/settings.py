@@ -72,6 +72,13 @@ async def get_settings(
         "CONTEXT_RECOVERY_MODEL": os.getenv("CONTEXT_RECOVERY_MODEL", ""),
         "CONTEXT_RECOVERY_MAX_CHUNKS": os.getenv("CONTEXT_RECOVERY_MAX_CHUNKS", "12"),
         "CONTEXT_RECOVERY_SUMMARY_TOKENS": os.getenv("CONTEXT_RECOVERY_SUMMARY_TOKENS", "512"),
+        # Middle trim when the upstream says the prompt is too long (services/context_window).
+        "CONTEXT_TRIM_ENABLED": os.getenv("CONTEXT_TRIM_ENABLED", "false"),
+        # Gateway-wide rate-limit defaults, used by a key or project whose own
+        # limit is unset (services/limits_service.py). 0 = unlimited.
+        "DEFAULT_RATE_LIMIT_RPM": os.getenv("DEFAULT_RATE_LIMIT_RPM", "60"),
+        "DEFAULT_RATE_LIMIT_TPM": os.getenv("DEFAULT_RATE_LIMIT_TPM", "0"),
+        "DEFAULT_MAX_CONCURRENCY": os.getenv("DEFAULT_MAX_CONCURRENCY", "0"),
     }
     existing_keys = {s.key for s in settings}
     for key, default in _defaults.items():
@@ -84,6 +91,21 @@ ROUTING_STRATEGIES = frozenset({
     "gpu_aware", "gpu-aware", "infra_aware", "infra-aware", "cost_aware", "cost-aware",
     "prefix_aware", "prefix-aware",
 })
+
+
+def _validate_limits_setting(key: str, value: str) -> None:
+    """Global rate-limit defaults: a non-negative integer inside each knob's range."""
+    from ..services.limits_service import GLOBAL_DEFAULTS
+
+    if key not in GLOBAL_DEFAULTS:
+        return
+    _default, lo, hi = GLOBAL_DEFAULTS[key]
+    try:
+        num = int((value or "").strip())
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"{key} must be a whole number of requests, tokens or slots")
+    if not (lo <= num <= hi):
+        raise HTTPException(status_code=422, detail=f"{key} must be between {lo} and {hi} (0 = unlimited)")
 
 
 def _validate_routing_setting(key: str, value: str) -> None:
@@ -128,6 +150,7 @@ async def update_setting(
     if key == "VLLM_CACHE_SALT" and (update.value or "").lower() not in ("true", "false"):
         raise HTTPException(status_code=422, detail="VLLM_CACHE_SALT must be 'true' or 'false'")
     _validate_routing_setting(key, update.value)
+    _validate_limits_setting(key, update.value)
     if key in _BRIDGE_BOOL_KEYS and (update.value or "").lower() not in ("true", "false"):
         raise HTTPException(status_code=422, detail=f"{key} must be 'true' or 'false'")
     result = await session.execute(select(SystemSetting).where(SystemSetting.key == key))

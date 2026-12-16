@@ -53,6 +53,8 @@ services:
         condition: service_healthy
       gateway-2:
         condition: service_healthy
+      frontend:
+        condition: service_healthy
     # nginx:alpine ships wget; /nginx-health is served by nginx itself, so this
     # proves the config parsed and the listener is up.
     healthcheck:
@@ -61,6 +63,24 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Admin UI — the React build on nginx (frontend/Dockerfile). The load
+  # balancer above sends UI pages and bundles here and everything else to the
+  # gateways. Prebuilt: ghcr.io/deziss/llm-secure-gateway-frontend:<tag>.
+  # ==========================================================================
+  frontend:
+    image: llm-secure-gateway-frontend:${GATEWAY_TAG:-local}
+    build:
+      context: ./frontend
+    container_name: llm-gateway-frontend
+    environment:
+    # Only used for non-UI paths that reach this container directly.
+    - GATEWAY_UPSTREAM=gateway-1:8000
+    depends_on:
+      gateway-1:
+        condition: service_healthy
     restart: unless-stopped
 
   # ==========================================================================
@@ -126,6 +146,7 @@ services:
     - CONTEXT_RECOVERY_MODEL=${CONTEXT_RECOVERY_MODEL:-}
     - CONTEXT_RECOVERY_MAX_CHUNKS=${CONTEXT_RECOVERY_MAX_CHUNKS:-12}
     - CONTEXT_RECOVERY_SUMMARY_TOKENS=${CONTEXT_RECOVERY_SUMMARY_TOKENS:-512}
+    - CONTEXT_TRIM_ENABLED=${CONTEXT_TRIM_ENABLED:-false}
     - LOG_LEVEL=${LOG_LEVEL:-info}
     # Loop left unset on purpose: uvicorn's default "auto" selects uvloop
     # (installed via uvicorn[standard]). Setting UVICORN_LOOP here would now really
@@ -144,6 +165,9 @@ services:
     - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-20}
     - DB_POOL_RECYCLE=${DB_POOL_RECYCLE:-1800}
     - REDIS_URL=${REDIS_URL:-}
+    # The admin UI is served by the `frontend` service; the gateway serves API only.
+    # Set SERVE_UI=true to have the gateways serve it again (no frontend service needed).
+    - SERVE_UI=${SERVE_UI:-false}
     # Number of gateway replicas in this stack; with >1 and no REDIS_URL the
     # gateway logs a warning that limits are enforced per replica.
     - GATEWAY_REPLICAS=${GATEWAY_REPLICAS:-2}

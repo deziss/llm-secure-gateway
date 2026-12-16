@@ -70,6 +70,8 @@ jobs:
             -e AUTH_SECRET=test-auth-secret-32-chars-long-0123456789 \
             -e DATABASE_URL="sqlite+aiosqlite:///:memory:" \
             -e REDIS_URL="" \
+            -v "$PWD/frontend/nginx:/app/frontend/nginx:ro" \
+            -v "$PWD/nginx.conf:/app/nginx.conf:ro" \
             llm-gateway:test \
             python -m pytest tests/ -v --tb=short
 
@@ -139,6 +141,7 @@ jobs:
           docker run --rm \
             --add-host gateway-1:127.0.0.1 \
             --add-host gateway-2:127.0.0.1 \
+            --add-host frontend:127.0.0.1 \
             -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" \
             --entrypoint nginx \
             nginx:1.29-alpine -t

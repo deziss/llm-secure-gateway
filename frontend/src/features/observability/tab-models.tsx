@@ -9,7 +9,7 @@ import { Badge, EmptyState, Stat } from "@/components/ui/page";
 import { Segmented } from "@/components/ui/segmented";
 import { type BoardRow, modelRows } from "@/features/dashboard/fleet";
 import { parseUtc } from "@/lib/format";
-import { historyQuery } from "./api";
+import { historyQuery, LIVE_WINDOW_S, useLiveSeries } from "./api";
 import { fmtFixed } from "./fmt";
 import { type SortColumn, SortTable } from "./sort-table";
 import type { HistoryModel, LiveModel, ObsPayload } from "./types";
@@ -532,7 +532,14 @@ function ModelDialog({
   const entry: HistoryModel | undefined = hist.data?.models.find(
     (m) => m.model === model && m.server === server,
   );
-  const series = entry?.series ?? [];
+  // The live view keeps seconds it has already drawn when a poll comes back emptier
+  // (another replica answered), so the chart never blanks and redraws.
+  const series = useLiveSeries(
+    entry?.series,
+    timeframe === "1s",
+    `${server}/${model}/${timeframe}`,
+    ts,
+  );
   const totals = useMemo(() => {
     const requests = series.reduce((a, p) => a + p.requests, 0);
     const errors = series.reduce((a, p) => a + p.errors, 0);
@@ -700,8 +707,8 @@ function ModelDialog({
         )}
         <Badge>
           {timeframe === "1s"
-            ? "Per-second window, refreshes every 1 s"
-            : "History refreshes every 30 s"}
+            ? `Live: last ${LIVE_WINDOW_S} s, updates every second`
+            : "Stored history: loads when the range changes"}
         </Badge>
       </div>
     </Dialog>
