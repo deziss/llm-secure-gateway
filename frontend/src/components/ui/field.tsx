@@ -38,7 +38,9 @@ export function Field({
   const errId = `${id}-err`;
   const described = [hint ? hintId : null, error ? errId : null].filter(Boolean).join(" ");
   return (
-    <div className={cn("grid gap-1.5", className)}>
+    // content-start: stretched in a multi-column grid, the label/control rows would
+    // otherwise absorb the leftover space and push the next control down.
+    <div className={cn("grid content-start gap-1.5", className)}>
       <Label htmlFor={id}>{label}</Label>
       {children({
         id,
@@ -62,7 +64,7 @@ export function Field({
  */
 export function FieldAction({ className, children }: { className?: string; children: ReactNode }) {
   return (
-    <div className={cn("grid gap-1.5", className)}>
+    <div className={cn("grid content-start gap-1.5", className)}>
       <span aria-hidden className="hidden select-none text-caption font-medium sm:block">
         &nbsp;
       </span>
