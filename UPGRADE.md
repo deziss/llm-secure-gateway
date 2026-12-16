@@ -1,5 +1,12 @@
 # Upgrade Guide
 
+## Upgrading to 2.9.1: local time on the Live Traffic chart and custom reports
+
+Nothing new to install and no migration. Pull the `gateway` and `frontend` images (or rebuild) and restart both.
+
+- **Live Traffic · 15 min** now prints your browser's time zone like every other chart. The `/admin/metrics/live` payload gained a `minute` field (epoch seconds per bucket); the `label` it also sends is now explicitly UTC. Anything custom you built on that endpoint keeps working — `label` is still there, it just no longer lies about which clock it uses.
+- **Reports › Custom range** sends the clock you typed as the UTC bound the API expects. Saved links or scripts that pass `start`/`end` are unaffected; only the UI's conversion changed, so the same picks now return the window you actually meant.
+
 ## Upgrading to 2.9.0: rate limits per project and per key
 
 Run migrations (`python scripts/migrate.py`, or let the container do it on start): `031_owner_rate_limits`, additive with downgrade support. Nothing else changes for existing data.

@@ -1,6 +1,6 @@
-## [Unreleased]
+## [2.9.1] - 2026-12-16
 
-Release Notes: time-of-day is shown on the viewer's clock again. The **Live traffic · 15 min** chart was stamped with the gateway container's (UTC) clock, and Reports › Custom range sent the browser's local wall time to the API as if it were UTC, shifting every custom window by the operator's offset.
+Release Notes: time-of-day is shown on the viewer's clock again. The **Live traffic · 15 min** chart was stamped with the gateway container's (UTC) clock, and Reports › Custom range sent the browser's local wall time to the API as if it were UTC, shifting every custom window by the operator's offset. Gateway, frontend and `llm-gpu-agent` are 2.9.1; no migration.
 
 ### 🐛 Fixed
 

@@ -70,7 +70,7 @@ pytest tests/ -v --tb=short \
 | | `TestOwnerService` | Fernet encrypt/decrypt roundtrip, key generation |
 | `test_tracking.py` | `TestIPTracking` | Initially empty, recent IPs returned, old IPs filtered (>5 min), `last_seen_seconds_ago` accuracy, middleware dispatch records IP, middleware cleanup of stale IPs |
 
-**Current count: 2573 unit tests passing (one skipped), collected with the command above.**
+**Current count: 2577 unit tests passing (one skipped), collected with the command above.**
 
 ### Integration / Smoke Tests (require running gateway + database)
 
