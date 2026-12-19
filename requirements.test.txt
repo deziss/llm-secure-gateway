@@ -195,7 +195,7 @@ packaging==26.4
     #   pytest
 pluggy==1.7.0
     # via pytest
-prometheus-client==0.26.0
+prometheus-client==0.27.0
     # via
     #   llm-gateway (pyproject.toml)
     #   opentelemetry-exporter-prometheus
