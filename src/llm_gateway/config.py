@@ -162,6 +162,9 @@ CONTEXT_TARGET_PCT = _bounded_int("CONTEXT_TARGET_PCT", 45, 10, 90)
 CONTEXT_SUMMARY_MODEL = os.getenv("CONTEXT_SUMMARY_MODEL", "").strip()
 CONTEXT_EMBEDDING_MODEL = os.getenv("CONTEXT_EMBEDDING_MODEL", "").strip()
 CONTEXT_TOKENIZE_ENABLED = os.getenv("CONTEXT_TOKENIZE_ENABLED", "false").lower() == "true"
+CONTEXT_BLOB_REDACT_PII = os.getenv("CONTEXT_BLOB_REDACT_PII", "false").lower() == "true"
+CONTEXT_MAX_SESSIONS_PER_OWNER = _bounded_int("CONTEXT_MAX_SESSIONS_PER_OWNER", 500, 0, 1_000_000)
+CONTEXT_MAX_BLOBS_PER_SESSION = _bounded_int("CONTEXT_MAX_BLOBS_PER_SESSION", 200, 0, 1_000_000)
 
 # Secret encryption for backend API keys at rest (services/secret_crypto.py).
 # A Fernet key; empty = ephemeral fallback (keys won't survive restart).

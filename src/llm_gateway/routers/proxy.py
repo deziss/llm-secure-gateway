@@ -37,6 +37,36 @@ from ..auth.users import set_ui_user
 
 logger = logging.getLogger(__name__)
 
+
+def _record_cache_usage_from_chunks(chunks: list[bytes] | None, is_streaming: bool) -> None:
+    """Safely record upstream APC cache usage from non-streaming JSON or final SSE chunks."""
+    if not chunks:
+        return
+    try:
+        from ..context.manager import record_upstream_cache_usage
+        if not is_streaming:
+            data = json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+            if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+                record_upstream_cache_usage(data["usage"])
+            return
+        raw = b"".join(chunks[-16:]).decode("utf-8", errors="ignore")
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                ev = json.loads(payload_str)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and isinstance(ev.get("usage"), dict):
+                record_upstream_cache_usage(ev["usage"])
+                return
+    except Exception:
+        pass
+
 router = APIRouter(tags=["proxy"], dependencies=[Depends(set_ui_user)])
 
 @router.get("/api/tags")
@@ -389,6 +419,7 @@ async def anthropic_messages_endpoint(
             await release_rate_limit_concurrency(request)
             total_tokens = in_tokens + out_tokens
             await record_request_tokens(request, total_tokens)
+            _record_cache_usage_from_chunks(chunks, is_stream)
 
             if str(enable_spend).lower() == "true":
                 try:
@@ -551,6 +582,12 @@ async def anthropic_messages_endpoint(
 
                     usage = (usage_from_event(resp_json) if resp_json else None) or usage_from_body(resp.content) or Usage()
                     usage.finalize_total()
+                    if isinstance(resp_json, dict) and isinstance(resp_json.get("usage"), dict):
+                        try:
+                            from ..context.manager import record_upstream_cache_usage
+                            record_upstream_cache_usage(resp_json["usage"])
+                        except Exception:
+                            pass
 
                     duration = time.time() - start_time
                     record_request_metrics(
@@ -1162,6 +1199,13 @@ async def _proxy_request_core(
                     if empty_retry.recovered:
                         span.set_attribute("response.empty_retry", empty_retry.headers.get(
                             empty_reply_recovery.RESPONSE_HEADER, "1"))
+            is_streaming = isinstance(body, dict) and bool(body.get("stream", False))
+            if r.status_code == 200 and not is_streaming and isinstance(body, dict) and body.get("tools"):
+                from ..services import tool_name_guard
+                r, _tg_report = await tool_name_guard.guard_response(
+                    r=r, body=body, model=model or "unknown",
+                )
+                recovery_headers.update(_tg_report.headers())
             # prefix_aware: remember which backend (fallback-aware) now holds this prefix.
             if r.status_code < 400 and not (_replayed or body_compressed or _empty_replayed):
                 route_decision.learn(backend.name)
@@ -1176,12 +1220,12 @@ async def _proxy_request_core(
 
             api_key_hash = getattr(request.state.user, "key_hash", None) if hasattr(request.state, "user") else None
             enable_spend = await config_service.get_setting(session, "ENABLE_SPEND_TRACKING", "true")
-            is_streaming = isinstance(body, dict) and body.get("stream", False)
 
             async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes], cancelled: bool = False):
                 await release_rate_limit_concurrency(request)
                 total_tokens = in_tokens + out_tokens
                 await record_request_tokens(request, total_tokens)
+                _record_cache_usage_from_chunks(chunks, is_streaming)
 
                 if str(enable_spend).lower() == "true":
                     try:
@@ -1241,6 +1285,16 @@ async def _proxy_request_core(
                 **{**(await output_guardrail_kwargs(session, model=served_model)),
                    **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
             )
+            if (
+                r.status_code == 200
+                and is_streaming
+                and isinstance(body, dict)
+                and body.get("tools")
+                and _tts_plan is None
+                and "text/event-stream" in (r.headers.get("content-type") or "").lower()
+            ):
+                from ..services import tool_name_guard
+                _gen = tool_name_guard.guard_sse_stream(_gen, body=body, model=served_model)
             if _tts_plan is not None:
                 _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
                 response_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]

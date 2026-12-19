@@ -29,7 +29,7 @@ from .session import (
 )
 from .settings import ContextConfig, load_context_config
 from .store import ContextStore
-from .tool_clear import clear_stale_tool_results
+from .tool_clear import clear_stale_tool_results, has_context_retrieve_tool
 from .tokens import count_tokens, estimate_messages_tokens
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,23 @@ class ContextPlan:
     is_fork: bool = False
     headers: dict[str, str] = field(default_factory=dict)
     detail: str = ""
+
+
+def _requested_output_tokens(body: dict[str, Any]) -> int:
+    """Extract positive output token reservation from max_completion_tokens or max_tokens."""
+    for key in ("max_completion_tokens", "max_tokens"):
+        val = body.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return 0
+
+
+def _effective_context_limit(limit: Optional[int], reserved: int) -> Optional[int]:
+    """Subtract requested output tokens from context limit, keeping available budget > 0."""
+    if not limit or limit <= 0 or reserved <= 0:
+        return limit
+    max_reserve = max(0, limit - max(1, limit // 2))
+    return max(1, limit - min(reserved, max_reserve))
 
 
 async def prepare_context(
@@ -102,6 +119,8 @@ async def prepare_context(
         plan.session_id = sid
 
         limit = max_context_override if max_context_override is not None else await context_limit(backend, model)
+        reserved_output = _requested_output_tokens(body)
+        effective_limit = _effective_context_limit(limit, reserved_output)
         tokens_before = await count_tokens(
             messages,
             tools=tools,
@@ -112,7 +131,7 @@ async def prepare_context(
             use_upstream=effective.tokenize_enabled,
         )
         tokens_after = tokens_before
-        util_pct = (tokens_before / limit * 100.0) if (limit and limit > 0) else None
+        util_pct = (tokens_before / effective_limit * 100.0) if (effective_limit and effective_limit > 0) else None
         plan.tokens_before = tokens_before
         plan.tokens_after = tokens_after
         plan.util_pct = round(util_pct, 1) if util_pct is not None else None
@@ -143,6 +162,7 @@ async def prepare_context(
         items_affected = 0
         detail = rel.kind
 
+        allow_retrieve_tool = has_context_retrieve_tool(tools)
         # Tier 1: Reversible tool-result clearing (zero LLM call, APC-safe stub replacement)
         should_clear = effective.mode in ("clear_tools", "compact", "hybrid")
         if should_clear and sid:
@@ -153,6 +173,7 @@ async def prepare_context(
                 min_bytes=effective.blob_min_bytes,
                 keep_recent_pairs=effective.keep_recent_tool_pairs,
                 preserve_recent_errors=effective.preserve_recent_errors,
+                allow_retrieve_tool=allow_retrieve_tool,
             )
             if clear_res.cleared_count > 0:
                 for blob in clear_res.blobs:
@@ -175,7 +196,7 @@ async def prepare_context(
                 items_affected += clear_res.cleared_count
                 action = "clear_tools"
                 detail = f"cleared={clear_res.cleared_count}"
-                util_pct = (tokens_after / limit * 100.0) if (limit and limit > 0) else util_pct
+                util_pct = (tokens_after / effective_limit * 100.0) if (effective_limit and effective_limit > 0) else util_pct
 
         # Tier 2: Epoch-pinned compaction (compact / hybrid)
         if effective.mode in ("compact", "hybrid") and sid and util_pct is not None:
@@ -247,7 +268,7 @@ async def prepare_context(
         plan.action = action
         plan.tokens_after = tokens_after
         plan.items_affected = items_affected
-        plan.util_pct = round((tokens_after / limit * 100.0), 1) if (limit and limit > 0) else plan.util_pct
+        plan.util_pct = round((tokens_after / effective_limit * 100.0), 1) if (effective_limit and effective_limit > 0) else plan.util_pct
         plan.detail = detail
 
         if sid:
@@ -303,11 +324,37 @@ async def prepare_context(
 
 
 def record_upstream_cache_usage(usage: Optional[dict[str, Any]]) -> None:
-    """Record upstream APC hit ratio from OpenAI/vLLM ``usage.prompt_tokens_details``."""
+    """Record upstream APC hit ratio from OpenAI/vLLM or Anthropic usage dicts."""
     if not isinstance(usage, dict):
         return
     prompt_tokens = usage.get("prompt_tokens")
     details = usage.get("prompt_tokens_details")
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    if isinstance(prompt_tokens, int) and isinstance(cached, int) and prompt_tokens > 0:
+    if (
+        isinstance(prompt_tokens, int)
+        and not isinstance(prompt_tokens, bool)
+        and isinstance(cached, int)
+        and not isinstance(cached, bool)
+        and prompt_tokens > 0
+        and cached >= 0
+    ):
         record_cache_hit(cached, prompt_tokens)
+        return
+
+    anth_cached = usage.get("cache_read_input_tokens")
+    if isinstance(anth_cached, int) and not isinstance(anth_cached, bool) and anth_cached >= 0:
+        anth_input = usage.get("input_tokens")
+        anth_create = usage.get("cache_creation_input_tokens")
+        in_tok = (
+            anth_input
+            if (isinstance(anth_input, int) and not isinstance(anth_input, bool) and anth_input > 0)
+            else 0
+        )
+        cr_tok = (
+            anth_create
+            if (isinstance(anth_create, int) and not isinstance(anth_create, bool) and anth_create > 0)
+            else 0
+        )
+        total_input = in_tok + cr_tok + anth_cached
+        if total_input > 0:
+            record_cache_hit(anth_cached, total_input)

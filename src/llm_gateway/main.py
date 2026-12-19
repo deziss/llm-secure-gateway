@@ -222,7 +222,13 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).warning("prompt validation service unavailable: %s", exc)
 
-    # Redis Context Manager (RCM) leader-only background compaction worker
+    # Redis Context Manager (RCM) policy check + leader-only background compaction worker
+    try:
+        from .context.store import check_redis_policy
+        await check_redis_policy()
+    except Exception as exc:
+        logging.getLogger(__name__).debug("context Redis policy check skipped: %s", exc)
+
     ctx_task = None
     try:
         from .context.compactor import compaction_loop
@@ -256,6 +262,11 @@ async def lifespan(app: FastAPI):
             await stop_licensing()
         except Exception as exc:
             logging.getLogger(__name__).debug("Licencia shutdown error: %s", exc)
+        try:
+            from .context.store import close_redis_client
+            await close_redis_client()
+        except Exception as exc:
+            logging.getLogger(__name__).debug("context Redis client close skipped: %s", exc)
         from .proxy_helpers import close_all_clients
         await close_all_clients()
 

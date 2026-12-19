@@ -20,10 +20,12 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import delete, desc, select
+from sqlalchemy import delete, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import config
 from ..models import ContextBlob, ContextEvent, ContextSession
+from ..services import secret_crypto
 from .session import tenant_hash
 
 logger = logging.getLogger(__name__)
@@ -47,10 +49,82 @@ end
 return 0
 """
 
+# Atomic lock release: only deletes the lock if the caller still owns the token.
+_RELEASE_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+end
+return 0
+"""
+
 _redis_client: Any = None
 _redis_url_used: str = ""
 _redis_disabled_until: float = 0.0
 _BLOB_CACHE_TTL_S = 86400  # 24h hot cache in Redis; durable copy stays in Postgres
+_BLOB_ENC_PREFIX = b"enc1:"
+
+
+def _should_redact_blob_pii() -> bool:
+    return bool(getattr(config, "CONTEXT_BLOB_REDACT_PII", False))
+
+
+def _redact_blob_text(text: str) -> str:
+    if not text or not _should_redact_blob_pii():
+        return text
+    try:
+        from ..services.pii_service import get_pii_scanner
+
+        redacted, _findings = get_pii_scanner().redact(text)
+        return redacted
+    except Exception as exc:
+        logger.warning("context store: PII redaction unavailable (%s); storing unredacted", exc)
+        return text
+
+
+def _encode_blob_bytes(raw: bytes) -> bytes:
+    compressed = zlib.compress(raw, level=6)
+    try:
+        token = secret_crypto._get_fernet().encrypt(compressed)
+        return _BLOB_ENC_PREFIX + token
+    except Exception as exc:
+        logger.warning("context store: blob encryption failed (%s); storing compressed plaintext", exc)
+        return compressed
+
+
+def _decode_blob_bytes(stored: Optional[bytes]) -> str:
+    if not stored:
+        return ""
+    payload = stored
+    if stored.startswith(_BLOB_ENC_PREFIX):
+        try:
+            payload = secret_crypto._get_fernet().decrypt(stored[len(_BLOB_ENC_PREFIX):])
+        except Exception as exc:
+            logger.error("context store: failed to decrypt archived blob (%s)", exc)
+            return ""
+    try:
+        return zlib.decompress(payload).decode("utf-8", errors="replace")
+    except zlib.error:
+        return ""
+
+
+def _encode_redis_blob(envelope: str) -> str:
+    try:
+        return secret_crypto.encrypt_secret(envelope)
+    except Exception as exc:
+        logger.warning("context store: Redis blob encryption failed (%s); storing plaintext", exc)
+        return envelope
+
+
+def _decode_redis_blob(raw: str) -> Optional[str]:
+    if not raw:
+        return None
+    if raw.startswith(secret_crypto.ENC_PREFIX):
+        try:
+            return secret_crypto.decrypt_secret(raw)
+        except ValueError as exc:
+            logger.error("context store: failed to decrypt Redis blob (%s)", exc)
+            return None
+    return raw
 
 
 def _utcnow() -> datetime:
@@ -96,6 +170,50 @@ def _mark_redis_failure(exc: Exception) -> None:
     global _redis_disabled_until
     logger.warning("context store: Redis op failed (%s); backing off 30s", exc)
     _redis_disabled_until = time.monotonic() + 30.0
+
+
+async def close_redis_client() -> None:
+    """Close and reset the module-level Redis client."""
+    global _redis_client, _redis_url_used, _redis_disabled_until
+    client = _redis_client
+    _redis_client = None
+    _redis_url_used = ""
+    _redis_disabled_until = 0.0
+    if client is None:
+        return
+    try:
+        aclose = getattr(client, "aclose", None)
+        if callable(aclose):
+            await aclose()
+        else:
+            await client.close()
+    except Exception as exc:
+        logger.debug("context store: Redis close failed (%s)", exc)
+
+
+async def check_redis_policy(redis_client: Any = None, redis_url: str = "") -> Optional[str]:
+    """Check Redis ``maxmemory-policy`` and warn if keys may be evicted."""
+    r = redis_client if redis_client is not None else _get_redis_client(redis_url)
+    if r is None:
+        return None
+    try:
+        res = await r.config_get("maxmemory-policy")
+    except Exception as exc:
+        logger.debug("context store: CONFIG GET maxmemory-policy unavailable (%s)", exc)
+        return None
+    policy: Optional[str] = None
+    if isinstance(res, dict):
+        val = res.get("maxmemory-policy")
+        policy = str(val).strip().lower() if val is not None else None
+    elif isinstance(res, str):
+        policy = res.strip().lower()
+    if policy and (policy.startswith("allkeys-") or policy.startswith("volatile-")):
+        logger.warning(
+            "context store: Redis maxmemory-policy is %r; eviction can drop context "
+            "locks, sessions, or epochs. Recommend 'noeviction'.",
+            policy,
+        )
+    return policy
 
 
 def _keys(owner_id: str, session_id: str) -> dict[str, str]:
@@ -190,7 +308,7 @@ class ContextStore:
                     "epoch": row.epoch,
                     "memory_version": row.memory_version,
                     "prefix_hash": row.prefix_hash,
-                    "prefix_len": 0,
+                    "prefix_len": int(getattr(row, "prefix_len", 0) or 0),
                     "compaction_count": row.compaction_count,
                     "tokens_saved_total": row.tokens_saved_total,
                     "active_task": row.active_task,
@@ -217,11 +335,13 @@ class ContextStore:
         now = _utcnow()
         now_s = _iso(now)
         k = _keys(owner_id, session_id)
+        delta = max(0, int(tokens_saved_delta))
         existing = await self.get_session_state(owner_id, session_id, db=db)
         epoch = int((existing or {}).get("epoch") or 0)
         version = int((existing or {}).get("memory_version") or 1)
         compactions = int((existing or {}).get("compaction_count") or 0)
-        saved_total = int((existing or {}).get("tokens_saved_total") or 0) + max(0, int(tokens_saved_delta))
+        eff_prefix_len = max(0, int(prefix_len)) if prefix_len else int((existing or {}).get("prefix_len") or 0)
+        saved_total = int((existing or {}).get("tokens_saved_total") or 0) + delta
 
         r = self._redis()
         if r is not None:
@@ -233,13 +353,16 @@ class ContextStore:
                     "epoch": str(epoch),
                     "memory_version": str(version),
                     "prefix_hash": prefix_hash or "",
-                    "prefix_len": str(max(0, int(prefix_len))),
+                    "prefix_len": str(eff_prefix_len),
                     "compaction_count": str(compactions),
-                    "tokens_saved_total": str(saved_total),
                     "active_task": (active_task or "")[:500],
                     "updated_at": now_s,
                 }
+                if existing is None:
+                    mapping["tokens_saved_total"] = str(delta)
                 await r.hset(k["sess"], mapping=mapping)
+                if existing is not None and delta > 0:
+                    saved_total = int(await r.hincrby(k["sess"], "tokens_saved_total", delta) or saved_total)
                 await r.expire(k["sess"], self._ttl_s)
             except Exception as exc:
                 _mark_redis_failure(exc)
@@ -265,6 +388,7 @@ class ContextStore:
                         epoch=epoch,
                         memory_version=version,
                         prefix_hash=prefix_hash,
+                        prefix_len=eff_prefix_len,
                         compaction_count=compactions,
                         tokens_saved_total=saved_total,
                         active_task=(active_task or None)[:500] if active_task else None,
@@ -273,15 +397,27 @@ class ContextStore:
                     )
                     db.add(row)
                 else:
-                    row.model = model[:128] or row.model
+                    values: dict[str, Any] = {
+                        "model": model[:128] or row.model,
+                        "current_tokens": max(0, int(current_tokens)),
+                        "prefix_hash": prefix_hash or row.prefix_hash,
+                        "prefix_len": eff_prefix_len,
+                        "updated_at": now,
+                    }
                     if max_context_tokens is not None:
-                        row.max_context_tokens = max_context_tokens
-                    row.current_tokens = max(0, int(current_tokens))
-                    row.prefix_hash = prefix_hash or row.prefix_hash
-                    row.tokens_saved_total = int(row.tokens_saved_total or 0) + max(0, int(tokens_saved_delta))
+                        values["max_context_tokens"] = max_context_tokens
                     if active_task:
-                        row.active_task = active_task[:500]
-                    row.updated_at = now
+                        values["active_task"] = active_task[:500]
+                    if delta > 0:
+                        values["tokens_saved_total"] = ContextSession.tokens_saved_total + delta
+                    await db.execute(
+                        update(ContextSession)
+                        .where(
+                            ContextSession.owner_id == owner_id,
+                            ContextSession.session_id == session_id,
+                        )
+                        .values(**values)
+                    )
                 await db.commit()
             except Exception as exc:
                 logger.debug("context store: session DB upsert failed (%s)", exc)
@@ -297,10 +433,66 @@ class ContextStore:
             "epoch": epoch,
             "memory_version": version,
             "current_tokens": max(0, int(current_tokens)),
+            "prefix_len": eff_prefix_len,
             "compaction_count": compactions,
             "tokens_saved_total": saved_total,
             "summary_json": (existing or {}).get("summary_json"),
         }
+
+    async def increment_tokens_saved(
+        self,
+        owner_id: str,
+        session_id: str,
+        delta: int,
+        *,
+        db: Optional[AsyncSession] = None,
+    ) -> int:
+        """Atomically increment ``tokens_saved_total`` in Redis and Postgres/SQLite."""
+        inc = max(0, int(delta))
+        k = _keys(owner_id, session_id)
+        new_total: Optional[int] = None
+        r = self._redis()
+        if r is not None and inc > 0:
+            try:
+                new_total = int(await r.hincrby(k["sess"], "tokens_saved_total", inc) or 0)
+                await r.expire(k["sess"], self._ttl_s)
+            except Exception as exc:
+                _mark_redis_failure(exc)
+
+        if db is not None and inc > 0:
+            try:
+                now = _utcnow()
+                await db.execute(
+                    update(ContextSession)
+                    .where(
+                        ContextSession.owner_id == owner_id,
+                        ContextSession.session_id == session_id,
+                    )
+                    .values(
+                        tokens_saved_total=ContextSession.tokens_saved_total + inc,
+                        updated_at=now,
+                    )
+                )
+                await db.commit()
+                if new_total is None:
+                    row_total = (
+                        await db.execute(
+                            select(ContextSession.tokens_saved_total).where(
+                                ContextSession.owner_id == owner_id,
+                                ContextSession.session_id == session_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if row_total is not None:
+                        new_total = int(row_total)
+            except Exception as exc:
+                logger.debug("context store: tokens_saved_total DB increment failed (%s)", exc)
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+
+        return int(new_total or 0)
 
     # ------------------------------------------------------------------ #
     # Atomic epoch promotion (CAS)
@@ -421,9 +613,12 @@ class ContextStore:
             return
         k = _keys(owner_id, session_id)
         try:
-            cur = await r.get(k["lock"])
-            if cur == token:
-                await r.delete(k["lock"])
+            try:
+                await r.eval(_RELEASE_LOCK_LUA, 1, k["lock"], token)
+            except (AttributeError, NotImplementedError):
+                cur = await r.get(k["lock"])
+                if cur == token:
+                    await r.delete(k["lock"])
         except Exception as exc:
             _mark_redis_failure(exc)
 
@@ -517,8 +712,11 @@ class ContextStore:
         meta: Optional[dict[str, Any]] = None,
         db: Optional[AsyncSession] = None,
     ) -> None:
+        if _should_redact_blob_pii():
+            content = _redact_blob_text(content)
+            summary_stub = _redact_blob_text(summary_stub)
         raw = content.encode("utf-8", errors="replace")
-        compressed = zlib.compress(raw, level=6)
+        stored_blob = _encode_blob_bytes(raw)
         r = self._redis()
         if r is not None:
             try:
@@ -535,7 +733,7 @@ class ContextStore:
                     "meta": meta or {},
                     "content": content,
                 }, ensure_ascii=False)
-                await r.set(_ref_key(owner_id, ref_id), envelope, ex=_BLOB_CACHE_TTL_S)
+                await r.set(_ref_key(owner_id, ref_id), _encode_redis_blob(envelope), ex=_BLOB_CACHE_TTL_S)
             except Exception as exc:
                 _mark_redis_failure(exc)
 
@@ -555,7 +753,7 @@ class ContextStore:
                         byte_size=len(raw),
                         token_estimate=max(0, int(token_estimate)),
                         summary_stub=summary_stub[:512],
-                        content_compressed=compressed,
+                        content_compressed=stored_blob,
                         meta_json=meta or {},
                         created_at=now,
                         expires_at=now + timedelta(seconds=self._ttl_s),
@@ -581,10 +779,12 @@ class ContextStore:
             try:
                 raw = await r.get(_ref_key(owner_id, ref_id))
                 if raw:
-                    doc = json.loads(raw)
-                    if doc.get("owner_id") == owner_id:
-                        return doc
-                    return None
+                    decoded = _decode_redis_blob(raw)
+                    if decoded is not None:
+                        doc = json.loads(decoded)
+                        if doc.get("owner_id") == owner_id:
+                            return doc
+                        return None
             except Exception as exc:
                 _mark_redis_failure(exc)
 
@@ -592,12 +792,7 @@ class ContextStore:
             row = await db.get(ContextBlob, ref_id)
             if row is None or row.owner_id != owner_id:
                 return None
-            content = ""
-            if row.content_compressed:
-                try:
-                    content = zlib.decompress(row.content_compressed).decode("utf-8", errors="replace")
-                except zlib.error:
-                    content = ""
+            content = _decode_blob_bytes(row.content_compressed)
             return {
                 "ref_id": row.ref_id,
                 "owner_id": row.owner_id,
@@ -633,12 +828,7 @@ class ContextStore:
         ).scalars().all()
         out = []
         for row in rows:
-            content = ""
-            if row.content_compressed:
-                try:
-                    content = zlib.decompress(row.content_compressed).decode("utf-8", errors="replace")
-                except zlib.error:
-                    content = ""
+            content = _decode_blob_bytes(row.content_compressed)
             out.append({
                 "ref_id": row.ref_id,
                 "session_id": row.session_id,
@@ -747,3 +937,110 @@ class ContextStore:
                 db_deleted += int(res.rowcount or 0)
             await db.commit()
         return {"redis_deleted": redis_deleted, "db_deleted": db_deleted}
+
+    # ------------------------------------------------------------------ #
+    # Per-tenant quotas & GDPR purge
+    # ------------------------------------------------------------------ #
+    async def check_session_quota(
+        self,
+        owner_id: str,
+        db: Optional[AsyncSession] = None,
+        *,
+        max_sessions: Optional[int] = None,
+    ) -> bool:
+        """Return True if ``owner_id`` is within the session quota (0 = unlimited)."""
+        limit = int(
+            getattr(config, "CONTEXT_MAX_SESSIONS_PER_OWNER", 500)
+            if max_sessions is None
+            else max_sessions
+        )
+        if limit <= 0 or db is None:
+            return True
+        count = (
+            await db.execute(
+                select(func.count()).select_from(ContextSession).where(
+                    ContextSession.owner_id == owner_id
+                )
+            )
+        ).scalar_one()
+        return int(count or 0) < limit
+
+    async def check_blob_quota(
+        self,
+        owner_id: str,
+        session_id: str,
+        db: Optional[AsyncSession] = None,
+        *,
+        max_blobs: Optional[int] = None,
+    ) -> bool:
+        """Return True if ``(owner_id, session_id)`` is within the blob quota (0 = unlimited)."""
+        limit = int(
+            getattr(config, "CONTEXT_MAX_BLOBS_PER_SESSION", 200)
+            if max_blobs is None
+            else max_blobs
+        )
+        if limit <= 0 or db is None:
+            return True
+        count = (
+            await db.execute(
+                select(func.count()).select_from(ContextBlob).where(
+                    ContextBlob.owner_id == owner_id,
+                    ContextBlob.session_id == session_id,
+                )
+            )
+        ).scalar_one()
+        return int(count or 0) < limit
+
+    async def delete_tenant(
+        self,
+        owner_id: str,
+        db: Optional[AsyncSession] = None,
+    ) -> dict[str, int]:
+        """GDPR purge: delete all Redis keys and DB rows belonging to ``owner_id``."""
+        t = tenant_hash(owner_id)
+        pattern = f"ctx:{t}:*"
+        redis_deleted = 0
+        r = self._redis()
+        if r is not None:
+            try:
+                keys_to_delete: list[str] = []
+                if hasattr(r, "scan_iter"):
+                    async for key in r.scan_iter(match=pattern):
+                        keys_to_delete.append(key)
+                elif hasattr(r, "keys"):
+                    keys_to_delete = list(await r.keys(pattern) or [])
+                if keys_to_delete:
+                    redis_deleted = int(await r.delete(*keys_to_delete) or 0)
+            except Exception as exc:
+                _mark_redis_failure(exc)
+
+        counts = {
+            "events_deleted": 0,
+            "blobs_deleted": 0,
+            "sessions_deleted": 0,
+        }
+        db_deleted = 0
+        if db is not None:
+            for key_name, model in (
+                ("events_deleted", ContextEvent),
+                ("blobs_deleted", ContextBlob),
+                ("sessions_deleted", ContextSession),
+            ):
+                res = await db.execute(delete(model).where(model.owner_id == owner_id))
+                n = int(res.rowcount or 0)
+                counts[key_name] = n
+                db_deleted += n
+            await db.commit()
+        return {
+            "redis_deleted": redis_deleted,
+            "db_deleted": db_deleted,
+            **counts,
+        }
+
+
+async def delete_tenant(
+    owner_id: str,
+    db: Optional[AsyncSession] = None,
+) -> dict[str, int]:
+    """Module-level convenience wrapper for GDPR tenant purge."""
+    return await ContextStore().delete_tenant(owner_id, db=db)

@@ -1,3 +1,34 @@
+## [2.11.0] - 2026-12-19
+
+Release Notes: Enterprise hardening for the Redis Context Manager (RCM) and tool-call guard — atomic Lua lock release, Fernet blob encryption at rest, Redis-backed HA compaction queue with DLQ, `CONTEXT_SUMMARY_MODEL` LLM summarization, streaming & non-streaming tool-name guard, prefix-cache hit tracking, RBAC owner scoping, audit logging, and GDPR tenant purge. Gateway, frontend and `llm-gpu-agent` are 2.11.0; needs migration `033_context_hardening` ([UPGRADE.md](UPGRADE.md)).
+
+### ✨ Added
+
+- **Context Store hardening (`src/llm_gateway/context/store.py`, `models.py`, `config.py`)**:
+  - Atomic Lua compare-and-delete in `release_compaction_lock` (`_RELEASE_LOCK_LUA`, matching `observability/leader.py`) with fallback for environments without `eval`.
+  - Fernet encryption at rest for archived blobs (`enc1:` prefix in Postgres, `enc:v1:` envelope in Redis) with graceful read fallback for legacy unencrypted zlib blobs, plus optional PII redaction via `CONTEXT_BLOB_REDACT_PII` (default `false`).
+  - Persisted `prefix_len` on `ContextSession` and atomic `tokens_saved_total` increments (Redis `HINCRBY` + SQL `UPDATE ... + delta`) with `increment_tokens_saved(...)`.
+  - Per-tenant quota helpers (`CONTEXT_MAX_SESSIONS_PER_OWNER=500`, `CONTEXT_MAX_BLOBS_PER_SESSION=200`), module-level GDPR purge `delete_tenant(owner_id, db=...)`, and Redis lifecycle helpers (`check_redis_policy()` warning on eviction policies, `close_redis_client()` wired into `main.py` lifespan).
+- **HA compaction queue & LLM summarizer (`src/llm_gateway/context/compactor.py`, `manager.py`)**:
+  - Replaced the process-local queue with a shared Redis list queue (`ctx:jobs:compact`) consumed by the leader worker, retrying up to 3 attempts before pushing to `ctx:jobs:compact:dlq` (falls back to local `asyncio.Queue` only when Redis is unavailable).
+  - Added `build_llm_summarize_fn(model=...)` using `CONTEXT_SUMMARY_MODEL` via `try_backend_with_fallback` + `record_internal_llm_call`, cleanly falling back to `extractive_summary` when unset or on error; wired into both background and manual compaction.
+  - Reserved `max_completion_tokens` / `max_tokens` (capped so usable budget never drops below half the window) when computing `util_pct` in `prepare_context`.
+- **Tool-name guard (non-streaming & streaming) (`src/llm_gateway/services/tool_name_guard.py`)**:
+  - Validates OpenAI/Anthropic `tool_calls` / `tool_use` names against `body["tools"]`, safely auto-aliasing unique normalized matches (e.g. `readFile` → `read_file`), emitting `gateway_invalid_tool_calls_total{model, tool, outcome}` and `X-Gateway-Tool-Guard`.
+  - Added `StreamToolNameGuard` / `guard_sse_stream(...)` for `stream: true` responses with immediate passthrough of text deltas and minimal buffering only for split tool-call name fragments.
+  - Stub guard in `tool_clear.py`, `compactor.py`, and `manager.py` only advertises `gateway_context_retrieve` when actually declared in `body["tools"]`.
+- **Upstream prefix-cache telemetry**: wired `record_upstream_cache_usage` in `routers/proxy.py` and `routers/v2_proxy.py` for both non-streaming JSON responses and streaming SSE final usage chunks (OpenAI `prompt_tokens_details.cached_tokens` and Anthropic `cache_read_input_tokens`).
+- **Admin Context API governance (`src/llm_gateway/routers/context.py`)**:
+  - Structured `audit.py` logging on `PUT /settings`, `POST /sessions/{id}/compact`, `POST /sessions/{id}/retrieve`, `DELETE /sessions/{id}`, and `DELETE /tenants/{owner_id}`.
+  - Strict RBAC owner scoping for `manager` callers (HTTP 403 for unassigned owners; admins see all).
+  - New admin-only GDPR purge endpoint `DELETE /admin/context/tenants/{owner_id}`.
+- **Database migration `033_context_hardening`**: adds `prefix_len` (`INTEGER NOT NULL DEFAULT 0`) to `context_sessions` (idempotent, SQLite + Postgres compatible, downgrade supported).
+
+### 🐛 Fixed
+
+- Fixed `await is_leader()` → sync `is_leader()` in `compaction_loop()` (`src/llm_gateway/context/compactor.py`).
+- Fixed pre-existing `NameError` in `_proxy_request_core` (`proxy.py`) and `dynamic_proxy` (`v2_proxy.py`) where `is_streaming` was referenced before assignment.
+
 ## [2.10.0] - 2026-12-19
 
 Release Notes: Redis Context Manager (RCM) for long-horizon coding agents with per-agent/per-subagent context isolation, reversible tool-result clearing, epoch-pinned compaction, hybrid retrieval, built-in MCP recall tool (`gateway_context_retrieve`), and the **Observe › Context** UI panel (`/observe/context`). Gateway, frontend and `llm-gpu-agent` are 2.10.0; needs migration `032_context_sessions` ([UPGRADE.md](UPGRADE.md)).

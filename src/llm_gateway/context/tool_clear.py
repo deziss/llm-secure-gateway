@@ -60,14 +60,38 @@ def _ref_id(owner_id: str, session_id: str, call_id: str, content: str) -> str:
     return f"ctx_{h.hexdigest()}"
 
 
-def _make_stub(ref_id: str, tool_name: Optional[str], byte_size: int, tokens: int, text: str) -> str:
+def has_context_retrieve_tool(tools: Any) -> bool:
+    """True when ``gateway_context_retrieve`` is actually declared in ``body['tools']``."""
+    if not isinstance(tools, list):
+        return False
+    for entry in tools:
+        if not isinstance(entry, dict):
+            continue
+        fn = entry.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else entry.get("name")
+        if name == "gateway_context_retrieve":
+            return True
+    return False
+
+
+def _make_stub(
+    ref_id: str,
+    tool_name: Optional[str],
+    byte_size: int,
+    tokens: int,
+    text: str,
+    *,
+    allow_retrieve_tool: bool = False,
+) -> str:
     first_line = " ".join(text.strip().splitlines()[0].split())[:100] if text.strip() else ""
     tpart = f" tool={tool_name};" if tool_name else ""
     ppart = f" preview={first_line!r};" if first_line else ""
-    return (
-        f"[archived ref={ref_id}; {byte_size}B (~{tokens} tok);{tpart}{ppart} "
-        f'retrieve via gateway_context_retrieve(ref_id="{ref_id}")]'
+    tail = (
+        f'retrieve via gateway_context_retrieve(ref_id="{ref_id}")'
+        if allow_retrieve_tool
+        else "original output omitted to save context"
     )
+    return f"[archived ref={ref_id}; {byte_size}B (~{tokens} tok);{tpart}{ppart} {tail}]"
 
 
 def _tool_name_map(messages: list[dict[str, Any]]) -> dict[str, str]:
@@ -106,6 +130,7 @@ def clear_stale_tool_results(
     min_bytes: int = 2048,
     keep_recent_pairs: int = 4,
     preserve_recent_errors: bool = True,
+    allow_retrieve_tool: bool = False,
 ) -> ClearResult:
     """Return a copy of ``messages`` with stale large tool outputs replaced by ref stubs."""
     if not messages:
@@ -161,7 +186,14 @@ def clear_stale_tool_results(
 
         orig_tok = approx_tokens(raw_text)
         rid = _ref_id(owner_id, session_id, call_id or f"m{mi}", raw_text)
-        stub = _make_stub(rid, tname, byte_size, orig_tok, raw_text)
+        stub = _make_stub(
+            rid,
+            tname,
+            byte_size,
+            orig_tok,
+            raw_text,
+            allow_retrieve_tool=allow_retrieve_tool,
+        )
         stub_tok = approx_tokens(stub)
         if stub_tok >= orig_tok:
             continue

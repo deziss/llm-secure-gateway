@@ -1,5 +1,16 @@
 # Upgrade Guide
 
+## Upgrading to 2.11.0: RCM Enterprise Hardening & Tool-Name Guard
+
+Run migrations (`python scripts/migrate.py`, or let the `migrate` container run on start): `033_context_hardening` adds `prefix_len` (`INTEGER NOT NULL DEFAULT 0`) to `context_sessions` (additive, SQLite + Postgres compatible, downgrade supported).
+
+- **Existing archived blobs stay readable**: New blobs written to Postgres (`enc1:`) and Redis (`enc:v1:`) are encrypted with Fernet using `ENCRYPTION_KEY`. Pre-existing unencrypted zlib blobs continue to decode transparently.
+- **New optional environment variables** (all have safe defaults):
+  - `CONTEXT_BLOB_REDACT_PII=false`: set `true` to redact PII before archiving context blobs.
+  - `CONTEXT_MAX_SESSIONS_PER_OWNER=500` (`0` = unlimited) and `CONTEXT_MAX_BLOBS_PER_SESSION=200` (`0` = unlimited).
+- **Redis eviction policy warning**: On startup, the gateway checks `CONFIG GET maxmemory-policy` and logs a warning if an eviction policy (`allkeys-*` / `volatile-*`) is used for context storage.
+- **No breaking API changes**: Managers are now strictly scoped to their assigned owners on `/admin/context/*`; admins retain full access and gain `DELETE /admin/context/tenants/{owner_id}` for GDPR purge.
+
 ## Upgrading to 2.10.0: Redis Context Manager (RCM)
 
 Run migrations (`python scripts/migrate.py`, or let the `migrate` container run on start): `032_context_sessions` adds `context_sessions`, `context_blobs`, and `context_events` (additive, downgrade supported).

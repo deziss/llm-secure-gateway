@@ -10,6 +10,36 @@ import json
 
 logger = logging.getLogger(__name__)
 
+
+def _record_cache_usage_from_chunks(chunks: list[bytes] | None, is_streaming: bool) -> None:
+    """Safely record upstream APC cache usage from non-streaming JSON or final SSE chunks."""
+    if not chunks:
+        return
+    try:
+        from ..context.manager import record_upstream_cache_usage
+        if not is_streaming:
+            data = json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+            if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+                record_upstream_cache_usage(data["usage"])
+            return
+        raw = b"".join(chunks[-16:]).decode("utf-8", errors="ignore")
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                ev = json.loads(payload_str)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and isinstance(ev.get("usage"), dict):
+                record_upstream_cache_usage(ev["usage"])
+                return
+    except Exception:
+        pass
+
 from ..services import ConfigService, get_config_service
 from ..database import get_session
 from ..telemetry import record_request_metrics, stream_with_telemetry, flatten_attributes, PhoenixTraceManager
@@ -260,6 +290,7 @@ async def direct_proxy(
             is_streaming = isinstance(body, dict) and body.get("stream", False)
 
             async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes], cancelled: bool = False):
+                _record_cache_usage_from_chunks(chunks, is_streaming)
                 if str(enable_spend).lower() == "true":
                     try:
                         from ..database import get_session_context
@@ -290,6 +321,17 @@ async def direct_proxy(
                    **(await output_pii_kwargs(session, model=served_model, owner_id=owner_id))},
             )
             _resp_headers = passthrough_response_headers(r.headers)
+            if (
+                r.status_code == 200
+                and is_streaming
+                and isinstance(body, dict)
+                and body.get("tools")
+                and translation_mode == "none"
+                and _tts_plan is None
+                and "text/event-stream" in (r.headers.get("content-type") or "").lower()
+            ):
+                from ..services import tool_name_guard
+                _gen = tool_name_guard.guard_sse_stream(_gen, body=body, model=served_model)
             if _tts_plan is not None and translation_mode == "none":
                 _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
                 _resp_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]
@@ -730,6 +772,13 @@ async def dynamic_proxy(
                 if empty_retry is not None:
                     _empty_replayed = True
                     r, used_url, client = empty_retry.response, empty_retry.used_url, empty_retry.client
+            is_streaming = isinstance(body, dict) and bool(body.get("stream", False))
+            if r.status_code == 200 and not is_streaming and isinstance(body, dict) and body.get("tools"):
+                from ..services import tool_name_guard
+                r, _tg_report = await tool_name_guard.guard_response(
+                    r=r, body=body, model=model or "unknown",
+                )
+                ctx_report.update(_tg_report.headers())
             # prefix_aware: remember which backend (fallback-aware) now holds this prefix.
             if r.status_code < 400 and not (_replayed or _empty_replayed):
                 route_decision.learn(backend.name)
@@ -744,9 +793,9 @@ async def dynamic_proxy(
 
             api_key_hash = getattr(request.state.user, "key_hash", None) if hasattr(request.state, "user") else None
             enable_spend = await config_service.get_setting(session, "ENABLE_SPEND_TRACKING", "true")
-            is_streaming = isinstance(body, dict) and body.get("stream", False)
 
             async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes], cancelled: bool = False):
+                _record_cache_usage_from_chunks(chunks, is_streaming)
                 if str(enable_spend).lower() == "true":
                     try:
                         from ..database import get_session_context
@@ -799,6 +848,17 @@ async def dynamic_proxy(
             _route_reason = route_decision.header_value(admin_ui=is_admin_ui)
             if _route_reason:
                 _resp_headers[route_decision.ROUTE_REASON_HEADER] = _route_reason
+            if (
+                r.status_code == 200
+                and is_streaming
+                and isinstance(body, dict)
+                and body.get("tools")
+                and translation_mode == "none"
+                and _tts_plan is None
+                and "text/event-stream" in (r.headers.get("content-type") or "").lower()
+            ):
+                from ..services import tool_name_guard
+                _gen = tool_name_guard.guard_sse_stream(_gen, body=body, model=served_model)
             if _tts_plan is not None and translation_mode == "none":
                 _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
                 _resp_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]

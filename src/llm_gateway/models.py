@@ -945,6 +945,7 @@ class ContextSession(SQLModel, table=True):
     epoch: int = Field(default=0)
     memory_version: int = Field(default=1)
     prefix_hash: Optional[str] = Field(default=None, max_length=64)
+    prefix_len: int = Field(default=0)
     compaction_count: int = Field(default=0)
     tokens_saved_total: int = Field(default=0)
     active_task: Optional[str] = Field(default=None, max_length=500)
