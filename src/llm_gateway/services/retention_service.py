@@ -31,6 +31,9 @@ from ..models import (
     AgentStep,
     AlertIncident,
     AuditLog,
+    ContextBlob,
+    ContextEvent,
+    ContextSession,
     GpuMetrics1h,
     GpuMetrics1m,
     ModelTelemetry1d,
@@ -161,6 +164,12 @@ def _table_targets() -> list[tuple[str, Any, Any, int, Any]]:
             inc_days,
             AlertIncident.state != "firing",
         ))
+
+    ctx_days = _days("CONTEXT_RETENTION_DAYS")
+    if ctx_days > 0:
+        targets.append(("context_events", ContextEvent, ContextEvent.created_at, ctx_days, None))
+        targets.append(("context_blobs", ContextBlob, ContextBlob.created_at, ctx_days, None))
+        targets.append(("context_sessions", ContextSession, ContextSession.updated_at, ctx_days, None))
 
     return targets
 

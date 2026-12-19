@@ -30,6 +30,7 @@ import { Route as AdminSpendRouteImport } from './routes/_admin/spend'
 import { Route as AdminUsersRouteImport } from './routes/_admin/users'
 import { Route as OauthConsentRouteImport } from './routes/oauth.consent'
 import { Route as AdminObserveAlertsRouteImport } from './routes/_admin/observe/alerts'
+import { Route as AdminObserveContextRouteImport } from './routes/_admin/observe/context'
 import { Route as AdminObserveInfrastructureRouteImport } from './routes/_admin/observe/infrastructure'
 import { Route as AdminObserveTracesRouteImport } from './routes/_admin/observe/traces'
 import { Route as AdminPlaygroundIndexRouteImport } from './routes/_admin/playground/index'
@@ -149,6 +150,11 @@ const AdminObserveInfrastructureRoute =
     path: '/observe/infrastructure',
     getParentRoute: () => AdminRoute,
   } as any)
+const AdminObserveContextRoute = AdminObserveContextRouteImport.update({
+  id: '/observe/context',
+  path: '/observe/context',
+  getParentRoute: () => AdminRoute,
+} as any)
 const AdminObserveTracesRoute = AdminObserveTracesRouteImport.update({
   id: '/observe/traces',
   path: '/observe/traces',
@@ -207,6 +213,7 @@ export interface FileRoutesByFullPath {
   '/users': typeof AdminUsersRoute
   '/oauth/consent': typeof OauthConsentRoute
   '/observe/alerts': typeof AdminObserveAlertsRoute
+  '/observe/context': typeof AdminObserveContextRoute
   '/observe/infrastructure': typeof AdminObserveInfrastructureRoute
   '/observe/traces': typeof AdminObserveTracesRoute
   '/playground/chat': typeof AdminPlaygroundChatRoute
@@ -237,6 +244,7 @@ export interface FileRoutesByTo {
   '/oauth/consent': typeof OauthConsentRoute
   '/': typeof AdminIndexRoute
   '/observe/alerts': typeof AdminObserveAlertsRoute
+  '/observe/context': typeof AdminObserveContextRoute
   '/observe/infrastructure': typeof AdminObserveInfrastructureRoute
   '/observe/traces': typeof AdminObserveTracesRoute
   '/playground/chat': typeof AdminPlaygroundChatRoute
@@ -269,6 +277,7 @@ export interface FileRoutesById {
   '/oauth/consent': typeof OauthConsentRoute
   '/_admin/': typeof AdminIndexRoute
   '/_admin/observe/alerts': typeof AdminObserveAlertsRoute
+  '/_admin/observe/context': typeof AdminObserveContextRoute
   '/_admin/observe/infrastructure': typeof AdminObserveInfrastructureRoute
   '/_admin/observe/traces': typeof AdminObserveTracesRoute
   '/_admin/playground/chat': typeof AdminPlaygroundChatRoute
@@ -301,6 +310,7 @@ export interface FileRouteTypes {
     | '/users'
     | '/oauth/consent'
     | '/observe/alerts'
+    | '/observe/context'
     | '/observe/infrastructure'
     | '/observe/traces'
     | '/playground/chat'
@@ -331,6 +341,7 @@ export interface FileRouteTypes {
     | '/oauth/consent'
     | '/'
     | '/observe/alerts'
+    | '/observe/context'
     | '/observe/infrastructure'
     | '/observe/traces'
     | '/playground/chat'
@@ -362,6 +373,7 @@ export interface FileRouteTypes {
     | '/oauth/consent'
     | '/_admin/'
     | '/_admin/observe/alerts'
+    | '/_admin/observe/context'
     | '/_admin/observe/infrastructure'
     | '/_admin/observe/traces'
     | '/_admin/playground/chat'
@@ -537,6 +549,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminObserveInfrastructureRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/_admin/observe/context': {
+      id: '/_admin/observe/context'
+      path: '/observe/context'
+      fullPath: '/observe/context'
+      preLoaderRoute: typeof AdminObserveContextRouteImport
+      parentRoute: typeof AdminRoute
+    }
     '/_admin/observe/traces': {
       id: '/_admin/observe/traces'
       path: '/observe/traces'
@@ -605,6 +624,7 @@ interface AdminRouteChildren {
   AdminUsersRoute: typeof AdminUsersRoute
   AdminIndexRoute: typeof AdminIndexRoute
   AdminObserveAlertsRoute: typeof AdminObserveAlertsRoute
+  AdminObserveContextRoute: typeof AdminObserveContextRoute
   AdminObserveInfrastructureRoute: typeof AdminObserveInfrastructureRoute
   AdminObserveTracesRoute: typeof AdminObserveTracesRoute
   AdminPlaygroundChatRoute: typeof AdminPlaygroundChatRoute
@@ -631,6 +651,7 @@ const AdminRouteChildren: AdminRouteChildren = {
   AdminUsersRoute: AdminUsersRoute,
   AdminIndexRoute: AdminIndexRoute,
   AdminObserveAlertsRoute: AdminObserveAlertsRoute,
+  AdminObserveContextRoute: AdminObserveContextRoute,
   AdminObserveInfrastructureRoute: AdminObserveInfrastructureRoute,
   AdminObserveTracesRoute: AdminObserveTracesRoute,
   AdminPlaygroundChatRoute: AdminPlaygroundChatRoute,

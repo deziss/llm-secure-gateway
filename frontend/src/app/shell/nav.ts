@@ -13,6 +13,7 @@ import {
   FlaskConical,
   FolderKey,
   History,
+  Layers,
   Link2,
   type LucideIcon,
   MessageSquare,
@@ -84,6 +85,7 @@ export const NAV: NavGroup[] = [
         cap: "observability_live",
         proCap: "observability",
       },
+      { label: "Context", icon: Layers, to: "/observe/context", minRole: "manager" },
       { label: "Reports", icon: FileBarChart, to: "/reports", minRole: "manager" },
       {
         label: "Alerts",

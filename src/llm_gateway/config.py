@@ -136,6 +136,33 @@ CONTEXT_RECOVERY_ENABLED = os.getenv("CONTEXT_RECOVERY_ENABLED", "false").lower(
 # (services/context_window.middle_trim). Settings row CONTEXT_TRIM_ENABLED wins.
 CONTEXT_TRIM_ENABLED = os.getenv("CONTEXT_TRIM_ENABLED", "false").lower() == "true"
 
+# ---------------------------------------------------------------------------
+# Redis Context Manager (src/llm_gateway/context/)
+# ---------------------------------------------------------------------------
+# Modes:
+#   off          - pass-through (default; zero behaviour change)
+#   observe      - resolve sessions, count tokens, record metrics/events only
+#   clear_tools  - Tier 1: reversible tool-result clearing (no LLM call)
+#   compact      - Tier 1 + Tier 2: epoch-pinned background summarization
+#   hybrid       - Tier 1 + Tier 2 + Tier 3: tail-appended hybrid retrieval
+CONTEXT_MEMORY_MODE = os.getenv("CONTEXT_MEMORY_MODE", "off").strip().lower()
+if CONTEXT_MEMORY_MODE not in ("off", "observe", "clear_tools", "compact", "hybrid"):
+    logger.warning("Invalid CONTEXT_MEMORY_MODE=%r, using 'off'", CONTEXT_MEMORY_MODE)
+    CONTEXT_MEMORY_MODE = "off"
+CONTEXT_ISOLATE_AGENTS = os.getenv("CONTEXT_ISOLATE_AGENTS", "true").lower() == "true"
+CONTEXT_REDIS_URL = os.getenv("CONTEXT_REDIS_URL", "").strip()
+CONTEXT_SESSION_TTL_DAYS = _bounded_int("CONTEXT_SESSION_TTL_DAYS", 7, 1, 365)
+CONTEXT_RETENTION_DAYS = _bounded_int("CONTEXT_RETENTION_DAYS", 30, 0, 3650)
+CONTEXT_BLOB_MIN_BYTES = _bounded_int("CONTEXT_BLOB_MIN_BYTES", 2048, 256, 1024 * 1024)
+CONTEXT_KEEP_RECENT_TOOL_PAIRS = _bounded_int("CONTEXT_KEEP_RECENT_TOOL_PAIRS", 4, 1, 64)
+CONTEXT_KEEP_RECENT_TURNS = _bounded_int("CONTEXT_KEEP_RECENT_TURNS", 8, 2, 128)
+CONTEXT_BG_SUMMARY_PCT = _bounded_int("CONTEXT_BG_SUMMARY_PCT", 55, 20, 95)
+CONTEXT_COMPACT_TRIGGER_PCT = _bounded_int("CONTEXT_COMPACT_TRIGGER_PCT", 65, 30, 95)
+CONTEXT_TARGET_PCT = _bounded_int("CONTEXT_TARGET_PCT", 45, 10, 90)
+CONTEXT_SUMMARY_MODEL = os.getenv("CONTEXT_SUMMARY_MODEL", "").strip()
+CONTEXT_EMBEDDING_MODEL = os.getenv("CONTEXT_EMBEDDING_MODEL", "").strip()
+CONTEXT_TOKENIZE_ENABLED = os.getenv("CONTEXT_TOKENIZE_ENABLED", "false").lower() == "true"
+
 # Secret encryption for backend API keys at rest (services/secret_crypto.py).
 # A Fernet key; empty = ephemeral fallback (keys won't survive restart).
 GATEWAY_SECRET_KEY = os.getenv("GATEWAY_SECRET_KEY", "")

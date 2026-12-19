@@ -222,11 +222,19 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).warning("prompt validation service unavailable: %s", exc)
 
+    # Redis Context Manager (RCM) leader-only background compaction worker
+    ctx_task = None
+    try:
+        from .context.compactor import compaction_loop
+        ctx_task = asyncio.create_task(compaction_loop())
+    except Exception as exc:
+        logging.getLogger(__name__).warning("context compaction worker unavailable: %s", exc)
+
     try:
         yield
     finally:
         fed_task.cancel()
-        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, cache_bus_task):
+        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, ctx_task, cache_bus_task):
             if t is not None:
                 t.cancel()
         await flush_all_buffers()
@@ -358,6 +366,8 @@ app.include_router(audit_router)
 app.include_router(dashboard_router)
 from .routers.reports import router as reports_router
 app.include_router(reports_router)
+from .routers.context import router as context_router
+app.include_router(context_router)
 app.include_router(bots_router)
 app.include_router(aliases_router)
 app.include_router(spend_router)

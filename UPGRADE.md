@@ -1,5 +1,16 @@
 # Upgrade Guide
 
+## Upgrading to 2.10.0: Redis Context Manager (RCM)
+
+Run migrations (`python scripts/migrate.py`, or let the `migrate` container run on start): `032_context_sessions` adds `context_sessions`, `context_blobs`, and `context_events` (additive, downgrade supported).
+
+- **Redis isolation (recommended for prod)**: `docker-compose.prod.yml` adds an optional `--profile context-redis` service running `redis:8.12.0-alpine` with `--appendonly yes --maxmemory-policy noeviction` so active coding-agent sessions are never LRU-evicted by the cache instance. Enable it with `--profile context-redis` and set `CONTEXT_REDIS_URL=redis://context-redis:6379/0` in `.env`.
+- **Defaults**:
+  - `config.py` keeps `CONTEXT_MEMORY_MODE=off` for bare/dev checkouts (no unexpected prompt mutation).
+  - `docker-compose.prod.yml` defaults to `CONTEXT_MEMORY_MODE=compact` and `CONTEXT_ISOLATE_AGENTS=true` with thresholds tuned for 155K coding-agent requests on 262K windows (`CONTEXT_BG_SUMMARY_PCT=55`, `CONTEXT_COMPACT_TRIGGER_PCT=65`, `CONTEXT_TARGET_PCT=45`, `CONTEXT_BLOB_MIN_BYTES=2048`).
+  - Settings can also be tuned live at **Observe › Context › Settings** (admin only).
+- **No breaking API changes**: Existing clients continue to work unchanged; sending `x-llm-gateway-session-id` (plus `x-llm-gateway-agent`, `x-llm-gateway-parent-agent`, and `x-llm-gateway-run-id` for subagents) gives each agent and subagent its own isolated memory.
+
 ## Upgrading to 2.9.2: form fields line up again
 
 Frontend-only change. Pull the `frontend` image (or rebuild) and restart that service; the gateway and agent move to 2.9.2 with no behaviour change and no migration.

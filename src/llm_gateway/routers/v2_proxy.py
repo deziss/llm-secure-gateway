@@ -595,6 +595,15 @@ async def dynamic_proxy(
         # before dispatch, so a prompt that cannot fit never waits on the upstream.
         ctx_report: dict = {}
         if isinstance(body, dict) and isinstance(body.get("messages"), list):
+            from ..context import prepare_context
+            _rcm = await prepare_context(
+                request=request, body=body, model=model or "unknown", backend=backend,
+                headers=headers, session=session, owner_id=owner_id,
+                config_service=config_service,
+            )
+            body = _rcm.body
+            ctx_report.update(_rcm.headers)
+
             from ..services.context_recovery_dispatch import preflight_context, record_context_reject
             ctx = await preflight_context(
                 request=request, body=body, path=path, model=model or "unknown", backend=backend,

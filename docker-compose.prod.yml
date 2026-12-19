@@ -147,6 +147,24 @@ services:
     - CONTEXT_RECOVERY_MAX_CHUNKS=${CONTEXT_RECOVERY_MAX_CHUNKS:-12}
     - CONTEXT_RECOVERY_SUMMARY_TOKENS=${CONTEXT_RECOVERY_SUMMARY_TOKENS:-512}
     - CONTEXT_TRIM_ENABLED=${CONTEXT_TRIM_ENABLED:-false}
+    # Redis Context Manager (coding agents, tuned for 155K requests on 262K models).
+    # Keep each agent & subagent in its own isolated context namespace.
+    # Start dedicated non-evicting Redis with: --profile context-redis
+    # and set CONTEXT_REDIS_URL=redis://context-redis:6379/0 in .env.
+    - CONTEXT_MEMORY_MODE=${CONTEXT_MEMORY_MODE:-compact}
+    - CONTEXT_ISOLATE_AGENTS=${CONTEXT_ISOLATE_AGENTS:-true}
+    - CONTEXT_REDIS_URL=${CONTEXT_REDIS_URL:-}
+    - CONTEXT_SESSION_TTL_DAYS=${CONTEXT_SESSION_TTL_DAYS:-7}
+    - CONTEXT_RETENTION_DAYS=${CONTEXT_RETENTION_DAYS:-30}
+    - CONTEXT_BLOB_MIN_BYTES=${CONTEXT_BLOB_MIN_BYTES:-2048}
+    - CONTEXT_KEEP_RECENT_TOOL_PAIRS=${CONTEXT_KEEP_RECENT_TOOL_PAIRS:-4}
+    - CONTEXT_KEEP_RECENT_TURNS=${CONTEXT_KEEP_RECENT_TURNS:-10}
+    - CONTEXT_BG_SUMMARY_PCT=${CONTEXT_BG_SUMMARY_PCT:-55}
+    - CONTEXT_COMPACT_TRIGGER_PCT=${CONTEXT_COMPACT_TRIGGER_PCT:-65}
+    - CONTEXT_TARGET_PCT=${CONTEXT_TARGET_PCT:-45}
+    - CONTEXT_SUMMARY_MODEL=${CONTEXT_SUMMARY_MODEL:-}
+    - CONTEXT_EMBEDDING_MODEL=${CONTEXT_EMBEDDING_MODEL:-}
+    - CONTEXT_TOKENIZE_ENABLED=${CONTEXT_TOKENIZE_ENABLED:-false}
     - LOG_LEVEL=${LOG_LEVEL:-info}
     # Loop left unset on purpose: uvicorn's default "auto" selects uvloop
     # (installed via uvicorn[standard]). Setting UVICORN_LOOP here would now really
@@ -298,6 +316,25 @@ services:
     restart: unless-stopped
 
   # ==========================================================================
+  # Optional: Dedicated Context Memory Redis (enable with --profile context-redis)
+  # Uses noeviction + AOF so active coding-agent sessions are never LRU-evicted.
+  # Set CONTEXT_REDIS_URL=redis://context-redis:6379/0 in .env to activate.
+  # ==========================================================================
+  context-redis:
+    image: redis:8.12.0-alpine
+    container_name: llm-gateway-context-redis
+    profiles: ["context-redis"]
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    volumes:
+      - context_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  # ==========================================================================
   # Optional: PgBouncer (enable with --profile pgbouncer)
   # Set PGBOUNCER_URL=postgresql+asyncpg://gateway:password@pgbouncer:6432/gateway_db in .env
   # ==========================================================================
@@ -379,6 +416,7 @@ services:
 volumes:
   postgres18_data:
   postgres18_replica_data:
+  context_redis_data:
 networks:
   default:
     name: llm_secure_gateway_prod_default_net

@@ -186,7 +186,74 @@ async def _tools_list(ctx: _Ctx) -> tuple[list[dict], list[dict]]:
             tool = dict(defn)
             tool["name"] = registry.aggregated_name(server.slug, name) if ctx.slug is None else name
             out.append(tool)
+    if ctx.slug is None and await _context_tool_enabled(ctx):
+        out.append(_CONTEXT_RETRIEVE_TOOL)
     return out, unconnected
+
+
+_CONTEXT_RETRIEVE_TOOL: dict[str, Any] = {
+    "name": "gateway_context_retrieve",
+    "description": (
+        "Retrieve an archived tool output or historical turn by ref_id, or run "
+        "hybrid keyword/path search over your session's archived context memories."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "ref_id": {"type": "string", "description": "Exact archived reference id (e.g. ctx_abcd1234)."},
+            "session_id": {"type": "string", "description": "Session id to search when ref_id is omitted."},
+            "query": {"type": "string", "description": "Search query (paths, symbols, git URLs, keywords)."},
+            "top_k": {"type": "integer", "description": "Max search results (default 5)."},
+        },
+    },
+}
+
+
+async def _context_tool_enabled(ctx: _Ctx) -> bool:
+    try:
+        from ..context.settings import load_context_config
+        from ..services.config_service import get_config_service
+
+        cfg = await load_context_config(get_config_service(), ctx.session, owner_id=ctx.owner_id)
+        return cfg.enabled
+    except Exception:
+        return False
+
+
+async def _handle_context_retrieve(ctx: _Ctx, msg_id: Any, arguments: Any) -> JSONResponse:
+    from ..context import ContextStore, format_retrieved_block, rank_memories
+
+    args = arguments if isinstance(arguments, dict) else {}
+    owner_id = ctx.owner_id or ""
+    if not owner_id:
+        return _finish(ctx, msg_id, {
+            "content": [{"type": "text", "text": "Tenant owner_id required for context retrieval."}],
+            "isError": True,
+        })
+    store = ContextStore()
+    ref_id = args.get("ref_id")
+    if isinstance(ref_id, str) and ref_id.strip():
+        blob = await store.get_blob(owner_id, ref_id.strip(), db=ctx.session)
+        if blob is None:
+            return _finish(ctx, msg_id, {
+                "content": [{"type": "text", "text": f"Archived reference {ref_id!r} not found."}],
+                "isError": True,
+            })
+        return _finish(ctx, msg_id, {
+            "content": [{"type": "text", "text": blob.get("content") or ""}],
+        })
+    session_id = str(args.get("session_id") or "").strip()
+    query = str(args.get("query") or "").strip()
+    if not session_id or not query:
+        return _finish(ctx, msg_id, {
+            "content": [{"type": "text", "text": "Provide either ref_id, or both session_id and query."}],
+            "isError": True,
+        })
+    top_k = max(1, min(10, int(args.get("top_k") or 5)))
+    candidates = await store.list_blobs(owner_id, session_id, limit=100, db=ctx.session)
+    ranked = rank_memories(query, candidates, top_k=top_k, token_budget=4000)
+    text = format_retrieved_block(ranked) if ranked else "No matching archived memories found."
+    return _finish(ctx, msg_id, {"content": [{"type": "text", "text": text}]})
 
 
 def _connect_required(ctx: _Ctx, msg_id: Any, exc: UpstreamAuthRequired) -> JSONResponse:
@@ -256,6 +323,8 @@ def _record_step(ctx: _Ctx, slug: str, tool: str, ok: bool, dur_ms: float, error
 
 async def _tools_call(ctx: _Ctx, msg_id: Any, params: dict) -> JSONResponse:
     name = params.get("name")
+    if ctx.slug is None and name == "gateway_context_retrieve" and await _context_tool_enabled(ctx):
+        return await _handle_context_retrieve(ctx, msg_id, params.get("arguments"))
     if ctx.slug is None:
         parts = registry.split_aggregated_name(name)
         if parts is None:

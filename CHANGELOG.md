@@ -1,3 +1,20 @@
+## [2.10.0] - 2026-12-19
+
+Release Notes: Redis Context Manager (RCM) for long-horizon coding agents with per-agent/per-subagent context isolation, reversible tool-result clearing, epoch-pinned compaction, hybrid retrieval, built-in MCP recall tool (`gateway_context_retrieve`), and the **Observe › Context** UI panel (`/observe/context`). Gateway, frontend and `llm-gpu-agent` are 2.10.0; needs migration `032_context_sessions` ([UPGRADE.md](UPGRADE.md)).
+
+### ✨ Added
+
+- **Redis Context Manager (`src/llm_gateway/context/`)**:
+  - Tenant-isolated (`owner_id` / `tenant_hash`) hybrid Redis 8 + PostgreSQL store with Redis Streams (`MAXLEN ~ 2000`), atomic Lua CAS epoch promotion (`memory_version`), distributed compaction locks, zlib-compressed durable blob archive (`context_blobs`), and fail-open degradation when Redis is unreachable.
+  - **Per-agent & per-subagent isolation** (`CONTEXT_ISOLATE_AGENTS=true`): namespaces session keys by `parent_agent`, `agent`, and explicit `run_id` so parent coding agents and their subagents never collide or pollute each other's context even when sharing `x-llm-gateway-session-id`.
+  - **Tier 1 reversible tool-result clearing** (`tool_clear.py`): replaces stale large OpenAI `role="tool"` and Anthropic `tool_result` outputs with compact `ref_id` stubs without breaking `tool_call_id` / `tool_use_id` pairs (zero LLM call).
+  - **Tier 2 epoch-pinned compaction** (`compactor.py`): preserves an immutable system prefix and updates working summaries only at versioned epoch boundaries to protect vLLM Automatic Prefix Caching, with deterministic extractive fallback and a leader-gated background `compaction_loop`.
+  - **Tier 3 hybrid retrieval** (`retrieval.py`): exact identifier/path/URL matching + tag filters + optional cosine vector similarity with MemTrace-style provenance tags (`ref=`, `repo_rev=`, `captured=`), tail-appended before the final user message.
+  - **Admin API & MCP recall**: registered `/admin/context/{metrics,settings,sessions,sessions/{session_id},sessions/{session_id}/compact,sessions/{session_id}/retrieve}` and exposed `gateway_context_retrieve` on `POST /mcp` when `CONTEXT_MEMORY_MODE != "off"`.
+  - **Observe › Context UI** (`/observe/context`): KPI strip, searchable/sortable sessions table, detail drawer with epoch summary, hybrid / `ref_id` retrieval, event audit trail, admin delete, and full settings form.
+  - **Retention & prod Compose defaults**: added `CONTEXT_RETENTION_DAYS` (default `30`) to `retention_service.py`, added the optional `context-redis` service profile (`redis:8.12.0-alpine`, `--appendonly yes --maxmemory-policy noeviction`), and tuned `docker-compose.prod.yml` / `.env.example` for 155K coding-agent requests on 262K models (`CONTEXT_MEMORY_MODE=compact`, `CONTEXT_BG_SUMMARY_PCT=55`, `CONTEXT_COMPACT_TRIGGER_PCT=65`, `CONTEXT_TARGET_PCT=45`).
+- **Database migration `032_context_sessions`**: adds `context_sessions`, `context_blobs`, and `context_events` (idempotent, downgrade supported).
+
 ## [2.9.2] - 2026-12-16
 
 Release Notes: paired form fields line up again. A Field with a hint next to one without pushed the second field's input down by a row — most visible in Edit project, where **Type** sat below **Contact email**. Gateway, frontend and `llm-gpu-agent` are 2.9.2; no migration. This release is frontend-only.

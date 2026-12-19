@@ -5,7 +5,7 @@ from sqlalchemy import DateTime, String, TypeDecorator
 from sqlalchemy import Enum as SAEnum
 from sqlmodel import SQLModel, Field, Column, Relationship
 from pydantic import computed_field, model_validator
-from sqlalchemy import JSON, UniqueConstraint, Index, Text, text as sa_text
+from sqlalchemy import JSON, LargeBinary, UniqueConstraint, Index, Text, text as sa_text
 from datetime import datetime, timezone
 
 # All timestamp columns in this database are `TIMESTAMP WITHOUT TIME ZONE` and
@@ -925,6 +925,77 @@ class PromptExemplar(SQLModel, table=True):
     source: Optional[str] = Field(default=None, description="Where the exemplar came from (red-team, ticket, ...)")
     is_active: bool = Field(default=True, index=True)
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+
+
+class ContextSession(SQLModel, table=True):
+    """Durable state for one tenant-isolated coding-agent / chat context session."""
+    __tablename__ = "context_sessions"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "session_id", name="uq_context_sessions_owner_session"),
+        Index("ix_context_sessions_updated_at", "updated_at"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    tenant_hash: str = Field(max_length=32, index=True)
+    owner_id: str = Field(max_length=128, index=True)
+    session_id: str = Field(max_length=128, index=True)
+    model: str = Field(default="", max_length=128)
+    max_context_tokens: Optional[int] = None
+    current_tokens: int = Field(default=0)
+    epoch: int = Field(default=0)
+    memory_version: int = Field(default=1)
+    prefix_hash: Optional[str] = Field(default=None, max_length=64)
+    compaction_count: int = Field(default=0)
+    tokens_saved_total: int = Field(default=0)
+    active_task: Optional[str] = Field(default=None, max_length=500)
+    summary_json: Optional[dict] = Field(default=None, sa_column=Column(JSON))
+    last_compaction_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+    updated_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+
+
+class ContextBlob(SQLModel, table=True):
+    """Reversible archive for cleared tool outputs, turns, and durable memory snippets."""
+    __tablename__ = "context_blobs"
+    __table_args__ = (
+        Index("ix_context_blobs_owner_session", "owner_id", "session_id"),
+    )
+
+    ref_id: str = Field(primary_key=True, max_length=64)
+    owner_id: str = Field(max_length=128, index=True)
+    session_id: str = Field(max_length=128, index=True)
+    kind: str = Field(default="tool_output", max_length=32, description="tool_output|turn|memory")
+    tool_name: Optional[str] = Field(default=None, max_length=128)
+    tool_call_id: Optional[str] = Field(default=None, max_length=128)
+    content_type: str = Field(default="text/plain", max_length=64)
+    byte_size: int = Field(default=0)
+    token_estimate: int = Field(default=0)
+    summary_stub: str = Field(default="", max_length=512)
+    content_compressed: Optional[bytes] = Field(default=None, sa_column=Column(LargeBinary, nullable=True))
+    meta_json: Optional[dict] = Field(default=None, sa_column=Column(JSON))
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False), index=True)
+    expires_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False), index=True)
+
+
+class ContextEvent(SQLModel, table=True):
+    """Audit trail of context observations, tool clearing, compactions, and forks."""
+    __tablename__ = "context_events"
+    __table_args__ = (
+        Index("ix_context_events_owner_session", "owner_id", "session_id"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    owner_id: str = Field(max_length=128, index=True)
+    session_id: str = Field(max_length=128, index=True)
+    epoch: int = Field(default=0)
+    strategy: str = Field(default="observe", max_length=32)
+    tokens_before: int = Field(default=0)
+    tokens_after: int = Field(default=0)
+    items_affected: int = Field(default=0)
+    cache_hit_tokens: Optional[int] = None
+    duration_ms: float = Field(default=0.0)
+    detail: Optional[str] = Field(default=None, max_length=512)
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False), index=True)
 
 
 # Pre-v0.13 names, kept so existing imports and plugins keep working.

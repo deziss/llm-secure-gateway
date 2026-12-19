@@ -227,6 +227,15 @@ async def anthropic_messages_endpoint(
     # Digest is chat-only, so it is not offered on this route.
     _ctx_report: dict = {}
     if isinstance(body, dict) and "messages" in body:
+        from ..context import prepare_context
+        _rcm = await prepare_context(
+            request=request, body=body, model=model, backend=backend,
+            headers=dict(request.headers), session=session, owner_id=owner_id,
+            config_service=config_service,
+        )
+        body = _rcm.body
+        _ctx_report.update(_rcm.headers)
+
         from ..services.context_recovery_dispatch import preflight_context, record_context_reject
         ctx = await preflight_context(
             request=request, body=body, path="/v1/messages", model=model, backend=backend,
@@ -936,6 +945,17 @@ async def _proxy_request_core(
     # 1e. Context window (services/context_window): when the prompt cannot fit the
     # model's window, fall back to a larger model, trim, digest, or reject clearly.
     if isinstance(body, dict) and "messages" in body:
+        from ..context import prepare_context
+        _rcm = await prepare_context(
+            request=request, body=body, model=model, backend=backend,
+            headers=headers, session=session, owner_id=owner_id,
+            config_service=config_service,
+        )
+        body = _rcm.body
+        if _rcm.mutated:
+            body_compressed = True
+        recovery_headers.update(_rcm.headers)
+
         from ..services.context_recovery_dispatch import preflight_context, record_context_reject
         ctx = await preflight_context(
             request=request, body=body, path=path, model=model, backend=backend,
