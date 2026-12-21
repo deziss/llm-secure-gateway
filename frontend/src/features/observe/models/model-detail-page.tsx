@@ -78,6 +78,17 @@ export function ModelDetailPage() {
     ts,
   );
 
+  const liveTokS = useMemo(() => {
+    if (row?.tokS != null && row.tokS > 0) return row.tokS;
+    if (timeframe === "1s" && entry) {
+      if (entry.tok_s_throughput_live != null && entry.tok_s_throughput_live > 0)
+        return entry.tok_s_throughput_live;
+      if (entry.tok_s_throughput != null && entry.tok_s_throughput > 0)
+        return entry.tok_s_throughput;
+    }
+    return row?.tokS ?? null;
+  }, [row?.tokS, timeframe, entry]);
+
   const totals = useMemo(() => {
     const requests = series.reduce((a, p) => a + p.requests, 0);
     const errors = series.reduce((a, p) => a + p.errors, 0);
@@ -189,7 +200,7 @@ export function ModelDetailPage() {
         <Stat label="Live KV cache" value={row?.kv == null ? "—" : `${num(row.kv)}%`} />
         <Stat
           label="Live tok/s"
-          value={row?.tokS == null ? "—" : fmtFixed(row.tokS, 1)}
+          value={liveTokS == null ? "—" : fmtFixed(liveTokS, 1)}
           sub={row?.queue != null ? `queue ${num(row.queue)}` : undefined}
         />
       </dl>

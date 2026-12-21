@@ -178,6 +178,19 @@ const RANK: Record<FlapTone, number> = { down: 0, warn: 1, ok: 2, idle: 3 };
 const byWorst = (a: BoardRow, b: BoardRow) =>
   RANK[a.tone] - RANK[b.tone] || a.name.localeCompare(b.name);
 
+/** Pick the best live tok/s figure: positive engine rate, else gateway live (10 s), else 60 s. */
+export function pickLiveTokS(m: {
+  server_tok_s?: number | null;
+  tok_s_throughput_live?: number | null;
+  tok_s_throughput?: number | null;
+}): number | null {
+  if (m.server_tok_s != null && m.server_tok_s > 0) return m.server_tok_s;
+  if (m.tok_s_throughput_live != null && m.tok_s_throughput_live > 0)
+    return m.tok_s_throughput_live;
+  if (m.tok_s_throughput != null && m.tok_s_throughput > 0) return m.tok_s_throughput;
+  return m.server_tok_s ?? m.tok_s_throughput_live ?? m.tok_s_throughput ?? null;
+}
+
 export function modelRows(live: ObsLive): BoardRow[] {
   const servers = new Map(live.servers.map((s) => [s.name, s]));
   return live.models
@@ -193,7 +206,7 @@ export function modelRows(live: ObsLive): BoardRow[] {
         ttft: m.ttft_p50_ms,
         kv: m.kv_cache_pct,
         queue: m.server_waiting ?? m.waiting,
-        tokS: m.server_tok_s ?? m.tok_s_throughput,
+        tokS: pickLiveTokS(m),
         latency: null,
         platforms: platformsFor(m, live.deployments),
       };

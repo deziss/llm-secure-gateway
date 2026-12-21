@@ -1,5 +1,9 @@
 # Upgrade Guide
 
+## Upgrading to 2.11.1: Live tok/s fallback fix
+
+No migration required. Pull the `gateway` and `frontend` images (or rebuild) and restart both; gateway, frontend and `llm-gpu-agent` move to 2.11.1.
+
 ## Upgrading to 2.11.0: RCM Enterprise Hardening & Tool-Name Guard
 
 Run migrations (`python scripts/migrate.py`, or let the `migrate` container run on start): `033_context_hardening` adds `prefix_len` (`INTEGER NOT NULL DEFAULT 0`) to `context_sessions` (additive, SQLite + Postgres compatible, downgrade supported).

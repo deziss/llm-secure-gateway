@@ -7,7 +7,7 @@ import { Flap } from "@/components/ui/flap";
 import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page";
 import { Segmented } from "@/components/ui/segmented";
 import { Skeleton } from "@/components/ui/skeleton";
-import { modelRows } from "@/features/dashboard/fleet";
+import { modelRows, pickLiveTokS } from "@/features/dashboard/fleet";
 import { historyQuery } from "@/features/observability/api";
 import { fmtFixed } from "@/features/observability/fmt";
 import { LockedPanel } from "@/features/observability/locked";
@@ -295,10 +295,8 @@ export function ModelsPage() {
         id: "toks",
         header: "Tok/s",
         align: "right",
-        value: (m) => m.server_tok_s ?? m.tok_s_throughput,
-        cell: (m) => (
-          <span className="readout">{num(m.server_tok_s ?? m.tok_s_throughput, 1)}</span>
-        ),
+        value: (m) => pickLiveTokS(m),
+        cell: (m) => <span className="readout">{num(pickLiveTokS(m), 1)}</span>,
       },
       {
         id: "tok_live",

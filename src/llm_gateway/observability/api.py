@@ -296,9 +296,13 @@ def _totals(instances: list[dict]) -> dict:
     vram_total = sum(total) if total else None
     def _best(inst: dict, server_field: str, gateway_field: str) -> float:
         # Per-model server figures cover direct clients too; server-wide ones can't be split
-        # across models, so those rows use what the gateway saw.
+        # across models, so those rows use what the gateway saw. Fall back to the gateway
+        # figure when the server reports None or 0.0 while gateway traffic is non-zero.
         v = inst.get(server_field) if inst.get("server_scope") == "model" else None
-        return float(v) if v is not None else float(inst.get(gateway_field) or 0.0)
+        gw = float(inst.get(gateway_field) or 0.0)
+        if v is not None and (float(v) > 0.0 or gw <= 0.0):
+            return float(v)
+        return gw
 
     return {
         "rps_60s": round(sum(_best(i, "server_rps", "rps_60s") for i in instances), 3),

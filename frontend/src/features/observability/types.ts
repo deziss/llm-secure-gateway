@@ -167,6 +167,7 @@ export interface HistoryModel {
   errors: number;
   error_rate_pct: number;
   tok_s_throughput: number | null;
+  tok_s_throughput_live?: number | null;
   total_tokens: number;
   itl_ms: number | null;
   series: HistoryPoint[];

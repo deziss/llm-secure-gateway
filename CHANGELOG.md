@@ -1,3 +1,12 @@
+## [2.11.1] - 2026-12-21
+
+Release Notes: Fixed live `tok/s` displaying `0.0` across the Dashboard FleetBoard, Models table, Groups totals, and Model detail page when the engine reported `server_tok_s: 0.0` while gateway traffic was actively streaming. Gateway, frontend and `llm-gpu-agent` are 2.11.1; no migration.
+
+### 🐛 Fixed
+
+- **Live `tok/s` fallback (`frontend/src/features/dashboard/fleet.ts`, `models-page.tsx`, `model-detail-page.tsx`, `types.ts`)**: added `pickLiveTokS(m)` preferring positive `server_tok_s` → positive `tok_s_throughput_live` (10 s) → positive `tok_s_throughput` (60 s), instead of `server_tok_s ?? tok_s_throughput` which stopped at `0.0`. Added `1s` history summary fallback on the Model detail **Live tok/s** KPI tile.
+- **Groups view totals (`src/llm_gateway/observability/api.py`)**: updated `_best()` inside `_totals()` so a `0.0` engine metric falls back to the positive gateway-measured value.
+
 ## [2.11.0] - 2026-12-19
 
 Release Notes: Enterprise hardening for the Redis Context Manager (RCM) and tool-call guard — atomic Lua lock release, Fernet blob encryption at rest, Redis-backed HA compaction queue with DLQ, `CONTEXT_SUMMARY_MODEL` LLM summarization, streaming & non-streaming tool-name guard, prefix-cache hit tracking, RBAC owner scoping, audit logging, and GDPR tenant purge. Gateway, frontend and `llm-gpu-agent` are 2.11.0; needs migration `033_context_hardening` ([UPGRADE.md](UPGRADE.md)).
