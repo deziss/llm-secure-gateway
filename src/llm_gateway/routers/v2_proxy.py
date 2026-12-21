@@ -96,6 +96,16 @@ async def get_federated_models(
     return {"object": "list", "data": models_list}
 
 
+@router.api_route("/v1/models", methods=["POST", "PUT", "DELETE", "PATCH"])
+async def disallow_v2_models_mutations() -> None:
+    """Explicitly reject non-GET methods on /v1/models before catch-all dynamic routes."""
+    raise HTTPException(
+        status_code=405,
+        detail="Method Not Allowed on /v1/models; use GET",
+        headers={"Allow": "GET"},
+    )
+
+
 @router.api_route("/direct/{backend_name}/{path:path}", methods=["GET"])
 @router.api_route("/direct/{backend_name}/{path:path}", methods=["POST"])
 @router.api_route("/direct/{backend_name}/{path:path}", methods=["PUT"])
@@ -445,6 +455,16 @@ async def aggregate_v2_openai_models(
                         "owned_by": backend.name,
                     })
     return {"object": "list", "data": models_list}
+
+
+@router.api_route("/provider/{provider}/v1/models", methods=["POST", "PUT", "DELETE", "PATCH"])
+async def disallow_provider_models_mutations(provider: str) -> None:
+    """Explicitly reject non-GET methods on /provider/{provider}/v1/models."""
+    raise HTTPException(
+        status_code=405,
+        detail=f"Method Not Allowed on /provider/{provider}/v1/models; use GET",
+        headers={"Allow": "GET"},
+    )
 
 
 @router.api_route("/provider/{provider}/{path:path}", methods=["GET"])

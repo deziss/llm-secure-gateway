@@ -83,7 +83,7 @@ If Redis is slow or down, the gateway uses its local entries. Routing never fail
 
 | Setting | Default | Range |
 |---|---|---|
-| `ROUTING_STRATEGY` | empty | see the table above |
+| `ROUTING_STRATEGY` | empty in code (`prefix_aware` in `docker-compose.prod.yml`) | see the table above |
 | `PREFIX_AFFINITY_TTL_S` | `600` | 10–86400 seconds |
 | `PREFIX_AFFINITY_MAX_KV_PCT` | `90` | 1–100 |
 

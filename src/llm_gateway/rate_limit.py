@@ -183,17 +183,42 @@ class LocalRateLimiter:
         self.record_tokens(key, tokens)
 
 
+# Atomic sliding-window counter: blends the previous 60s bucket weighted by the
+# remaining fraction of the window with the current bucket to eliminate 2x bursts
+# across minute boundaries while keeping O(1) memory per key.
+_SLIDING_RPM_LUA = """
+local cur_key = KEYS[1]
+local prev_key = KEYS[2]
+local limit = tonumber(ARGV[1])
+local weight = tonumber(ARGV[2])
+
+local prev = tonumber(redis.call('GET', prev_key) or '0')
+local cur = tonumber(redis.call('GET', cur_key) or '0')
+local est = prev * weight + cur
+
+if est + 1 > limit then
+    return {0, cur}
+end
+
+cur = redis.call('INCR', cur_key)
+if cur == 1 then
+    redis.call('EXPIRE', cur_key, 120)
+end
+return {1, cur}
+"""
+
+
 # ---------------------------------------------------------------------------
 # Redis-backed limiter (optional — requires REDIS_URL env var + redis pkg)
 # ---------------------------------------------------------------------------
 class RedisRateLimiter:
     """Sliding-window rate limiter stored in Redis.
 
-    Uses a simple INCR + EXPIRE pattern per minute window.  All Redis I/O
-    goes through ``redis.asyncio`` so hot-path requests never block the
-    event loop.  The connection pool is lazy, so constructing this limiter
-    at import time opens no sockets.  Falls back to LocalRateLimiter on any
-    Redis error.
+    Uses an atomic Lua sliding-window counter per 60-second bucket so minute
+    boundaries cannot produce 2x bursts.  All Redis I/O goes through
+    ``redis.asyncio`` so hot-path requests never block the event loop.  The
+    connection pool is lazy, so constructing this limiter at import time opens
+    no sockets.  Falls back to LocalRateLimiter on any Redis error.
     """
 
     def __init__(self, redis_url: str) -> None:
@@ -212,18 +237,21 @@ class RedisRateLimiter:
             return await self._fallback.check_rate_limit_async(key, limit_rpm)
 
         try:
-            window_key = f"rl:{key}:{int(time.time()) // 60}"
-            pipe = self._redis.pipeline()
-            pipe.incr(window_key)
-            pipe.expire(window_key, 120)
-            results = await pipe.execute()
-            count = results[0]
-
-            if count <= limit_rpm:
+            now = time.time()
+            cur_min = int(now) // 60
+            elapsed = now - (cur_min * 60)
+            weight = max(0.0, (60.0 - elapsed) / 60.0)
+            cur_key = f"rl:{key}:{cur_min}"
+            prev_key = f"rl:{key}:{cur_min - 1}"
+            res = await self._redis.eval(
+                _SLIDING_RPM_LUA, 2, cur_key, prev_key, str(limit_rpm), f"{weight:.6f}"
+            )
+            allowed = bool(int(res[0])) if isinstance(res, (list, tuple)) and res else False
+            if allowed:
                 return True, 0.0
 
-            seconds_left = 60 - (int(time.time()) % 60)
-            return False, float(seconds_left)
+            retry_after = max(1.0, round(60.0 - elapsed, 1))
+            return False, retry_after
         except Exception as exc:
             logger.warning("Redis rate limiter failed (%s), falling back to local", exc)
             self._healthy = False
@@ -350,7 +378,18 @@ class RedisRateLimiter:
 def _create_limiter() -> LocalRateLimiter | RedisRateLimiter:
     redis_url = os.getenv("REDIS_URL")
     if not redis_url:
-        logger.info("REDIS_URL not set — using in-process rate limiter")
+        try:
+            replicas = int(os.getenv("GATEWAY_REPLICAS", "1") or "1")
+        except ValueError:
+            replicas = 1
+        if replicas > 1:
+            logger.warning(
+                "REDIS_URL not set with GATEWAY_REPLICAS=%d — each replica enforces rate/concurrency limits independently (%dx effective RPM burst); enable Redis to share limits",
+                replicas,
+                replicas,
+            )
+        else:
+            logger.info("REDIS_URL not set — using in-process rate limiter")
         return LocalRateLimiter()
 
     try:

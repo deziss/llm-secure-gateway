@@ -1014,8 +1014,10 @@ All errors return JSON:
 
 ## Rate Limiting
 
-Rate limits are enforced per API key **and** per project using a token-bucket algorithm
-(RPM), a 60-second sliding window (TPM) and an in-flight counter (concurrency).
+Rate limits are enforced per API key **and** per project using an atomic Lua sliding-window
+counter in Redis when `REDIS_URL` is set (preventing `2×` bursts across minute boundaries) or
+an in-process token bucket (`LocalRateLimiter`) without Redis, a 60-second sliding window (TPM)
+and an in-flight counter (concurrency).
 
 Each limit resolves in three tiers:
 
@@ -1045,7 +1047,19 @@ and per project:
 ```
 
 With `REDIS_URL` set, all counters are shared across replicas. Without it they are
-per-replica, as they have always been.
+per-replica, and the gateway logs a warning when `GATEWAY_REPLICAS > 1`.
+
+Non-GET methods on `/v1/models` and `/provider/{provider}/v1/models` return `405 Method Not Allowed`
+with `Allow: GET` rather than routing into backend inference permissions.
+
+### Redis Context Manager & Tool-Name Guard (2.10.0–2.11.2)
+
+- **Admin endpoints (`/admin/context/*`)**:
+  - `GET /admin/context/metrics` — live & cumulative RCM metrics (including `avg_prefix_cache_hit_ratio`).
+  - `GET /admin/context/settings`, `PUT /admin/context/settings` (admin) — inspect or tune runtime RCM thresholds, `CONTEXT_SUMMARY_MODEL`, and `CONTEXT_MEMORY_MODE`.
+  - `GET /admin/context/sessions`, `GET /admin/context/sessions/{session_id}`, `POST /admin/context/sessions/{session_id}/compact`, `POST /admin/context/sessions/{session_id}/retrieve`, `DELETE /admin/context/sessions/{session_id}` (manager+, scoped to owned projects; admin sees all).
+  - `DELETE /admin/context/tenants/{owner_id}` (admin-only) — GDPR purge deleting all Redis keys and PostgreSQL rows (`context_events`, `context_blobs`, `context_sessions`) for that owner.
+- **Response headers**: `X-Gateway-Tool-Guard` reports auto-aliased or invalid hallucinated tool-call names (JSON & SSE); `X-Gateway-Empty-Retry: truncated-reasoning` marks thinking-model responses that exhausted `max_tokens` (`finish_reason="length"`) inside reasoning and passed through without replay.
 
 ### Notes added in 2.9.0
 

@@ -285,7 +285,8 @@ curl -X POST http://localhost:6130/v1/chat/completions \
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `REDIS_URL` | — | Redis URL for distributed rate limiting, prompt caching, cross-replica cache invalidation and the leader lease (e.g. `redis://redis:6379/0`). Required for more than one gateway replica |
-| `GATEWAY_REPLICAS` | `1` | Gateway processes sharing one database. Above 1 without `REDIS_URL` logs a warning |
+| `GATEWAY_REPLICAS` | `1` | Gateway processes sharing one database (`2` in `docker-compose.prod.yml`). Above 1 without `REDIS_URL` logs a warning |
+| `ROUTING_STRATEGY` | — | Dynamic backend selector (`prefix_aware`, `gpu_aware`, `least_busy`, `cost_aware`, `weighted_random`; `docker-compose.prod.yml` defaults to `prefix_aware`) |
 | `PGBOUNCER_URL` | — | PgBouncer URL for high-concurrency database connection pooling |
 | `DATABASE_READ_URL` | — | Streaming read replica for dashboards, history and lists. Falls back to the primary when the replica is down or lagging |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `10` / `20` | Connections per engine per replica. Keep `replicas × (pool + overflow)` below Postgres `max_connections` |

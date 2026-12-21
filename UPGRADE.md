@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to 2.11.2: Thinking-model pass-through, sliding-window RPM & prod routing default
+
+No database migration required. Pull/rebuild `gateway` and `frontend` and restart both; gateway, frontend and `llm-gpu-agent` move to 2.11.2.
+
+- **Thinking models on short `max_tokens`**: requests that spend `max_tokens` inside reasoning (`finish_reason="length"`) now receive the upstream `200` with `reasoning_content` (`X-Gateway-Empty-Retry: truncated-reasoning`) rather than triggering a duplicate replay and a `502`.
+- **Multi-backend routing (`docker-compose.prod.yml`)**: `ROUTING_STRATEGY` now defaults to `prefix_aware` (unless explicitly overridden in `.env`).
+- **Two-replica deployments**: ensure `--profile redis` and `REDIS_URL=redis://redis:6379/0` are set in `.env`, and set `max_concurrency` on API keys/projects so a single tenant cannot queue excessive decodes.
+
 ## Upgrading to 2.11.1: Live tok/s fallback fix
 
 No migration required. Pull the `gateway` and `frontend` images (or rebuild) and restart both; gateway, frontend and `llm-gpu-agent` move to 2.11.1.

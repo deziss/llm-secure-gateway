@@ -123,28 +123,81 @@ class TestRedisRateLimiter:
         from unittest.mock import MagicMock, AsyncMock
 
         limiter = RedisRateLimiter("redis://dummy:6379/0")
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(return_value=[5])  # 5 requests in current minute
-        limiter._redis.pipeline = MagicMock(return_value=mock_pipe)
+        limiter._redis.eval = AsyncMock(return_value=[1, 5])  # allowed, 5 in cur bucket
 
         allowed, retry = await limiter.check_rate_limit_async("test_key", 10)
         assert allowed is True
         assert retry == 0.0
 
-        # Now simulate exceeded limit
-        mock_pipe.execute = AsyncMock(return_value=[15])  # 15 requests, limit is 10
+        # Now simulate exceeded limit via Lua sliding-window check
+        limiter._redis.eval = AsyncMock(return_value=[0, 10])
         allowed, retry = await limiter.check_rate_limit_async("test_key", 10)
         assert allowed is False
         assert retry > 0.0
 
-    async def test_redis_limiter_fallback_on_error(self):
-        from llm_gateway.rate_limit import RedisRateLimiter
-        from unittest.mock import MagicMock
+    async def test_redis_limiter_prevents_boundary_2x_burst(self):
+        """Previous-minute requests must count against current minute weight so 2x burst is blocked."""
+        from llm_gateway.rate_limit import RedisRateLimiter, _SLIDING_RPM_LUA
+
+        kv: dict[str, int] = {}
+
+        async def fake_eval(script, numkeys, cur_key, prev_key, limit_s, weight_s):
+            assert script == _SLIDING_RPM_LUA
+            limit = int(limit_s)
+            weight = float(weight_s)
+            prev = kv.get(prev_key, 0)
+            cur = kv.get(cur_key, 0)
+            if prev * weight + cur + 1 > limit:
+                return [0, cur]
+            kv[cur_key] = cur + 1
+            return [1, kv[cur_key]]
 
         limiter = RedisRateLimiter("redis://dummy:6379/0")
-        limiter._redis.pipeline = MagicMock(side_effect=Exception("Connection lost"))
+        limiter._redis.eval = fake_eval
+
+        # Seed previous minute at full 60 requests, test at elapsed=1s (weight = 59/60 -> est = 59.0):
+        # 1s elapsed replenishes 1 slot (allowed), then the 2nd immediate request is blocked (no 60-req boundary burst).
+        now = 1201.0  # cur_min = 20, elapsed = 1s
+        kv["rl:k1:19"] = 60
+        with patch("llm_gateway.rate_limit.time.time", return_value=now):
+            allowed1, _ = await limiter.check_rate_limit_async("k1", 60)
+            allowed2, retry2 = await limiter.check_rate_limit_async("k1", 60)
+            assert allowed1 is True
+            assert allowed2 is False
+            assert retry2 > 0.0
+
+    async def test_redis_limiter_fallback_on_error(self):
+        from llm_gateway.rate_limit import RedisRateLimiter
+        from unittest.mock import AsyncMock
+
+        limiter = RedisRateLimiter("redis://dummy:6379/0")
+        limiter._redis.eval = AsyncMock(side_effect=Exception("Connection lost"))
 
         # Falls back to local limiter transparently
         allowed, retry = await limiter.check_rate_limit_async("fallback_key", 10)
         assert allowed is True
         assert limiter._healthy is False
+
+
+class TestMultiReplicaWarningAndModelMethod:
+    def test_warns_when_replicas_gt_1_without_redis(self, caplog):
+        from llm_gateway.rate_limit import _create_limiter
+
+        with patch.dict("os.environ", {"REDIS_URL": "", "GATEWAY_REPLICAS": "2"}):
+            with caplog.at_level("WARNING"):
+                _create_limiter()
+        assert any("GATEWAY_REPLICAS=2" in rec.message for rec in caplog.records)
+
+    async def test_v1_models_rejects_post_with_405(self):
+        from fastapi import HTTPException
+        from llm_gateway.routers.proxy import disallow_v1_models_mutations
+        from llm_gateway.routers.v2_proxy import disallow_v2_models_mutations
+
+        with pytest.raises(HTTPException) as e1:
+            await disallow_v1_models_mutations()
+        assert e1.value.status_code == 405
+        assert e1.value.headers["Allow"] == "GET"
+
+        with pytest.raises(HTTPException) as e2:
+            await disallow_v2_models_mutations()
+        assert e2.value.status_code == 405

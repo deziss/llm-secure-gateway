@@ -28,10 +28,13 @@ def _sample_doc(idx: int) -> dict:
     }
 
 
-def test_version_is_1_3_0():
-    assert llm_gpu_agent.__version__ == "2.10.0"
-    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert 'version = "2.10.0"' in pyproject.read_text(encoding="utf-8")
+def test_version_matches_gateway_and_pyproject():
+    root_pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    agent_pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    ver = llm_gpu_agent.__version__
+    assert f'version = "{ver}"' in agent_pyproject.read_text(encoding="utf-8")
+    if root_pyproject.exists():
+        assert f'version = "{ver}"' in root_pyproject.read_text(encoding="utf-8")
 
 
 def test_agent_state_queues_samples_with_monotonic_seq():

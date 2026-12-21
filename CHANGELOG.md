@@ -1,3 +1,18 @@
+## [2.11.2] - 2026-12-21
+
+Release Notes: Reliability & capacity fixes from production load testing — thinking models hitting `max_tokens` (`finish_reason=length` inside `reasoning_content`) no longer trigger redundant replays or `502` errors, Redis RPM limiting uses an atomic Lua sliding-window counter to eliminate `2×` minute-boundary bursts, non-GET `/v1/models` returns `405 Allow: GET`, `docker-compose.prod.yml` defaults `ROUTING_STRATEGY=prefix_aware`, and documentation is updated across `docs/` and `README.md`. Gateway, frontend and `llm-gpu-agent` are 2.11.2; no migration.
+
+### 🐛 Fixed
+
+- **Thinking-model `502` on short `max_tokens` / `min_tokens` (`src/llm_gateway/services/empty_reply_recovery.py`)**: when a reasoning model exhausts `max_tokens` inside `reasoning_content` (`finish_reason == "length"` with empty visible `content` and non-empty `reasoning`), the gateway skips the wasteful second GPU replay and passes the upstream `200` through cleanly (`X-Gateway-Empty-Retry: truncated-reasoning`). Two-attempt failures now surface `reasoning_tokens` and an explicit `max_tokens` / thinking hint in the error message.
+- **2× minute-boundary RPM burst (`src/llm_gateway/rate_limit.py`)**: replaced fixed-minute `INCR` with an atomic Lua sliding-window counter (`_SLIDING_RPM_LUA`) in `RedisRateLimiter.check_rate_limit_async`, and added a startup warning when `GATEWAY_REPLICAS > 1` with `REDIS_URL` unset.
+- **`POST /v1/models` returning `403` (`routers/proxy.py`, `routers/v2_proxy.py`)**: non-GET methods on `/v1/models` and `/provider/{provider}/v1/models` now return `405 Method Not Allowed` (`Allow: GET`) instead of falling through to backend permission checks.
+
+### ⚙️ Changed & Docs
+
+- **Production routing default (`docker-compose.prod.yml`, `.env.example`)**: defaulted `ROUTING_STRATEGY=${ROUTING_STRATEGY:-prefix_aware}` so multi-backend pools use KV prefix affinity and `gpu_aware` queue-depth spillover instead of static weighted round-robin.
+- **Documentation (`docs/ROUTING.md`, `docs/SCALING.md`, `docs/API_REFERENCE.md`, `docs/GATEWAY_COMPARISON.md`, `README.md`)**: documented Lua sliding-window rate limits, multi-replica Redis/concurrency tuning, `ROUTING_STRATEGY=prefix_aware` Compose default, `405` on `/v1/models`, `X-Gateway-Empty-Retry: truncated-reasoning`, `X-Gateway-Tool-Guard`, and `/admin/context/*` endpoints including `DELETE /admin/context/tenants/{owner_id}`.
+
 ## [2.11.1] - 2026-12-21
 
 Release Notes: Fixed live `tok/s` displaying `0.0` across the Dashboard FleetBoard, Models table, Groups totals, and Model detail page when the engine reported `server_tok_s: 0.0` while gateway traffic was actively streaming. Gateway, frontend and `llm-gpu-agent` are 2.11.1; no migration.

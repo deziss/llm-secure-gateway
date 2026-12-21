@@ -46,6 +46,8 @@ REDIS_URL=redis://redis:6379/0
 
 Without `REDIS_URL` the gateway still starts with `GATEWAY_REPLICAS=2` but logs a startup warning (`GATEWAY_REPLICAS=2 but REDIS_URL is not set ...`). In that mode each replica enforces the full rate limit on its own, a key revoked on one replica keeps working on the others until its cache TTL (30 to 60 s) runs out, and spend holds are per replica. Postgres still elects a single leader for background work.
 
+With `REDIS_URL` set, `GATEWAY_REPLICAS=2` shares rate limits (atomic Lua sliding-window RPM), concurrency caps (`max_concurrency`), spend holds, cache invalidation and leader leases. Also set per-key or per-project `max_concurrency` (for example `20–32` on fast 8B/flash models, `~8` on 70B models) so one caller cannot saturate every decode slot on the upstream engines.
+
 ### 1.3 Replicas + PgBouncer
 
 ```
@@ -88,7 +90,7 @@ Set `REDIS_URL` as soon as you run two or more replicas. Redis is used for:
 
 | Feature | Without Redis (per replica) | With Redis (shared) |
 | :--- | :--- | :--- |
-| Rate limits (`rate_limit_rpm`, `rate_limit_tpm`), including a project's shared counters (`owner:<id>`) | each replica counts on its own | shared counters |
+| Rate limits (`rate_limit_rpm`, `rate_limit_tpm`), including a project's shared counters (`owner:<id>`) | each replica counts on its own (2× RPM with 2 replicas) | shared counters via atomic Lua sliding-window RPM (no 2× minute-boundary burst) |
 | Concurrency caps (`max_concurrency`), spend holds | each replica | shared |
 | Cache invalidation (API keys, settings, scope rules, policy profiles) | caches expire by TTL (30 to 60 s) | pub/sub channel `gw:cache:invalidate`, applied within a second or so |
 | Observability leader lease (scraping, alerts, 1 h/1 d rollups, retention, rotation reminders) | Postgres advisory lock only | Redis lease `obs:leader`, which the holder must also hold on Postgres |

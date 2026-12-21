@@ -162,6 +162,7 @@ class _Empty:
     def __init__(self) -> None:
         self.finish_reason: Optional[str] = None
         self.completion_tokens: Optional[int] = None
+        self.reasoning_tokens: Optional[int] = None
         self.reasoning = ""
         self.id: Optional[str] = None
         self.created: Optional[int] = None
@@ -172,8 +173,13 @@ class _Empty:
         self.created = self.created or ev.get("created")
         self.model = self.model or ev.get("model")
         usage = ev.get("usage")
-        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
-            self.completion_tokens = usage["completion_tokens"]
+        if isinstance(usage, dict):
+            if isinstance(usage.get("completion_tokens"), int):
+                self.completion_tokens = usage["completion_tokens"]
+            details = usage.get("completion_tokens_details")
+            rt = details.get("reasoning_tokens") if isinstance(details, dict) else usage.get("reasoning_tokens")
+            if isinstance(rt, int):
+                self.reasoning_tokens = rt
 
     def _reason(self, text: Any) -> None:
         if isinstance(text, str) and len(self.reasoning) < MAX_REASONING_KEEP:
@@ -215,9 +221,15 @@ class _Empty:
         return info
 
     def describe(self) -> str:
+        rt = f", reasoning_tokens={self.reasoning_tokens}" if self.reasoning_tokens is not None else ""
         return (f"finish_reason={self.finish_reason or 'none'}, "
-                f"completion_tokens={self.completion_tokens if self.completion_tokens is not None else 'unknown'}, "
-                f"reasoning_chars={len(self.reasoning)}")
+                f"completion_tokens={self.completion_tokens if self.completion_tokens is not None else 'unknown'}"
+                f"{rt}, reasoning_chars={len(self.reasoning)}")
+
+    @property
+    def truncated_in_reasoning(self) -> bool:
+        """True when the model exhausted ``max_tokens`` inside reasoning rather than failing."""
+        return self.finish_reason == "length" and bool((self.reasoning or "").strip())
 
 
 class _PrefixStream(httpx.AsyncByteStream):
@@ -366,6 +378,11 @@ class _GuardedStream(httpx.AsyncByteStream):
             yield p.peek.buf
             return
         first = _Empty.from_sse(p.peek.buf)
+        if first.truncated_in_reasoning:
+            logger.info("Model '%s' hit finish_reason=length inside reasoning; passing stream through without replay",
+                        self.kw.get("model"))
+            yield p.peek.buf
+            return
         self._replay_task = asyncio.ensure_future(_replay(first, streaming=True, **self.kw))
         while not await self._wait(self._replay_task, keep):
             yield KEEPALIVE_BYTES
@@ -566,9 +583,12 @@ def _from_reasoning(info: _Empty, body: dict) -> Optional[dict]:
 def _error_response(model: Optional[str], first: Optional[_Empty] = None,
                     second: Optional[_Empty] = None) -> httpx.Response:
     seen = "; ".join(f"attempt {n}: {i.describe()}" for n, i in ((1, first), (2, second)) if i)
+    hint = (" If using a thinking/reasoning model, raise max_tokens above the thinking budget or disable thinking."
+            if any(getattr(i, "finish_reason", None) == "length" for i in (first, second) if i) else "")
     msg = (f"The model '{model or 'unknown'}' returned an empty reply (no text and no tool calls) "
            "twice. This usually means its tool-call or reasoning parser dropped the output. "
            "Try again, shorten the conversation, or use another model."
+           + hint
            + (f" Upstream sent: {seen}." if seen else ""))
     content = json.dumps({"error": {"message": msg, "type": "upstream_error",
                                     "code": ERROR_CODE}}).encode()
@@ -595,6 +615,12 @@ async def retry_if_empty(*, client, r: httpx.Response, used_url: str = "", body=
                            used_url=used_url, client=client)
     if not empty:
         return RetryResult(response=r, used_url=used_url, client=client)
+    if first is not None and first.truncated_in_reasoning:
+        # Caller's max_tokens ran out inside thinking: pass the valid upstream 200
+        # (finish_reason=length + reasoning_content) straight back without wasting a replay.
+        logger.info("Model '%s' hit finish_reason=length inside reasoning; skipping replay", model)
+        return RetryResult(response=r, used_url=used_url, client=client,
+                           headers={RESPONSE_HEADER: "truncated-reasoning"})
     return await _replay(first, client=client, used_url=used_url, body=body, path=path,
                          model=model, backend=backend, headers=headers, streaming=streaming)
 

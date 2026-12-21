@@ -158,6 +158,16 @@ async def aggregate_openai_models(
         await release_rate_limit_concurrency(request)
 
 
+@router.api_route("/v1/models", methods=["POST", "PUT", "DELETE", "PATCH"])
+async def disallow_v1_models_mutations() -> None:
+    """Explicitly reject non-GET methods on /v1/models before the catch-all proxy runs."""
+    raise HTTPException(
+        status_code=405,
+        detail="Method Not Allowed on /v1/models; use GET",
+        headers={"Allow": "GET"},
+    )
+
+
 @router.post("/v1/messages")
 @router.post("/messages")
 async def anthropic_messages_endpoint(

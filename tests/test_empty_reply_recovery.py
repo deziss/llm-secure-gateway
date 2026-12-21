@@ -368,3 +368,83 @@ def test_replay_budget_capped_near_first_attempt():
     assert er.replay_body({**BODY, "max_tokens": 32000}, _backend(), first)["max_tokens"] == 10000
     assert er.replay_body({**BODY, "max_tokens": 100}, _backend(), first)["max_tokens"] == 100
     assert "max_tokens" not in er.replay_body(BODY, _backend(), None)
+
+
+@pytest.mark.asyncio
+async def test_thinking_exhaustion_finish_reason_length_skips_replay_json():
+    """Thinking models hitting max_tokens with finish_reason=length must return 200 without replay/502."""
+    truncated = {
+        "id": "cmp-1",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": None, "reasoning_content": "step 1: analyze..."},
+        }],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 800, "completion_tokens_details": {"reasoning_tokens": 800}},
+    }
+    fallback = AsyncMock()
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(
+            client="c1",
+            r=_json_resp(truncated),
+            used_url="u",
+            body={**BODY, "stream": False, "max_tokens": 800},
+            path="v1/chat/completions",
+            model="qwen3.8-flash-next",
+            backend=_backend(),
+            headers={},
+        )
+    fallback.assert_not_called()
+    assert res.response.status_code == 200
+    assert res.headers == {er.RESPONSE_HEADER: "truncated-reasoning"}
+    payload = json.loads(await _read(res.response))
+    assert payload["choices"][0]["message"]["reasoning_content"] == "step 1: analyze..."
+
+
+@pytest.mark.asyncio
+async def test_thinking_exhaustion_finish_reason_length_skips_replay_stream():
+    chunks = [
+        b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
+        b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"short think"}}]}\n\n',
+        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":800}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    fallback = AsyncMock()
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(
+            client="c1",
+            r=_stream_resp(chunks),
+            used_url="u",
+            body={**BODY, "stream": True, "max_tokens": 800},
+            path="v1/chat/completions",
+            model="qwen3.8-flash-next",
+            backend=_backend(),
+            headers={},
+        )
+    fallback.assert_not_called()
+    assert res.response.status_code == 200
+    assert await _read(res.response) == b"".join(chunks)
+
+
+@pytest.mark.asyncio
+async def test_reasoning_tokens_surfaced_in_502_error():
+    second = {
+        "choices": [{"index": 0, "finish_reason": "length", "message": {"role": "assistant", "content": None, "reasoning_content": "partial"}}],
+        "usage": {"completion_tokens": 200, "completion_tokens_details": {"reasoning_tokens": 200}},
+    }
+    fallback = AsyncMock(return_value=(_json_resp(second), "u2", "c2"))
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(
+            client="c1",
+            r=_json_resp(EMPTY_JSON),
+            used_url="u",
+            body={**BODY, "stream": False},
+            path="v1/chat/completions",
+            model="qwen3-coder-next",
+            backend=_backend(),
+            headers={},
+        )
+    assert res.response.status_code == 502
+    msg = json.loads(await _read(res.response))["error"]["message"]
+    assert "reasoning_tokens=200" in msg
+    assert "raise max_tokens" in msg
