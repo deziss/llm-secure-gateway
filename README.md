@@ -197,6 +197,34 @@ docker compose up -d
 
 The gateway container compiles and initializes Alembic database migrations automatically upon boot.
 
+#### Development (update & rebuild)
+```bash
+# Clone if missing, otherwise pull latest changes
+if [ -d llm-secure-gateway/.git ]; then
+  git -C llm-secure-gateway pull
+else
+  git clone https://github.com/deziss/llm-secure-gateway.git
+fi
+cd llm-secure-gateway
+
+docker compose up -d --build --no-deps
+```
+
+#### Production (update & rebuild)
+```bash
+# Clone if missing, otherwise pull latest changes
+if [ -d llm-secure-gateway/.git ]; then
+  git -C llm-secure-gateway pull
+else
+  git clone https://github.com/deziss/llm-secure-gateway.git
+fi
+cd llm-secure-gateway
+
+docker compose -f docker-compose.prod.yml --profile gpu --profile redis --profile context-redis up -d --build --no-deps
+```
+
+> **Note:** On a brand-new install (or when a release includes new database migrations), omit `--no-deps` (and for production, run `docker compose -f docker-compose.prod.yml run --rm migrate` first).
+
 ### 3. Service Access Points
 
 The admin UI runs as its own container (`frontend`: the React build on nginx). It serves the UI pages and bundles on port 6130 and passes every other path (API, `/v1`, `/mcp`, `/auth`, ...) to the gateway, so one URL still serves both. Set `SERVE_UI=true` on the gateway to have it serve the UI itself without the frontend container.

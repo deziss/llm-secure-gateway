@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
-import { Input, Textarea } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { api } from "@/lib/api";
 import { settingsKeys, type SystemSetting } from "./api";
@@ -143,13 +143,16 @@ export function SupportSettingsPanel({ values }: { values: SettingValues }) {
           hint="Optional. Displayed in the Contact card (max 500 characters)."
         >
           {(p) => (
-            <Textarea
+            <textarea
               {...p}
               rows={2}
               maxLength={500}
               placeholder="Mon–Fri 09:00–18:00 UTC. For urgent outages, page #oncall-llm."
+              className="w-full rounded-control border border-hairline bg-inset px-3 py-2 text-sm text-ink placeholder:text-ink-faint transition-colors focus-visible:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30 aria-invalid:border-down disabled:opacity-50"
               value={form.SUPPORT_NOTES}
-              onChange={(e) => setForm((f) => ({ ...f, SUPPORT_NOTES: e.target.value }))}
+              onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
+                setForm((f) => ({ ...f, SUPPORT_NOTES: e.target.value }))
+              }
             />
           )}
         </Field>

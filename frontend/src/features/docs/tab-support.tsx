@@ -4,7 +4,7 @@ import {
   BookOpen,
   Bug,
   ExternalLink,
-  Github,
+  GitBranch,
   LifeBuoy,
   Mail,
   MessageSquareText,
@@ -204,7 +204,7 @@ export function SupportTab({ isAuthenticated = true }: { isAuthenticated?: boole
                 rel="noreferrer"
                 className={cn(buttonVariants({ variant: "secondary", size: "sm" }))}
               >
-                <Github aria-hidden />
+                <GitBranch aria-hidden />
                 GitHub repository
               </a>
             </div>
