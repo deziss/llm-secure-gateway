@@ -1,7 +1,7 @@
 import { Menu as BaseMenu } from "@base-ui/react/menu";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { LogOut, Monitor, Moon, ShieldAlert, Sun } from "lucide-react";
+import { BookOpen, HelpCircle, LogOut, Monitor, Moon, ShieldAlert, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import { setTheme, type ThemeChoice, useTheme } from "@/app/theme";
 import { logout, useUIContext } from "@/features/session/api";
@@ -107,6 +107,28 @@ export function Topbar({ menuButton }: { menuButton: ReactNode }) {
           </span>
         </span>
       )}
+      <Link
+        to="/guides"
+        aria-label="Docs & guides"
+        title="Docs & guides"
+        className="inline-flex rounded-control border border-hairline bg-inset p-0.5 text-ink-muted transition-colors hover:text-ink"
+      >
+        <span className="inline-flex h-8 items-center gap-1.5 rounded-[calc(var(--radius-control)-2px)] px-2 text-caption font-medium">
+          <BookOpen className="size-4" aria-hidden />
+          <span className="hidden sm:inline">Docs</span>
+        </span>
+      </Link>
+      <Link
+        to="/guides"
+        search={{ tab: "support" }}
+        aria-label="Help & support"
+        title="Help & support"
+        className="inline-flex rounded-control border border-hairline bg-inset p-0.5 text-ink-muted transition-colors hover:text-ink"
+      >
+        <span className="grid size-8 place-items-center rounded-[calc(var(--radius-control)-2px)]">
+          <HelpCircle className="size-4" aria-hidden />
+        </span>
+      </Link>
       <ThemeSwitch />
       <UserMenu />
     </header>

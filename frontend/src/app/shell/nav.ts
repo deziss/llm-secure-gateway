@@ -3,6 +3,7 @@ import {
   AppWindow,
   ArrowLeftRight,
   Bell,
+  BookOpen,
   Boxes,
   ChartLine,
   Columns2,
@@ -113,6 +114,10 @@ export const NAV: NavGroup[] = [
       { label: "Audit history", icon: History, to: "/audit", minRole: "manager" },
       { label: "Settings", icon: Settings, to: "/settings", minRole: "manager" },
     ],
+  },
+  {
+    label: "Resources",
+    items: [{ label: "Docs & guides", icon: BookOpen, to: "/guides" }],
   },
 ];
 

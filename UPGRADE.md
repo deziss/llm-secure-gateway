@@ -1,5 +1,12 @@
 # Upgrade Guide
 
+## Upgrading to 2.12.0: Public Docs & guides hub and configurable Support details
+
+No database migration required. Pull/rebuild `gateway`, `frontend` and reload `nginx` (for the new `/guides` SPA route rule); gateway, frontend and `llm-gpu-agent` move to 2.12.0.
+
+- **Public documentation hub**: `/guides` is reachable with or without signing in (`?tab=quickstart|api|aliases|guidelines|support`). FastAPI's built-in Swagger UI remains at `/docs`.
+- **Optional contact & support details**: configure `SUPPORT_CONTACT_NAME`, `SUPPORT_EMAIL`, `SUPPORT_URL`, `SUPPORT_DOCS_URL`, and `SUPPORT_NOTES` in **Settings › General › Contact & support details** (admin only) or via environment variables.
+
 ## Upgrading to 2.11.2: Thinking-model pass-through, sliding-window RPM & prod routing default
 
 No database migration required. Pull/rebuild `gateway` and `frontend` and restart both; gateway, frontend and `llm-gpu-agent` move to 2.11.2.

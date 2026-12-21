@@ -1,8 +1,11 @@
+import { Link } from "@tanstack/react-router";
+import { BookOpen, Bug, ExternalLink, FileCode2, LifeBuoy, Route } from "lucide-react";
 import { setTheme, type ThemeChoice, useTheme } from "@/app/theme";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Segmented } from "@/components/ui/segmented";
 import { SettingSwitch, type SettingValues } from "./controls";
 import { Divider } from "./parts";
+import { SupportSettingsPanel } from "./support-panel";
 
 const THEME_OPTIONS: { value: ThemeChoice; label: string }[] = [
   { value: "light", label: "Light" },
@@ -29,6 +32,88 @@ export function GeneralTab({ isAdmin, values }: { isAdmin: boolean; values: Sett
           />
         </div>
       </Panel>
+
+      <Panel>
+        <PanelHeader
+          title="Help, docs & support"
+          description="Documentation, API explorers, routing guides, and support links."
+        />
+        <div className="grid gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3">
+          <Link
+            to="/guides"
+            search={{ tab: "quickstart" }}
+            className="flex items-center gap-3 rounded-control border border-hairline bg-inset p-3 text-sm font-medium text-ink transition-colors hover:border-accent/50 hover:bg-raised"
+          >
+            <BookOpen className="size-4 shrink-0 text-accent-fg" aria-hidden />
+            <div className="min-w-0">
+              <p className="truncate">Docs & guides</p>
+              <p className="truncate text-caption font-normal text-ink-muted">Quickstart & SDKs</p>
+            </div>
+          </Link>
+          <Link
+            to="/guides"
+            search={{ tab: "api" }}
+            className="flex items-center gap-3 rounded-control border border-hairline bg-inset p-3 text-sm font-medium text-ink transition-colors hover:border-accent/50 hover:bg-raised"
+          >
+            <FileCode2 className="size-4 shrink-0 text-accent-fg" aria-hidden />
+            <div className="min-w-0">
+              <p className="truncate">API reference</p>
+              <p className="truncate text-caption font-normal text-ink-muted">Endpoints & auth</p>
+            </div>
+          </Link>
+          <Link
+            to="/guides"
+            search={{ tab: "aliases" }}
+            className="flex items-center gap-3 rounded-control border border-hairline bg-inset p-3 text-sm font-medium text-ink transition-colors hover:border-accent/50 hover:bg-raised"
+          >
+            <Route className="size-4 shrink-0 text-accent-fg" aria-hidden />
+            <div className="min-w-0">
+              <p className="truncate">Virtual models</p>
+              <p className="truncate text-caption font-normal text-ink-muted">Aliases & routing</p>
+            </div>
+          </Link>
+          <Link
+            to="/guides"
+            search={{ tab: "support" }}
+            className="flex items-center gap-3 rounded-control border border-hairline bg-inset p-3 text-sm font-medium text-ink transition-colors hover:border-accent/50 hover:bg-raised"
+          >
+            <LifeBuoy className="size-4 shrink-0 text-accent-fg" aria-hidden />
+            <div className="min-w-0">
+              <p className="truncate">Support & contact</p>
+              <p className="truncate text-caption font-normal text-ink-muted">Help & diagnostics</p>
+            </div>
+          </Link>
+          <a
+            href="/docs"
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center justify-between gap-2 rounded-control border border-hairline bg-inset p-3 text-sm font-medium text-ink transition-colors hover:border-accent/50 hover:bg-raised"
+          >
+            <div className="min-w-0">
+              <p className="truncate">Swagger UI</p>
+              <p className="truncate text-caption font-normal text-ink-muted">Interactive OpenAPI</p>
+            </div>
+            <ExternalLink className="size-4 shrink-0 text-ink-faint" aria-hidden />
+          </a>
+          <a
+            href="https://github.com/deziss/llm-secure-gateway/issues"
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center justify-between gap-2 rounded-control border border-hairline bg-inset p-3 text-sm font-medium text-ink transition-colors hover:border-accent/50 hover:bg-raised"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Bug className="size-4 shrink-0 text-accent-fg" aria-hidden />
+              <div className="min-w-0">
+                <p className="truncate">Report an issue</p>
+                <p className="truncate text-caption font-normal text-ink-muted">GitHub Issues</p>
+              </div>
+            </div>
+            <ExternalLink className="size-4 shrink-0 text-ink-faint" aria-hidden />
+          </a>
+        </div>
+      </Panel>
+
+      {isAdmin && <SupportSettingsPanel values={values} />}
 
       {isAdmin && (
         <Panel>

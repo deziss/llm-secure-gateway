@@ -82,6 +82,14 @@ class SSOProviderOption(BaseModel):
     label: str
 
 
+class UISupport(BaseModel):
+    contact_name: str = ""
+    email: str = ""
+    support_url: str = ""
+    docs_url: str = ""
+    notes: str = ""
+
+
 class UIContext(BaseModel):
     version: str
     user: UIUser | None
@@ -93,6 +101,7 @@ class UIContext(BaseModel):
     scope_options: list[ScopeOption]
     limits: UILimits = UILimits()
     usage: UIUsage = UIUsage()
+    support: UISupport = UISupport()
     # OIDC SSO (capability "sso"): enabled providers for the login buttons, whether
     # the password form is offered (false under SSO-only), and the provider that
     # started the current session (drives RP-initiated logout).
@@ -213,7 +222,38 @@ async def ui_context(
         scope_options=_scope_options(),
         limits=_ui_limits(),
         usage=UIUsage(projects=proj_count, backends=srv_count, gpu_hosts=gpu_host_count, mcp_servers=mcp_count),
+        support=await _support_ui(session),
         **(await _sso_ui(session, request, user)),
+    )
+
+
+async def _support_ui(session: AsyncSession) -> UISupport:
+    """Public contact & support metadata shown on /guides?tab=support (works logged out)."""
+    from sqlmodel import select
+    from ..models import SystemSetting
+
+    keys = (
+        "SUPPORT_CONTACT_NAME",
+        "SUPPORT_EMAIL",
+        "SUPPORT_URL",
+        "SUPPORT_DOCS_URL",
+        "SUPPORT_NOTES",
+    )
+    vals: dict[str, str] = {k: (os.getenv(k) or "").strip() for k in keys}
+    try:
+        rows = (
+            await session.execute(select(SystemSetting).where(SystemSetting.key.in_(keys)))
+        ).scalars().all()
+        for row in rows:
+            vals[row.key] = (row.value or "").strip()
+    except Exception:
+        pass
+    return UISupport(
+        contact_name=vals["SUPPORT_CONTACT_NAME"],
+        email=vals["SUPPORT_EMAIL"],
+        support_url=vals["SUPPORT_URL"],
+        docs_url=vals["SUPPORT_DOCS_URL"],
+        notes=vals["SUPPORT_NOTES"],
     )
 
 
@@ -243,6 +283,7 @@ SPA_EXACT_ROUTES: tuple[str, ...] = (
     "/projects",
     "/spend",
     "/reports",
+    "/guides",
     "/aliases",
     "/mcp-servers",  # MCP gateway admin; never "/mcp" (that is the MCP endpoint)
     "/mcp-clients",
@@ -324,6 +365,7 @@ _PAGE_ROUTES = (
     "/projects",
     "/spend",
     "/reports",
+    "/guides",
     "/aliases",
     "/mcp-servers",  # MCP gateway admin; never "/mcp" (that is the MCP endpoint)
     "/mcp-clients",

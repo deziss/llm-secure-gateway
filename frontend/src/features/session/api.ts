@@ -17,6 +17,14 @@ export interface UIUsage {
   gpu_hosts?: number;
 }
 
+export interface UISupport {
+  contact_name: string;
+  email: string;
+  support_url: string;
+  docs_url: string;
+  notes: string;
+}
+
 export interface UIContext {
   version: string;
   user: { id: string; email: string; role: Role; is_superuser: boolean } | null;
@@ -28,6 +36,8 @@ export interface UIContext {
   scope_options: { value: string; help: string }[];
   limits?: UILimits;
   usage?: UIUsage;
+  /** Public contact & support metadata shown on /guides?tab=support. */
+  support?: UISupport;
   /** Enabled OIDC providers for the sign-in buttons (empty without the "sso" capability). */
   sso_providers?: { id: string; label: string }[];
   /** False under SSO-only: the password form is only an admin fallback. */

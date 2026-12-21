@@ -79,6 +79,12 @@ async def get_settings(
         "DEFAULT_RATE_LIMIT_RPM": os.getenv("DEFAULT_RATE_LIMIT_RPM", "60"),
         "DEFAULT_RATE_LIMIT_TPM": os.getenv("DEFAULT_RATE_LIMIT_TPM", "0"),
         "DEFAULT_MAX_CONCURRENCY": os.getenv("DEFAULT_MAX_CONCURRENCY", "0"),
+        # Public contact & support details shown on /guides?tab=support.
+        "SUPPORT_CONTACT_NAME": os.getenv("SUPPORT_CONTACT_NAME", ""),
+        "SUPPORT_EMAIL": os.getenv("SUPPORT_EMAIL", ""),
+        "SUPPORT_URL": os.getenv("SUPPORT_URL", ""),
+        "SUPPORT_DOCS_URL": os.getenv("SUPPORT_DOCS_URL", ""),
+        "SUPPORT_NOTES": os.getenv("SUPPORT_NOTES", ""),
     }
     existing_keys = {s.key for s in settings}
     for key, default in _defaults.items():
@@ -126,6 +132,32 @@ def _validate_routing_setting(key: str, value: str) -> None:
 
 _BRIDGE_MODE_KEYS = frozenset({"VISION_BRIDGE_MODE", "STT_BRIDGE_MODE", "TTS_BRIDGE_MODE"})
 _BRIDGE_BOOL_KEYS = frozenset({"VISION_BRIDGE_ENABLED", "STT_BRIDGE_ENABLED", "TTS_BRIDGE_ENABLED"})
+_SUPPORT_URL_KEYS = frozenset({"SUPPORT_URL", "SUPPORT_DOCS_URL"})
+_SUPPORT_TEXT_LIMITS = {
+    "SUPPORT_CONTACT_NAME": 128,
+    "SUPPORT_EMAIL": 256,
+    "SUPPORT_URL": 512,
+    "SUPPORT_DOCS_URL": 512,
+    "SUPPORT_NOTES": 500,
+}
+
+
+def _validate_support_setting(key: str, value: str) -> None:
+    max_len = _SUPPORT_TEXT_LIMITS.get(key)
+    if max_len is None:
+        return
+    v = (value or "").strip()
+    if len(v) > max_len:
+        raise HTTPException(status_code=422, detail=f"{key} must be at most {max_len} characters")
+    if not v:
+        return
+    if key in _SUPPORT_URL_KEYS and not (v.startswith("https://") or v.startswith("http://") or v.startswith("/")):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{key} must start with https://, http://, or /",
+        )
+    if key == "SUPPORT_EMAIL" and ("@" not in v or " " in v):
+        raise HTTPException(status_code=422, detail="SUPPORT_EMAIL must be a valid email address")
 
 
 @router.patch("/settings/{key}")
@@ -151,6 +183,7 @@ async def update_setting(
         raise HTTPException(status_code=422, detail="VLLM_CACHE_SALT must be 'true' or 'false'")
     _validate_routing_setting(key, update.value)
     _validate_limits_setting(key, update.value)
+    _validate_support_setting(key, update.value)
     if key in _BRIDGE_BOOL_KEYS and (update.value or "").lower() not in ("true", "false"):
         raise HTTPException(status_code=422, detail=f"{key} must be 'true' or 'false'")
     result = await session.execute(select(SystemSetting).where(SystemSetting.key == key))

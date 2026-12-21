@@ -1,3 +1,21 @@
+## [2.12.0] - 2026-12-21
+
+Release Notes: Public **Docs & guides** hub at `/guides` (Quickstart, API reference, Virtual models & routing, Guidelines, Support & contact), sidebar `Resources` group, topbar `Docs` and `Help` icon links, quick links in Settings, and admin-editable contact & support details exposed via `UIContext`. Gateway, frontend and `llm-gpu-agent` are 2.12.0; no migration.
+
+### ✨ Added
+
+- **Public Docs & guides hub (`/guides`) (`frontend/src/features/docs/`, `frontend/src/routes/guides.tsx`)**:
+  - Accessible without signing in (uses a clean public header shell with theme switcher and Sign in button when logged out; renders inside the normal `AppShell` when signed in).
+  - Five URL-synced tabs: **Quickstart**, **API reference** (with live `/docs` Swagger & `/redoc` links), **Virtual models & routing** (aliases, fallback chains, built-in `auto`/`smart-route`/`auto-router`, routing strategies), **Guidelines** (thinking models, tool-call guard, coding-agent isolation headers, rate limits/`max_concurrency`), and **Support & contact** (links, troubleshooting checklist, copyable diagnostic snippet).
+  - Registered `/guides` in `SPA_EXACT_ROUTES` / `_PAGE_ROUTES` (`src/llm_gateway/routers/spa.py`) and `nginx.conf` so reloads serve the React app while keeping `/docs` on FastAPI Swagger.
+- **Navigation & Settings links (`nav.ts`, `topbar.tsx`, `general-tab.tsx`)**:
+  - Added **Resources › Docs & guides** to the sidebar (visible to all roles).
+  - Added compact `Docs` link and `HelpCircle` icon button (`/guides?tab=support`) in the topbar and public `/guides` header.
+  - Added **Help, docs & support** quick-links panel under **Settings › General**.
+- **Admin-editable contact & support details (`src/llm_gateway/routers/settings.py`, `spa.py`, `support-panel.tsx`)**:
+  - Added `SUPPORT_CONTACT_NAME`, `SUPPORT_EMAIL`, `SUPPORT_URL`, `SUPPORT_DOCS_URL`, and `SUPPORT_NOTES` settings (with env fallbacks and HTTP `422` validation on length, email format, and URL scheme).
+  - Exposed `support` (`UISupport`) on public `GET /admin/ui/context` so logged-out visitors see configured contact details live.
+
 ## [2.11.2] - 2026-12-21
 
 Release Notes: Reliability & capacity fixes from production load testing — thinking models hitting `max_tokens` (`finish_reason=length` inside `reasoning_content`) no longer trigger redundant replays or `502` errors, Redis RPM limiting uses an atomic Lua sliding-window counter to eliminate `2×` minute-boundary bursts, non-GET `/v1/models` returns `405 Allow: GET`, `docker-compose.prod.yml` defaults `ROUTING_STRATEGY=prefix_aware`, and documentation is updated across `docs/` and `README.md`. Gateway, frontend and `llm-gpu-agent` are 2.11.2; no migration.
