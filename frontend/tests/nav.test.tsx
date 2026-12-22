@@ -58,6 +58,7 @@ describe("Navigation IA & AppShell", () => {
       "/observe/models",
       "/observe/infrastructure",
       "/observe/traces",
+      "/observe/context",
       "/reports",
       "/observe/alerts",
     ]);
