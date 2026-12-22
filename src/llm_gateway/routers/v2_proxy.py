@@ -96,7 +96,7 @@ async def get_federated_models(
     return {"object": "list", "data": models_list}
 
 
-@router.api_route("/v1/models", methods=["POST", "PUT", "DELETE", "PATCH"])
+@router.api_route("/v1/models", methods=["POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
 async def disallow_v2_models_mutations() -> None:
     """Explicitly reject non-GET methods on /v1/models before catch-all dynamic routes."""
     raise HTTPException(
@@ -457,7 +457,7 @@ async def aggregate_v2_openai_models(
     return {"object": "list", "data": models_list}
 
 
-@router.api_route("/provider/{provider}/v1/models", methods=["POST", "PUT", "DELETE", "PATCH"])
+@router.api_route("/provider/{provider}/v1/models", methods=["POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
 async def disallow_provider_models_mutations(provider: str) -> None:
     """Explicitly reject non-GET methods on /provider/{provider}/v1/models."""
     raise HTTPException(

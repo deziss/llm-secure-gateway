@@ -17,10 +17,7 @@ export function CodeBlock({
   const headerLabel = title || language;
   return (
     <div
-      className={cn(
-        "overflow-hidden rounded-control border border-hairline bg-inset",
-        className,
-      )}
+      className={cn("overflow-hidden rounded-control border border-hairline bg-inset", className)}
     >
       <div className="flex items-center justify-between gap-3 border-b border-hairline px-3 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -120,9 +117,7 @@ export function Callout({
     <div
       className={cn(
         "flex gap-3 rounded-control border px-3.5 py-3",
-        isWarn
-          ? "border-warn/30 bg-warn-soft text-ink"
-          : "border-hairline bg-inset text-ink",
+        isWarn ? "border-warn/30 bg-warn-soft text-ink" : "border-hairline bg-inset text-ink",
         className,
       )}
     >

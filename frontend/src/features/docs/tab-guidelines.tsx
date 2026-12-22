@@ -41,10 +41,12 @@ export function GuidelinesTab() {
         />
         <div className="space-y-3 p-4 text-sm text-ink-muted">
           <p>
-            Reasoning models consume part of <code className="font-mono text-caption text-ink">max_tokens</code>{" "}
-            for internal thinking before emitting visible output. If the budget is exhausted mid-thought,
-            the upstream returns <code className="font-mono text-caption text-ink">finish_reason="length"</code>{" "}
-            with empty content.
+            Reasoning models consume part of{" "}
+            <code className="font-mono text-caption text-ink">max_tokens</code> for internal
+            thinking before emitting visible output. If the budget is exhausted mid-thought, the
+            upstream returns{" "}
+            <code className="font-mono text-caption text-ink">finish_reason="length"</code> with
+            empty content.
           </p>
           <Callout tone="info" title="X-Gateway-Empty-Retry: truncated-reasoning">
             When the gateway detects an empty completion caused by truncated reasoning, it passes
@@ -79,8 +81,8 @@ export function GuidelinesTab() {
               <p>
                 <code className="font-mono text-ink">X-Gateway-Tool-Guard</code> reports{" "}
                 <code className="font-mono text-accent-fg">aliased</code> when a near-match tool
-                name was normalized, or <code className="font-mono text-down">invalid</code> when
-                a call failed validation.
+                name was normalized, or <code className="font-mono text-down">invalid</code> when a
+                call failed validation.
               </p>
             </div>
             <div className="rounded-control border border-hairline bg-inset p-3 space-y-1">
@@ -94,8 +96,8 @@ export function GuidelinesTab() {
           </div>
           <Callout tone="warn" title="Built-in stub guard for gateway_context_retrieve">
             When Recursive Context Management is enabled, the gateway guards calls to{" "}
-            <code className="font-mono text-ink">gateway_context_retrieve</code> so hallucinated
-            or malformed stub calls are intercepted safely instead of breaking tool execution loops.
+            <code className="font-mono text-ink">gateway_context_retrieve</code> so hallucinated or
+            malformed stub calls are intercepted safely instead of breaking tool execution loops.
           </Callout>
         </div>
       </Panel>

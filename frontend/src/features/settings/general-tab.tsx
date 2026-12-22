@@ -91,7 +91,9 @@ export function GeneralTab({ isAdmin, values }: { isAdmin: boolean; values: Sett
           >
             <div className="min-w-0">
               <p className="truncate">Swagger UI</p>
-              <p className="truncate text-caption font-normal text-ink-muted">Interactive OpenAPI</p>
+              <p className="truncate text-caption font-normal text-ink-muted">
+                Interactive OpenAPI
+              </p>
             </div>
             <ExternalLink className="size-4 shrink-0 text-ink-faint" aria-hidden />
           </a>

@@ -74,9 +74,7 @@ export function ContextPage() {
       cell: (r) => (
         <div className="min-w-0">
           <p className="readout truncate font-semibold text-ink">{r.session_id}</p>
-          {r.active_task && (
-            <p className="truncate text-caption text-ink-muted">{r.active_task}</p>
-          )}
+          {r.active_task && <p className="truncate text-caption text-ink-muted">{r.active_task}</p>}
         </div>
       ),
     },
@@ -202,7 +200,9 @@ export function ContextPage() {
                 rows={sessions}
                 columns={cols}
                 rowKey={(r) => `${r.owner_id}:${r.session_id}`}
-                searchText={(r) => `${r.session_id} ${r.owner_id} ${r.model} ${r.active_task ?? ""}`}
+                searchText={(r) =>
+                  `${r.session_id} ${r.owner_id} ${r.model} ${r.active_task ?? ""}`
+                }
                 searchLabel="Filter sessions"
                 onRowClick={(r) => setSelected({ session_id: r.session_id, owner_id: r.owner_id })}
               />
@@ -219,11 +219,7 @@ export function ContextPage() {
           )}
         </div>
       ) : (
-        <SettingsPanel
-          mode={mode}
-          config={metricsQ.data?.config}
-          isAdmin={isAdmin}
-        />
+        <SettingsPanel mode={mode} config={metricsQ.data?.config} isAdmin={isAdmin} />
       )}
     </Page>
   );
@@ -253,7 +249,10 @@ function SessionDetailPanel({
 
   const deleteMut = useApiMutation(() => deleteContextSession(sessionId, ownerId), {
     success: "Context session deleted",
-    invalidate: [["context", "sessions"], ["context", "metrics"]],
+    invalidate: [
+      ["context", "sessions"],
+      ["context", "metrics"],
+    ],
     onSuccess: onClose,
   });
 
@@ -320,7 +319,12 @@ function SessionDetailPanel({
                 Delete
               </Button>
             )}
-            <Button size="icon" variant="ghost" aria-label="Close session details" onClick={onClose}>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="Close session details"
+              onClick={onClose}
+            >
               <X className="size-4" />
             </Button>
           </div>
@@ -409,7 +413,9 @@ function SessionDetailPanel({
         <div>
           <p className="mb-2 text-caption font-semibold text-ink">Context events</p>
           {events.length === 0 ? (
-            <p className="text-caption text-ink-muted">No compaction or clearing events recorded yet.</p>
+            <p className="text-caption text-ink-muted">
+              No compaction or clearing events recorded yet.
+            </p>
           ) : (
             <DataTable<ContextEventRow>
               compact
@@ -565,7 +571,9 @@ function SettingsPanel({
               max={128}
               disabled={!isAdmin}
               value={form.keep_recent_turns}
-              onChange={(e) => setForm((f) => ({ ...f, keep_recent_turns: Number(e.target.value) }))}
+              onChange={(e) =>
+                setForm((f) => ({ ...f, keep_recent_turns: Number(e.target.value) }))
+              }
             />
           )}
         </Field>

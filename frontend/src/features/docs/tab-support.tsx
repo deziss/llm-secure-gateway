@@ -63,7 +63,9 @@ export function SupportTab({ isAuthenticated = true }: { isAuthenticated?: boole
                 <Bug className="mt-0.5 size-4 shrink-0 text-accent-fg" aria-hidden />
                 <div>
                   <p className="text-sm font-medium text-ink">
-                    {isCustomSupportUrl ? "Open support portal / ticket" : "Report a bug or request a feature"}
+                    {isCustomSupportUrl
+                      ? "Open support portal / ticket"
+                      : "Report a bug or request a feature"}
                   </p>
                   <p className="text-caption text-ink-muted">
                     {isCustomSupportUrl
@@ -232,8 +234,8 @@ export function SupportTab({ isAuthenticated = true }: { isAuthenticated?: boole
             `max_tokens` above the reasoning budget or set `enable_thinking: false` for short turns.
           </Callout>
           <Callout tone="info" title="405 on POST /v1/models">
-            `/v1/models` is read-only (`GET` only). Use `POST /v1/chat/completions` for inference
-            or `/admin/servers` to register models.
+            `/v1/models` is read-only (`GET` only). Use `POST /v1/chat/completions` for inference or
+            `/admin/servers` to register models.
           </Callout>
         </div>
       </Panel>

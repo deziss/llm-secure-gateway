@@ -181,8 +181,8 @@ export function ApiTab() {
         />
         <div className="space-y-3 p-4">
           <Callout tone="info" title="Inference auth: Bearer API key">
-            Send <code className="font-mono text-ink">Authorization: Bearer sk-gateway-...</code>{" "}
-            on <code className="font-mono text-ink">/v1/*</code>,{" "}
+            Send <code className="font-mono text-ink">Authorization: Bearer sk-gateway-...</code> on{" "}
+            <code className="font-mono text-ink">/v1/*</code>,{" "}
             <code className="font-mono text-ink">/direct/*</code>,{" "}
             <code className="font-mono text-ink">/provider/*</code>, and{" "}
             <code className="font-mono text-ink">/mcp</code>.
@@ -191,17 +191,16 @@ export function ApiTab() {
             State-changing requests (<code className="font-mono text-ink">POST</code>,{" "}
             <code className="font-mono text-ink">PUT</code>,{" "}
             <code className="font-mono text-ink">DELETE</code>) to{" "}
-            <code className="font-mono text-ink">/admin/*</code> from a cookie-authenticated
-            browser session must copy the <code className="font-mono text-ink">csrf_token</code>{" "}
-            cookie value into the <code className="font-mono text-ink">X-CSRF-Token</code> header.
+            <code className="font-mono text-ink">/admin/*</code> from a cookie-authenticated browser
+            session must copy the <code className="font-mono text-ink">csrf_token</code> cookie
+            value into the <code className="font-mono text-ink">X-CSRF-Token</code> header.
           </Callout>
           <div className="space-y-1.5">
-            <p className="text-caption font-semibold text-ink">
-              Rate-limit response (HTTP 429)
-            </p>
+            <p className="text-caption font-semibold text-ink">Rate-limit response (HTTP 429)</p>
             <p className="text-caption text-ink-muted">
-              Returned with <code className="font-mono text-ink">"API key rate limit exceeded"</code>{" "}
-              or <code className="font-mono text-ink">"Project rate limit exceeded"</code> plus a{" "}
+              Returned with{" "}
+              <code className="font-mono text-ink">"API key rate limit exceeded"</code> or{" "}
+              <code className="font-mono text-ink">"Project rate limit exceeded"</code> plus a{" "}
               <code className="font-mono text-ink">Retry-After</code> header indicating seconds to
               wait before retrying.
             </p>

@@ -6,8 +6,7 @@ import { cn } from "@/lib/cn";
 import { Callout, CodeBlock } from "./components";
 
 export function QuickstartTab() {
-  const baseUrl =
-    typeof window !== "undefined" ? window.location.origin : "https://your-gateway";
+  const baseUrl = typeof window !== "undefined" ? window.location.origin : "https://your-gateway";
 
   const curlSnippet = `curl ${baseUrl}/v1/chat/completions \\
   -H "Authorization: Bearer sk-gateway-YOUR_KEY" \\
@@ -72,7 +71,8 @@ export OPENAI_API_KEY="sk-gateway-YOUR_KEY"`;
           <div className="space-y-1 text-sm text-ink-muted">
             <p>
               Open <strong className="text-ink">Projects</strong>, select or create a project, and
-              mint an API key (<code className="font-mono text-caption text-ink">sk-gateway-...</code>
+              mint an API key (
+              <code className="font-mono text-caption text-ink">sk-gateway-...</code>
               ). Copy it once—only its hash is stored.
             </p>
             <p className="text-caption">
@@ -102,8 +102,8 @@ export OPENAI_API_KEY="sk-gateway-YOUR_KEY"`;
         <div className="space-y-3 p-4">
           <CodeBlock title="Chat completion" language="bash" code={curlSnippet} />
           <Callout tone="info" title="Replace the placeholder key and model">
-            Use <code className="font-mono text-ink">"auto"</code> to let the router pick an
-            allowed backend, or pass an exact model name from{" "}
+            Use <code className="font-mono text-ink">"auto"</code> to let the router pick an allowed
+            backend, or pass an exact model name from{" "}
             <code className="font-mono text-ink">GET /v1/models</code> or a configured alias.
           </Callout>
         </div>

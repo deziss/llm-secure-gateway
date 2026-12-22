@@ -18,26 +18,22 @@ const STRATEGIES = [
   {
     name: "least_busy",
     badge: "Load",
-    summary:
-      "Selects the eligible backend with the fewest active in-flight requests.",
+    summary: "Selects the eligible backend with the fewest active in-flight requests.",
   },
   {
     name: "cost_aware",
     badge: "Cost",
-    summary:
-      "Selects the lowest-cost allowed backend/model pair that satisfies the request.",
+    summary: "Selects the lowest-cost allowed backend/model pair that satisfies the request.",
   },
   {
     name: "weighted_random",
     badge: "Split",
-    summary:
-      "Distributes traffic proportionally according to configured backend weights.",
+    summary: "Distributes traffic proportionally according to configured backend weights.",
   },
 ] as const;
 
 export function AliasesTab() {
-  const baseUrl =
-    typeof window !== "undefined" ? window.location.origin : "https://your-gateway";
+  const baseUrl = typeof window !== "undefined" ? window.location.origin : "https://your-gateway";
 
   const useAliasCurl = `curl ${baseUrl}/v1/chat/completions \\
   -H "Authorization: Bearer sk-gateway-YOUR_KEY" \\
@@ -180,9 +176,8 @@ export function AliasesTab() {
         </div>
         <div className="border-t border-hairline p-4">
           <Callout tone="info" title="Inspecting routing decisions">
-            The gateway emits the{" "}
-            <code className="font-mono text-ink">X-Gateway-Route-Reason</code> response header to
-            explain why a backend was selected. This header is exposed in the{" "}
+            The gateway emits the <code className="font-mono text-ink">X-Gateway-Route-Reason</code>{" "}
+            response header to explain why a backend was selected. This header is exposed in the{" "}
             <strong className="text-ink">admin UI only</strong>.
           </Callout>
         </div>

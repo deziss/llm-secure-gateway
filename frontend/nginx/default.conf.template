@@ -45,7 +45,7 @@ server {
         try_files /index.html =404;
         include /etc/nginx/conf.d/spa-headers.inc;
     }
-    location ~ ^/(login|register|forgot-password|reset-password|servers|projects|spend|reports|aliases|mcp-servers|mcp-clients|connected-apps|data-sources|users|audit|settings|observability|observe|playground|oauth/consent)$ {
+    location ~ ^/(login|register|forgot-password|reset-password|servers|projects|spend|reports|guides|aliases|mcp-servers|mcp-clients|connected-apps|data-sources|users|audit|settings|observability|observe|playground|oauth/consent)$ {
         error_page 418 = @gateway;
         if ($request_method !~ ^(GET|HEAD)$) { return 418; }
         try_files /index.html =404;

@@ -6,7 +6,7 @@ import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { api } from "@/lib/api";
-import { settingsKeys, type SystemSetting } from "./api";
+import { type SystemSetting, settingsKeys } from "./api";
 import type { SettingValues } from "./controls";
 
 const KEYS = [
@@ -93,7 +93,10 @@ export function SupportSettingsPanel({ values }: { values: SettingValues }) {
               />
             )}
           </Field>
-          <Field label="Support email" hint="Shown as a clickable mailto: link on the support page.">
+          <Field
+            label="Support email"
+            hint="Shown as a clickable mailto: link on the support page."
+          >
             {(p) => (
               <Input
                 {...p}
