@@ -399,10 +399,9 @@ async def authorize_request(
 
     if owner_id and owner_id != "anonymous":
         bucket = f"owner:{owner_id}"
-        row = await session.execute(
-            select(Owner.monthly_budget_usd).where(Owner.id == owner_id)
-        )
-        budget = row.scalar_one_or_none()
+        from .spend_service import get_owner_budget
+
+        budget = await get_owner_budget(session, owner_id)
         if budget is not None:
             spent = _cache_get(bucket)
             if spent is None:
@@ -418,10 +417,9 @@ async def authorize_request(
 
     if api_key_hash:
         bucket = f"key:{api_key_hash[:16]}"
-        row = await session.execute(
-            select(APIKey.monthly_budget_usd).where(APIKey.key_hash == api_key_hash)
-        )
-        budget = row.scalar_one_or_none()
+        from .spend_service import get_key_budget
+
+        budget = await get_key_budget(session, api_key_hash)
         if budget is not None:
             spent = _cache_get(bucket)
             if spent is None:

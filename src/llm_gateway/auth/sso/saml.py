@@ -123,6 +123,7 @@ class SamlAssertion:
     attributes: dict[str, list[str]] = field(default_factory=dict)
     session_index: Optional[str] = None
     in_response_to: Optional[str] = None
+    assertion_id: Optional[str] = None
     signed: bool = False
 
 
@@ -838,9 +839,16 @@ def verify_and_parse_response(
     if want_signed and not any_sig:
         raise SamlError("signature", "SAML response/assertion must be signed")
 
+    # Clock setup
+    current_time = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    skew_s = int(_attr_val(provider, "clock_skew_s", 60) or 0)
+    skew = timedelta(seconds=max(0, min(skew_s, 300)))
+
     verified_signed = False
     if any_sig:
         idp_cert = load_idp_certificate(str(_attr_val(provider, "idp_x509_cert", "") or ""))
+        if not (idp_cert.not_valid_before_utc <= current_time <= idp_cert.not_valid_after_utc):
+            raise SamlError("cert_expired", "IdP X.509 certificate is expired or not yet valid")
         if resp_sigs:
             _verify_signature_element(resp_sigs[0], root, idp_cert, all_ids, allow_sha1=allow_sha1)
             verified_signed = True
@@ -867,22 +875,20 @@ def verify_and_parse_response(
             raise SamlError("in_response_to", "InResponseTo does not match pending AuthnRequest")
 
     # Issuer check (Response and/or Assertion; at least one required, all present must match).
+    # When Response is not signed, Assertion must carry a verified Issuer.
     expected_issuer = str(_attr_val(provider, "idp_entity_id", "") or "").strip()
     resp_issuer_el = root.first_child(NS_SAML, "Issuer")
     assert_issuer_el = assertion.first_child(NS_SAML, "Issuer")
     resp_issuer = resp_issuer_el.text().strip() if resp_issuer_el else None
     assert_issuer = assert_issuer_el.text().strip() if assert_issuer_el else None
+    if not resp_sigs and not assert_issuer:
+        raise SamlError("issuer", "missing Issuer in SAML Assertion")
     if not resp_issuer and not assert_issuer:
         raise SamlError("issuer", "missing Issuer in SAML Response and Assertion")
     for iss in (resp_issuer, assert_issuer):
         if iss is not None and iss != expected_issuer:
             raise SamlError("issuer", "Issuer does not match configured IdP entity ID")
     issuer = assert_issuer or resp_issuer or ""
-
-    # Clock setup
-    current_time = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
-    skew_s = int(_attr_val(provider, "clock_skew_s", 60) or 0)
-    skew = timedelta(seconds=max(0, min(skew_s, 300)))
 
     # Subject & SubjectConfirmationData
     subject_el = assertion.first_child(NS_SAML, "Subject")
@@ -922,8 +928,8 @@ def verify_and_parse_response(
                 break
             except SamlError as exc:
                 last_err = exc
-        if not conf_ok and last_err is not None:
-            raise last_err
+        if not conf_ok:
+            raise last_err or SamlError("subject", "missing SubjectConfirmationData")
 
     # Conditions & AudienceRestriction
     cond_el = assertion.first_child(NS_SAML, "Conditions")
@@ -1004,5 +1010,6 @@ def verify_and_parse_response(
         attributes=attributes,
         session_index=session_index,
         in_response_to=resp_irt,
+        assertion_id=assertion.attrs.get("ID"),
         signed=verified_signed,
     )

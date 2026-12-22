@@ -10,9 +10,25 @@ from typing import Optional, Tuple, List, Dict
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from .. import cache_bus
+from ..cache import TTLCache
 from ..models import ModelAlias, FallbackChain
 
 logger = logging.getLogger(__name__)
+
+# Model aliases change infrequently; cache both hits and misses (negative
+# caching) so every warm proxy request skips the alias lookup query.
+_alias_cache = TTLCache(ttl_seconds=30.0, max_size=512)
+cache_bus.register("config.aliases", _alias_cache)
+
+
+def invalidate_alias(alias_name: Optional[str] = None) -> None:
+    """Drop one cached model alias (or all aliases when ``alias_name`` is None)."""
+    if alias_name is None:
+        _alias_cache.clear()
+    else:
+        _alias_cache.invalidate(alias_name)
+    cache_bus.publish_invalidation("config.aliases", alias_name)
 
 
 async def resolve_alias(
@@ -22,6 +38,10 @@ async def resolve_alias(
 
     Returns (None, model_name, None) if no alias is found (pass-through).
     """
+    hit, cached = _alias_cache.get(model_name)
+    if hit:
+        return cached
+
     result = await session.execute(
         select(ModelAlias).where(ModelAlias.alias == model_name)
     )
@@ -34,7 +54,14 @@ async def resolve_alias(
             alias.model_name,
             alias.fallback_chain_id,
         )
-        return alias.backend_name, alias.model_name, alias.fallback_chain_id
+        resolved = (alias.backend_name, alias.model_name, alias.fallback_chain_id)
+        _alias_cache.set(model_name, resolved)
+        return resolved
+    # Negative cache so unknown/non-alias models don't re-query on every request.
+    if not isinstance(alias, ModelAlias):
+        resolved = (None, model_name, None)
+        _alias_cache.set(model_name, resolved)
+        return resolved
     return None, model_name, None
 
 

@@ -26,9 +26,21 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from .. import config
+from .. import cache_bus, config
+from ..cache import TTLCache
 
 logger = logging.getLogger(__name__)
+
+_project_override_cache = TTLCache(ttl_seconds=30.0, max_size=1024)
+cache_bus.register("throttle.project_override", _project_override_cache)
+
+
+def invalidate_project_override(owner_id: Optional[str] = None) -> None:
+    if owner_id is None:
+        _project_override_cache.clear()
+    else:
+        _project_override_cache.invalidate(owner_id)
+    cache_bus.publish_invalidation("throttle.project_override", owner_id)
 
 # Optional Prometheus metrics (fail-open when prometheus_client is absent or
 # duplicate collectors are registered during hot reload / test collection).
@@ -461,13 +473,19 @@ async def _fetch_project_override(session: Any, owner_id: Optional[str]) -> dict
     """Read ``Owner.throttle_config`` if present; fail open on missing column/DB."""
     if not owner_id or owner_id == "anonymous" or session is None:
         return {}
+    hit, cached = _project_override_cache.get(owner_id)
+    if hit:
+        return cached
     try:
         from ..models import Owner
 
         owner = await session.get(Owner, owner_id)
         if owner is None:
+            _project_override_cache.set(owner_id, {})
             return {}
-        return _clean_stored_override(getattr(owner, "throttle_config", None))
+        override = _clean_stored_override(getattr(owner, "throttle_config", None))
+        _project_override_cache.set(owner_id, override)
+        return override
     except Exception as exc:
         logger.debug("throttle owner override skipped: %s", exc)
         return {}
@@ -1080,6 +1098,9 @@ def _score_threshold(val: float, soft: float, hard: float) -> tuple[float, bool]
     return 0.5 + 0.5 * ((val - soft) / span), False
 
 
+_MAX_CONTROLLER_KEYS = 512
+
+
 class ThrottleController:
     """Coordinates forecasting, Gradient2 concurrency limits, and fair queuing."""
 
@@ -1095,9 +1116,23 @@ class ThrottleController:
         self._last_hard_breach: dict[tuple[str, str], bool] = {}
         self._last_reasons: dict[tuple[str, str], str] = {}
 
+    def _evict_idle_keys(self) -> None:
+        if len(self._limiters) <= _MAX_CONTROLLER_KEYS and len(self._forecasters) <= _MAX_CONTROLLER_KEYS:
+            return
+        for k in list(self._limiters.keys()):
+            if self._inflight.get(k, 0) == 0 and self._queue.depth(k) == 0:
+                self._limiters.pop(k, None)
+                self._forecasters.pop(k, None)
+                self._last_pressure.pop(k, None)
+                self._last_hard_breach.pop(k, None)
+                self._last_reasons.pop(k, None)
+                if len(self._limiters) <= _MAX_CONTROLLER_KEYS // 2:
+                    break
+
     def _get_limiter(self, key: tuple[str, str], cfg: Optional[ThrottleConfig] = None) -> Gradient2Limiter:
         limiter = self._limiters.get(key)
         if limiter is None:
+            self._evict_idle_keys()
             limiter = Gradient2Limiter(
                 min_c=cfg.min_concurrency if cfg else 1,
                 max_c=cfg.max_concurrency if cfg else 64,

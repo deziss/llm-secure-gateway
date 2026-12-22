@@ -61,6 +61,9 @@ async def create_alias(
         session.add(alias)
         await session.commit()
         await session.refresh(alias)
+        from ..services.fallback_service import invalidate_alias
+
+        invalidate_alias(alias_name)
         return alias
     except HTTPException:
         await session.rollback()
@@ -88,6 +91,9 @@ async def delete_alias(
             raise HTTPException(status_code=404, detail="Alias not found")
         await session.delete(alias)
         await session.commit()
+        from ..services.fallback_service import invalidate_alias
+
+        invalidate_alias(clean_alias)
         return {"status": "deleted", "alias": clean_alias}
     except HTTPException:
         await session.rollback()

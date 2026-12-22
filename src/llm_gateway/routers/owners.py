@@ -153,7 +153,11 @@ async def update_api_key(
     await session.refresh(key)
     _key_cache.invalidate(key.key_hash)
     from .. import cache_bus
+    from ..services.spend_service import invalidate_key_budget
+
     cache_bus.publish_invalidation("auth.key", key.key_hash)
+    if "monthly_budget_usd" in updates:
+        invalidate_key_budget(key.key_hash)
     return key
 
 
@@ -376,6 +380,9 @@ async def update_owner(
     if set(updates) & _OWNER_LIMIT_FIELDS:
         from ..services.limits_service import invalidate_owner
         invalidate_owner(owner_id)
+    if "monthly_budget_usd" in updates:
+        from ..services.spend_service import invalidate_owner_budget
+        invalidate_owner_budget(owner_id)
     return owner
 
 @router.post("/owners/{owner_id}/keys", response_model=ProviderKey)
@@ -465,6 +472,9 @@ async def create_owner_permission(
     session.add(new_perm)
     await session.commit()
     await session.refresh(new_perm)
+    from ..proxy_helpers import invalidate_owner_permissions
+
+    invalidate_owner_permissions(owner_id)
     return new_perm
 
 @router.get("/owners/{owner_id}/permissions", response_model=List[OwnerPermission])
@@ -507,6 +517,9 @@ async def delete_owner_permission(
         raise HTTPException(status_code=404, detail="Permission not found")
     await session.delete(perm)
     await session.commit()
+    from ..proxy_helpers import invalidate_owner_permissions
+
+    invalidate_owner_permissions(owner_id)
     return {"status": "deleted"}
 
 

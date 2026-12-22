@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import re
 import secrets
+from datetime import timezone
 from typing import Any, Optional
 
 from ..models import User, _utcnow
@@ -82,6 +83,14 @@ def verify_scim_token(raw_token: Optional[str], token_entries: list[dict[str, An
 # --------------------------------------------------------------------------- #
 # User resource serialization
 # --------------------------------------------------------------------------- #
+def _format_scim_dt(dt: Any) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
+    return dt.isoformat() + "Z"
+
+
 def user_to_scim(
     user: User,
     base_url: str,
@@ -91,9 +100,9 @@ def user_to_scim(
     uid = str(user.id)
     base = base_url.rstrip("/")
     extra = meta_extra or {}
-    created = user.created_at.isoformat() + "Z" if user.created_at else None
+    created = _format_scim_dt(user.created_at)
     last_mod_dt = user.updated_at or user.created_at
-    last_mod = last_mod_dt.isoformat() + "Z" if last_mod_dt else None
+    last_mod = _format_scim_dt(last_mod_dt)
 
     raw_name = extra.get("name")
     name_obj = dict(raw_name) if isinstance(raw_name, dict) else {}
@@ -163,8 +172,8 @@ def parse_user_filter(expr: Optional[str]) -> Optional[tuple[str, str]]:
             f"Unsupported filter attribute '{m.group('attr')}'; supported: userName, externalId, emails.value",
             scim_type="invalidFilter",
         )
-    # Unescape \" and \\ safely.
-    val = m.group("val").replace('\\"', '"').replace("\\\\", "\\")
+    # Unescape \" and \\ in a single pass so \\" becomes \" instead of ".
+    val = re.sub(r'\\(["\\])', r"\1", m.group("val"))
     return canonical, val
 
 

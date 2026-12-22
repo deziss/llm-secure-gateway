@@ -14,11 +14,14 @@ All configuration is persisted in ``SystemSetting`` (zero Alembic migration):
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
+import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, List, Optional
@@ -67,6 +70,64 @@ SCIM_USER_META_KEY = "SSO_SCIM_USER_META_JSON"
 _SAML_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,57}$")
 _ROLE_VALUES = {r.value for r in Role}
 
+# --------------------------------------------------------------------------- #
+# SAML replay protection (Redis SET NX EX with bounded in-process TTL fallback)
+# --------------------------------------------------------------------------- #
+_REPLAY_MAX_ENTRIES = 10_000
+_replay_cache: dict[str, float] = {}
+_replay_redis_client: Any = None
+_replay_redis_url: str = ""
+
+
+def _get_replay_redis() -> Any:
+    global _replay_redis_client, _replay_redis_url
+    url = os.getenv("REDIS_URL", "").strip()
+    if not url:
+        return None
+    if _replay_redis_client is not None and _replay_redis_url == url:
+        return _replay_redis_client
+    try:
+        import redis.asyncio as aioredis  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    _replay_redis_url = url
+    _replay_redis_client = aioredis.from_url(
+        url, decode_responses=True, socket_timeout=1.0, socket_connect_timeout=1.0
+    )
+    return _replay_redis_client
+
+
+async def _mark_saml_token_used(key: str, ttl_seconds: int = STATE_TTL_SECONDS) -> bool:
+    """Atomically mark a SAML nonce or Assertion ID as consumed.
+
+    Returns ``True`` on first use (allowed) and ``False`` if replayed.
+    """
+    now = time.monotonic()
+    ttl = max(60, int(ttl_seconds))
+    namespaced = f"gw:saml:replay:{key}"
+    client = _get_replay_redis()
+    if client is not None:
+        try:
+            ok = await asyncio.wait_for(client.set(namespaced, "1", nx=True, ex=ttl), timeout=1.0)
+            return bool(ok)
+        except Exception:
+            logger.debug("SAML replay Redis check failed; falling back to in-process cache", exc_info=True)
+
+    if len(_replay_cache) >= _REPLAY_MAX_ENTRIES:
+        expired = [k for k, exp in _replay_cache.items() if exp <= now]
+        for k in expired:
+            _replay_cache.pop(k, None)
+        if len(_replay_cache) >= _REPLAY_MAX_ENTRIES:
+            overflow = len(_replay_cache) - _REPLAY_MAX_ENTRIES + 1
+            for k, _ in sorted(_replay_cache.items(), key=lambda kv: kv[1])[:overflow]:
+                _replay_cache.pop(k, None)
+
+    exp = _replay_cache.get(namespaced)
+    if exp is not None and exp > now:
+        return False
+    _replay_cache[namespaced] = now + ttl
+    return True
+
 
 # --------------------------------------------------------------------------- #
 # SystemSetting JSON helpers (with cache + cross-worker invalidation)
@@ -86,9 +147,11 @@ async def _read_json_setting(session: AsyncSession, key: str, default: Any) -> A
 
 async def _write_json_setting(session: AsyncSession, key: str, value: Any) -> None:
     serialized = json.dumps(value)
-    row = (
-        await session.execute(select(SystemSetting).where(SystemSetting.key == key))
-    ).scalar_one_or_none()
+    stmt = select(SystemSetting).where(SystemSetting.key == key)
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    row = (await session.execute(stmt)).scalar_one_or_none()
     if row is None:
         session.add(SystemSetting(key=key, value=serialized))
     else:
@@ -307,6 +370,16 @@ async def saml_acs(
     except saml.SamlError as exc:
         _audit("saml.login", "deny", request, provider_id, reason=exc.code, detail=exc.detail)
         return _login_error(exc.code)
+
+    # Server-side replay guard: consume both AuthnRequest nonce and Assertion @ID.
+    if not await _mark_saml_token_used(f"nonce:{st.nonce}", STATE_TTL_SECONDS):
+        _audit("saml.login", "deny", request, provider_id, reason="replay")
+        return _login_error("replay")
+    if assertion.assertion_id and not await _mark_saml_token_used(
+        f"assertion:{provider_id}:{assertion.assertion_id}", STATE_TTL_SECONDS
+    ):
+        _audit("saml.login", "deny", request, provider_id, reason="replay")
+        return _login_error("replay")
 
     shadow_id = await _ensure_shadow_provider(session, provider)
     adapter = SimpleNamespace(
@@ -1045,6 +1118,16 @@ async def scim_replace_user(
     if not new_email:
         return _scim_err(400, "userName or primary emails.value must be a valid email address", "invalidValue")
 
+    if user.is_superuser and new_email != user.email.lower():
+        return _scim_err(403, "Superuser accounts cannot have their email modified via SCIM")
+
+    if "active" in body:
+        if not isinstance(body["active"], bool):
+            return _scim_err(400, "active must be a boolean", "invalidValue")
+        if user.is_superuser and body["active"] is False:
+            return _scim_err(403, "Superuser accounts cannot be deactivated via SCIM")
+        user.is_active = body["active"]
+
     if new_email != user.email.lower():
         conflict = (
             await session.execute(
@@ -1054,11 +1137,6 @@ async def scim_replace_user(
         if conflict is not None:
             return _scim_err(409, f"User with email '{new_email}' already exists", "uniqueness")
         user.email = new_email
-
-    if "active" in body:
-        if not isinstance(body["active"], bool):
-            return _scim_err(400, "active must be a boolean", "invalidValue")
-        user.is_active = body["active"]
 
     user.updated_at = _utcnow()
     session.add(user)
@@ -1114,6 +1192,13 @@ async def scim_patch_user(
     except scim.ScimError as exc:
         await session.rollback()
         return _scim_err(exc.status, exc.detail, exc.scim_type)
+
+    if user.is_superuser and user.email.lower() != old_email:
+        await session.rollback()
+        return _scim_err(403, "Superuser accounts cannot have their email modified via SCIM")
+    if user.is_superuser and not user.is_active:
+        await session.rollback()
+        return _scim_err(403, "Superuser accounts cannot be deactivated via SCIM")
 
     if user.email.lower() != old_email:
         conflict = (

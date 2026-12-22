@@ -51,33 +51,57 @@ earlier pricing table for them was removed because it could not be re-verified.
 
 ## Latency
 
-Measured on **v2.12.0** (Python `3.14.11`, Linux `7.0.0-48-generic`, 12 CPUs, `uvicorn 0.56.0`,
+Measured on **v2.13.0** (Python `3.14.11`, Linux `7.0.0-48-generic`, 12 CPUs, `uvicorn 0.56.0`,
 `httpx 0.29.0`, `uvloop 0.24.0`, `httptools 0.9.0`) using
 [`scripts/benchmark_gateway.py`](../scripts/benchmark_gateway.py) (`--requests 200 --with-guardrails`,
 warmup `20`, 3 isolated loopback OS processes, SQLite in-memory DB, Redis disabled, warm `x-api-key`
-cache, `THROTTLE_MODE=observe`, `ENABLE_AUDIT_DB=false`, `ENABLE_SEMANTIC_CACHE=false`):
+cache, `THROTTLE_MODE=observe`, `ENABLE_AUDIT_DB=false`, `ENABLE_SEMANTIC_CACHE=false`).
 
-| Suite | Route | Concurrency | p50 (ms) | p95 (ms) | RPS | Added p50 (ms) | Added p95 (ms) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| default (`guardrails=off`) | `GET /health` | 1 | 9.5 | 11.6 | 116.8 | — | — |
-| default (`guardrails=off`) | `GET /v1/models` | 1 | 7.1 | 12.6 | 119.5 | — | — |
-| default (`guardrails=off`) | `POST /v1/chat/completions` (direct mock) | 1 | 4.5 | 5.5 | 244.5 | — | — |
-| default (`guardrails=off`) | `POST /v1/chat/completions` (gateway) | 1 | 62.2 | 84.9 | 15.9 | 57.7 | 79.4 |
-| default (`guardrails=off`) | `POST /v1/chat/completions` (direct mock) | 10 | 100.4 | 145.8 | 90.4 | — | — |
-| default (`guardrails=off`) | `POST /v1/chat/completions` (gateway) | 10 | 566.2 | 839.4 | 15.8 | 465.8 | 693.6 |
-| `guardrails=on` | `POST /v1/chat/completions` (direct mock) | 1 | 6.3 | 7.4 | 158.3 | — | — |
-| `guardrails=on` | `POST /v1/chat/completions` (gateway) | 1 | 64.3 | 85.7 | 15.6 | 58.0 | 78.3 |
-| `guardrails=on` | `POST /v1/chat/completions` (direct mock) | 10 | 70.8 | 126.6 | 125.1 | — | — |
-| `guardrails=on` | `POST /v1/chat/completions` (gateway) | 10 | 537.8 | 803.9 | 16.2 | 467.0 | 677.3 |
+The **after-optimization** run below includes the hot-path SQL caching changes that reduced warm
+`POST /v1/chat/completions` from **16 SQL queries** (9.22 ms SQL time) to **2 SQL queries**
+(1 `SELECT owner` + 1 `INSERT spendrecord`, 0.80 ms SQL time):
 
-> **Measurement caveat:** This capture ran on a heavily contended host (load average `15.39` on 12
-> cores, including an `ffmpeg` job at ~633% CPU), which inflated even bare loopback mock responses
-> (`4.5 ms` at c=1, `100.4 ms` at c=10). Treat these as an upper-bound diagnostic baseline until
-> re-run on an idle host with `python scripts/benchmark_gateway.py --requests 200 --with-guardrails`.
-> Notice `guardrails=on` added negligible delta (`+0.3 ms` p50 at c=1) on short benign payloads.
-> Profiling (`cProfile`) also surfaced a real optimization target: warm `POST /v1/chat/completions`
-> currently executes ~14 SQL queries per request against SQLite/Postgres (~63 `aiosqlite` thread hops),
-> capping single-worker throughput under this harness.
+| Suite | Route | Concurrency | p50 (ms) | p95 (ms) | p99 (ms) | RPS | Added p50 (ms) | Added p95 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| default (`guardrails=off`) | `GET /health` | 1 | 10.7 | 12.1 | 13.0 | 94.0 | — | — |
+| default (`guardrails=off`) | `GET /v1/models` | 1 | 6.7 | 13.7 | 16.0 | 115.6 | — | — |
+| default (`guardrails=off`) | `POST /v1/chat/completions` (direct mock) | 1 | 2.3 | 4.0 | 5.1 | 390.8 | — | — |
+| default (`guardrails=off`) | `POST /v1/chat/completions` (gateway) | 1 | 28.0 | 34.5 | 35.5 | 36.6 | 25.6 | 30.6 |
+| default (`guardrails=off`) | `GET /health` | 10 | 47.8 | 87.9 | 110.3 | 187.6 | — | — |
+| default (`guardrails=off`) | `GET /v1/models` | 10 | 46.3 | 126.6 | 171.5 | 180.0 | — | — |
+| default (`guardrails=off`) | `POST /v1/chat/completions` (direct mock) | 10 | 46.8 | 52.4 | 54.2 | 228.2 | — | — |
+| default (`guardrails=off`) | `POST /v1/chat/completions` (gateway) | 10 | 145.1 | 170.6 | 183.7 | 68.9 | 98.2 | 118.2 |
+| `guardrails=on` | `GET /health` | 1 | 7.8 | 11.8 | 12.9 | 121.2 | — | — |
+| `guardrails=on` | `GET /v1/models` | 1 | 6.8 | 13.0 | 14.6 | 119.4 | — | — |
+| `guardrails=on` | `POST /v1/chat/completions` (direct mock) | 1 | 4.7 | 5.8 | 6.7 | 210.0 | — | — |
+| `guardrails=on` | `POST /v1/chat/completions` (gateway) | 1 | 21.7 | 31.8 | 34.6 | 44.6 | 16.9 | 26.0 |
+| `guardrails=on` | `GET /health` | 10 | 44.5 | 102.3 | 117.8 | 193.3 | — | — |
+| `guardrails=on` | `GET /v1/models` | 10 | 57.8 | 111.5 | 126.1 | 151.9 | — | — |
+| `guardrails=on` | `POST /v1/chat/completions` (direct mock) | 10 | 68.6 | 118.8 | 123.7 | 126.1 | — | — |
+| `guardrails=on` | `POST /v1/chat/completions` (gateway) | 10 | 184.1 | 276.1 | 319.2 | 51.6 | 115.5 | 157.4 |
+
+### Before vs. after hot-path SQL caching (v2.13.0)
+
+| Pass (`POST /v1/chat/completions` gateway) | Concurrency | SQL queries | p50 (ms) | p95 (ms) | RPS | Added p50 (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before SQL caching (`guardrails=off`) | 1 | 16 | 49.7 | 61.7 | 20.3 | 44.6 |
+| After SQL caching (`guardrails=off`) | 1 | 2 | 28.0 | 34.5 | 36.6 | 25.6 |
+| Before SQL caching (`guardrails=off`) | 10 | 16 | 371.6 | 503.9 | 26.0 | 320.3 |
+| After SQL caching (`guardrails=off`) | 10 | 2 | 145.1 | 170.6 | 68.9 | 98.2 |
+| Before SQL caching (`guardrails=on`) | 1 | 16 | 49.9 | 62.2 | 20.5 | 45.1 |
+| After SQL caching (`guardrails=on`) | 1 | 2 | 21.7 | 31.8 | 44.6 | 16.9 |
+| Before SQL caching (`guardrails=on`) | 10 | 16 | 403.3 | 627.4 | 23.6 | 351.9 |
+| After SQL caching (`guardrails=on`) | 10 | 2 | 184.1 | 276.1 | 51.6 | 115.5 |
+
+> **Measurement disclosure:** Both runs ran on the same 12-core Linux host with moderate background
+> load (baseline start/end load average: `4.29, 4.60, 5.83` → `5.84, 5.06, 5.87`; after-optimization
+> start/end load average: `3.08, 4.88, 5.65` → `3.68, 4.70, 5.52`), substantially quieter than the
+> earlier v2.12.0 capture (`15.39` on 12 cores). Even bare loopback mock calls (`2.3–4.7 ms` at c=1,
+> `46.8–68.6 ms` at c=10) reflect local scheduling jitter, so absolute figures should still be
+> interpreted as single-worker loopback upper bounds rather than dedicated-host production latency.
+> In-memory SQLite and disabled Redis isolate Python/middleware overhead; production Postgres + Redis
+> adds network RTT. Hot-path SQL caching cut `guardrails=off` added p50 by **42.6%** at c=1 and
+> **69.3%** at c=10 (**2.65×** throughput: `26.0` → `68.9` RPS).
 
 Vendor figures for other gateways use different harnesses. LiteLLM's Rust launch post reports
 about 0.05 ms of overhead for a Rust forwarding harness against about 7.5 ms for its Python path
@@ -118,8 +142,10 @@ RFC 8693 `token_exchange`), and Streamable HTTP / SSE / sandboxed stdio transpor
   models or third-party vendor SaaS packs.
 - The code is Python and AGPL-3.0. Go and Rust routers aim for lower per-request overhead, and
   some legal teams will not accept AGPL for a service they modify.
-- Our fresh v2.12.0 benchmark ran under heavy host CPU contention and highlights ~14 SQL queries per
-  warm chat request as the main single-worker throughput bottleneck (see [Latency](#latency)).
+- Hot-path SQL caching in v2.13.0 cut warm chat requests from 16 queries to 2 and raised
+  single-worker loopback throughput to `68.9` RPS at c=10 (`guardrails=off`, `98.2 ms` added p50;
+  see [Latency](#latency)), though Python/FastAPI overhead remains higher than Go or Rust forwarders
+  and the run occurred under moderate host load (`3.08–3.68` on 12 cores).
 
 ## A different category: Archestra
 

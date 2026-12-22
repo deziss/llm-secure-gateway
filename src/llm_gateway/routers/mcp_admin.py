@@ -420,6 +420,17 @@ async def list_mcp_servers(session: AsyncSession = Depends(get_session), user=De
     return [_server_out(s, active=s.id in active, tool_counts=await _tool_counts(session, s.id)) for s in servers]
 
 
+def _require_admin_for_stdio(user: Any) -> None:
+    """Restrict stdio subprocess configuration to admins (or superusers)."""
+    role = getattr(user, "role", None)
+    role_val = str(getattr(role, "value", role) or "").upper()
+    if not getattr(user, "is_superuser", False) and role_val != "ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Only administrators can create or modify stdio MCP servers",
+        )
+
+
 @router.post("", status_code=201)
 async def create_mcp_server(body: ServerIn, session: AsyncSession = Depends(get_session),
                             user=Depends(require_manager)) -> dict:
@@ -429,6 +440,8 @@ async def create_mcp_server(body: ServerIn, session: AsyncSession = Depends(get_
             status_code=422,
             detail="Slug: 1-32 lowercase letters, digits and single hyphens, starting and ending with a letter or digit",
         )
+    if body.transport == "stdio":
+        _require_admin_for_stdio(user)
     check_mcp_server_quota(await registry.count_servers(session))
     if await registry.get_server(session, slug) is not None:
         raise HTTPException(status_code=409, detail=f"MCP server '{slug}' already exists")
@@ -500,6 +513,8 @@ async def update_mcp_server(slug: str, body: ServerPatch, session: AsyncSession 
     next_url = data["url"] if "url" in data and data["url"] else prev_url
 
     # Validate transport/url transitions before mutating ORM attributes.
+    if next_transport == "stdio" or prev_transport == "stdio":
+        _require_admin_for_stdio(user)
     if next_transport == "stdio":
         if not next_url or not next_url.startswith("stdio://"):
             if "url" not in data or not data["url"]:

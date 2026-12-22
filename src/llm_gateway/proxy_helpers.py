@@ -14,12 +14,56 @@ from starlette.background import BackgroundTask
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+from . import cache_bus
+from .cache import TTLCache
 from .models import LLMBackend, OwnerPermission
 from .services import ConfigService
 from .rate_limit import get_rate_limiter
 from .observability.collect.requests import get_live_stats
 
 logger = logging.getLogger(__name__)
+
+# Cache owner -> {backend_name: [allowed_models, ...]} as detached plain dicts
+# so backend selection and permission checks share one cached read per owner.
+_owner_perms_cache = TTLCache(ttl_seconds=30.0, max_size=1024)
+cache_bus.register("owner.permissions", _owner_perms_cache)
+
+
+def invalidate_owner_permissions(owner_id: Optional[str] = None) -> None:
+    if owner_id is None:
+        _owner_perms_cache.clear()
+    else:
+        _owner_perms_cache.invalidate(owner_id)
+    cache_bus.publish_invalidation("owner.permissions", owner_id)
+
+
+async def _get_owner_permissions_map(
+    session: AsyncSession, owner_id: str, *, backend_name: Optional[str] = None
+) -> Dict[str, List[List[str]]]:
+    use_cache = isinstance(session, AsyncSession)
+    if use_cache:
+        hit, cached = _owner_perms_cache.get(owner_id)
+        if hit:
+            return cached
+    perm_res = await session.execute(
+        select(OwnerPermission).where(OwnerPermission.owner_id == owner_id)
+    )
+    rows = perm_res.scalars().all()
+    perms_map: Dict[str, List[List[str]]] = {}
+    all_real = use_cache
+    for row in rows:
+        if type(row) is not OwnerPermission:
+            all_real = False
+        bname = getattr(row, "backend_name", None)
+        if not isinstance(bname, str) and backend_name:
+            bname = backend_name
+        if not isinstance(bname, str):
+            continue
+        models = list(row.allowed_models) if getattr(row, "allowed_models", None) is not None else []
+        perms_map.setdefault(bname, []).append(models)
+    if all_real:
+        _owner_perms_cache.set(owner_id, perms_map)
+    return perms_map
 
 # ---------------------------------------------------------------------------
 # Circuit breaker per backend URL — prevents hammering a dead backend.
@@ -620,15 +664,10 @@ async def check_owner_permissions(
             )
 
     # Owner must have at least one permission for this backend
-    perm_res = await session.execute(
-        select(OwnerPermission).where(
-            OwnerPermission.owner_id == owner_id,
-            OwnerPermission.backend_name == backend.name,
-        )
-    )
-    perms = perm_res.scalars().all()
+    perms_map = await _get_owner_permissions_map(session, owner_id, backend_name=backend.name)
+    perms_models = perms_map.get(backend.name)
 
-    if not perms:
+    if not perms_models:
         raise HTTPException(
             status_code=403,
             detail={
@@ -642,8 +681,8 @@ async def check_owner_permissions(
 
     # Check model access only (endpoint auth is in PolicyMiddleware)
     global_allowed = any(
-        (not model) or ("*" in p.allowed_models) or (model in p.allowed_models)
-        for p in perms
+        (not model) or ("*" in allowed_models) or (model in allowed_models)
+        for allowed_models in perms_models
     )
     if not global_allowed:
         raise HTTPException(
@@ -833,10 +872,8 @@ async def get_target_backend(
 
     # Filter by owner permissions when owner_id is provided
     if owner_id and owner_id != "anonymous":
-        perm_res = await session.execute(
-            select(OwnerPermission.backend_name).where(OwnerPermission.owner_id == owner_id)
-        )
-        permitted_backends = {row[0] for row in perm_res.fetchall()}
+        perms_map = await _get_owner_permissions_map(session, owner_id)
+        permitted_backends = set(perms_map.keys())
         if permitted_backends:
             owner_backends = [b for b in backends if b.name in permitted_backends]
             if owner_backends:
@@ -1700,7 +1737,7 @@ def passthrough_response_headers(upstream_headers) -> dict:
     return {k: v for k, v in upstream_headers.items() if k.lower() not in _DROP_RESPONSE_HEADERS}
 
 
-async def output_guardrail_kwargs(session, *, model: str = "") -> Dict[str, Any]:
+async def output_guardrail_kwargs(session, *, model: str = "", owner_id: Optional[str] = None) -> Dict[str, Any]:
     """kwargs for stream_with_telemetry implementing output guardrails.
 
     Returns {} when output guardrails are disabled so streaming behaves exactly
@@ -1716,7 +1753,6 @@ async def output_guardrail_kwargs(session, *, model: str = "") -> Dict[str, Any]
         return {}
 
     packs = await enabled_guardrail_packs(session)
-    owner_id = ""
 
     def _on_violation(decision):
         audit_guardrail_event(owner_id or None, model or None, decision, where="stream_output")

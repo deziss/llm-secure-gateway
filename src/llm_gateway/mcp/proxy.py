@@ -3,13 +3,15 @@
 ``POST /mcp``          every active upstream, tools named ``<slug>__<tool>``
 ``POST /mcp/{slug}``   one upstream, original tool names; other methods
                        (resources/*, prompts/*, completion) are forwarded
-``GET``                405 (no standalone SSE stream in either era here)
+``GET``                SSE stream when ``Accept`` includes ``text/event-stream``
+                       (else 405 with ``Allow: POST, GET, DELETE``)
 ``DELETE``             204 (legacy session end; sessions are stateless)
 
 The gateway terminates MCP on both endpoints: it answers ``server/discover``,
-``initialize`` and ``ping`` itself, filters ``tools/list`` by permission and
-pinning, and calls upstreams with its own credentials. Responses are single
-JSON objects (no SSE toward the client in M1/M2).
+``initialize``, ``ping`` and ``subscriptions/listen`` itself, filters
+``tools/list`` by permission and pinning, and calls upstreams with its own
+credentials. POST responses are single JSON objects; GET serves server-to-client
+SSE notifications (``notifications/tools/list_changed``) and keep-alives.
 """
 
 from __future__ import annotations
@@ -21,12 +23,13 @@ import time
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_session
 from . import protocol as p
 from . import registry
+from . import subscriptions as subs
 from .client import UpstreamAuthRequired, UpstreamError, get_upstream_client
 from .governance import RuleSet, load_rules
 
@@ -43,7 +46,7 @@ PASSTHROUGH_METHODS = frozenset(
     ).split(",")
     if m.strip()
 )
-_ALLOW = "POST, DELETE"
+_ALLOW = "POST, GET, DELETE"
 # tools/list result _meta key naming oauth_user servers the caller has not connected.
 META_UNCONNECTED = "io.llm-secure-gateway/unconnectedServers"
 
@@ -527,6 +530,26 @@ async def _handle(request: Request, session: AsyncSession, slug: Optional[str]) 
                                                       instructions=_instructions(slug)))
     if method == "ping":
         return _finish(ctx, msg_id, {})
+    if method == "subscriptions/listen":
+        raw_channels = params.get("channels") or params.get("events")
+        if isinstance(raw_channels, list):
+            channels = [str(c).strip() for c in raw_channels if isinstance(c, str) and c.strip()]
+        else:
+            channels = []
+        if not channels:
+            channels = [subs.TOOLS_LIST_CHANGED]
+        return _finish(
+            ctx,
+            msg_id,
+            {
+                "subscribed": True,
+                "channels": channels,
+                "transport": "sse",
+                "endpoint": request.url.path,
+                "retryMs": subs.sse_retry_ms(),
+                "activeStreams": subs.get_subscription_hub().active_count,
+            },
+        )
     if method == "initialize":
         # Modern request naming initialize: legacy-only method. Name the versions we serve.
         return _json(p.error(msg_id, p.METHOD_NOT_FOUND,
@@ -592,10 +615,97 @@ async def mcp_single(slug: str, request: Request, session: AsyncSession = Depend
     return await _handle(request, session, slug)
 
 
+def _wants_sse(request: Request) -> bool:
+    return "text/event-stream" in (request.headers.get("accept") or "").lower()
+
+
+def _audit_sse(request: Request, user: Any, slug: Optional[str], decision: str, **meta: Any) -> None:
+    try:
+        from ..audit import get_audit_logger
+
+        get_audit_logger().log(
+            event_type="mcp.sse.open",
+            user=user,
+            resource=f"mcp:{slug or '*'}",
+            decision=decision,
+            metadata=meta,
+            ip_address=request.client.host if request.client else None,
+        )
+    except Exception:  # pragma: no cover - audit must never break a stream
+        logger.debug("mcp sse audit failed", exc_info=True)
+
+
 @router.get("/mcp", include_in_schema=False)
 @router.get("/mcp/{slug}", include_in_schema=False)
-async def mcp_get(slug: Optional[str] = None) -> Response:
-    return Response(status_code=405, headers={"Allow": _ALLOW})
+async def mcp_get(
+    request: Request,
+    slug: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    if not _wants_sse(request):
+        return Response(status_code=405, headers={"Allow": _ALLOW})
+
+    user = getattr(request.state, "user", None)
+    if user is None or not (hasattr(user, "key_hash") or hasattr(user, "mcp_principal")):
+        from .auth import www_authenticate
+
+        return JSONResponse(
+            status_code=401,
+            content=p.error(None, -32001, "Authentication required"),
+            headers={"WWW-Authenticate": www_authenticate(path=request.url.path)},
+        )
+    if not _origin_ok(request):
+        return _json(p.error(None, p.INVALID_REQUEST, "Origin not allowed"), status=403)
+    limited = await _rate_limited(user)
+    if limited is not None:
+        return limited
+
+    if slug is not None:
+        if not registry.valid_slug(slug):
+            return _json(p.error(None, p.INVALID_REQUEST, f"Unknown MCP server: {slug}"), status=404)
+        server = await registry.get_server(session, slug)
+        if server is None or server.id not in await registry.active_server_ids(session):
+            return _json(p.error(None, p.INVALID_REQUEST, f"Unknown MCP server: {slug}"), status=404)
+
+    last_event_id = request.headers.get("last-event-id")
+    owner_id = getattr(user, "owner_id", None)
+    hub = subs.get_subscription_hub()
+    try:
+        sub = hub.subscribe(
+            owner_id=owner_id,
+            slug=slug,
+            last_event_id=last_event_id,
+        )
+    except subs.SubscriptionLimitError:
+        _audit_sse(request, user, slug, "deny", reason="max_streams")
+        return _json(
+            p.error(None, -32029, "Too many concurrent SSE streams"),
+            status=429,
+            headers={"Retry-After": "5"},
+        )
+
+    _audit_sse(
+        request,
+        user,
+        slug,
+        "allow",
+        subscriber_id=sub.id,
+        **({"last_event_id": last_event_id} if last_event_id else {}),
+    )
+    stream = subs.iter_sse_events(
+        sub,
+        hub=hub,
+        is_disconnected=request.is_disconnected,
+    )
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.delete("/mcp", include_in_schema=False)

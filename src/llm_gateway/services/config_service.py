@@ -14,12 +14,18 @@ cache_bus.register("config.settings", _settings_cache)
 # Backend list is read on every proxy call.  10s TTL keeps it fresh enough
 # for admin changes while eliminating the per-request full-table scan.
 _backends_cache = TTLCache(ttl_seconds=10.0, max_size=8)
+cache_bus.register("config.backends", _backends_cache)
+
+
+def _invalidate_backends() -> None:
+    _backends_cache.clear()
+    cache_bus.publish_invalidation("config.backends", None)
 
 
 class ConfigService:
     async def register_backend(self, session: AsyncSession, backend: LLMBackend) -> LLMBackend:
         session.add(backend)
-        _backends_cache.clear()  # bust cache on mutation
+        _invalidate_backends()  # bust cache on mutation
         return backend
 
     async def get_backend(self, session: AsyncSession, name: str) -> Optional[LLMBackend]:
@@ -65,7 +71,7 @@ class ConfigService:
             if value is not None and hasattr(backend, key):
                 setattr(backend, key, value)
         session.add(backend)
-        _backends_cache.clear()  # bust cache on mutation
+        _invalidate_backends()  # bust cache on mutation
         return backend
 
     async def delete_backend(self, session: AsyncSession, name: str) -> bool:
@@ -80,7 +86,12 @@ class ConfigService:
         await session.execute(delete(OwnerPermission).where(OwnerPermission.backend_name == name))
         await session.execute(delete(ModelAlias).where(ModelAlias.backend_name == name))
         await session.delete(backend)
-        _backends_cache.clear()
+        _invalidate_backends()
+        from .fallback_service import invalidate_alias
+        from ..proxy_helpers import invalidate_owner_permissions
+
+        invalidate_alias()
+        invalidate_owner_permissions()
         return True
 
 

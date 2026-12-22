@@ -587,9 +587,11 @@ def test_scim_filter_parser():
 @pytest.fixture
 async def sso_app_env(monkeypatch):
     monkeypatch.setenv("SSO_PUBLIC_BASE_URL", "https://gateway.example.test")
+    from llm_gateway.auth.sso import saml_router as _saml_router
     from llm_gateway.services.config_service import _settings_cache
 
     _settings_cache.clear()
+    _saml_router._replay_cache.clear()
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
@@ -699,6 +701,7 @@ async def test_saml_admin_crud_and_login_flow(sso_app_env):
 
     # ACS with valid signed SAMLResponse provisions user & issues session cookie
     resp_xml = _build_saml_response(in_response_to=req_id, email="alice@example.test", groups=["gw-devs"])
+    saved_state_cookie = login.cookies["gw_sso_state"]
     acs = await client.post(
         "/auth/sso/saml/okta/acs",
         data={"SAMLResponse": _b64(resp_xml), "RelayState": relay_state},
@@ -708,6 +711,16 @@ async def test_saml_admin_crud_and_login_flow(sso_app_env):
     assert acs.headers["location"] == "/dashboard"
     set_cookies = " ".join(acs.headers.get_list("set-cookie"))
     assert "gw_sso=saml:okta" in set_cookies
+
+    # Replay the exact same (SAMLResponse, STATE_COOKIE, RelayState) -> rejected with sso_error=replay
+    client.cookies.set("gw_sso_state", saved_state_cookie)
+    replay = await client.post(
+        "/auth/sso/saml/okta/acs",
+        data={"SAMLResponse": _b64(resp_xml), "RelayState": relay_state},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 303
+    assert "sso_error=replay" in replay.headers["location"]
 
     async with SessionLocal() as s:
         u = (await s.execute(select(User).where(User.email == "alice@example.test"))).scalar_one()
@@ -908,3 +921,177 @@ async def test_sso_capability_gate_returns_404(sso_app_env):
         assert (await client.get("/scim/v2/ServiceProviderConfig")).status_code == 404
     finally:
         lic.state = prev
+
+
+# --------------------------------------------------------------------------- #
+# 4. Security & correctness regression tests
+# --------------------------------------------------------------------------- #
+def test_saml_missing_subject_confirmation_data_rejected():
+    xml = _build_saml_response()
+    # Strip <saml:SubjectConfirmationData .../> inside <saml:SubjectConfirmation>.
+    import re as _re
+
+    xml_no_scd = _re.sub(r"<saml:SubjectConfirmationData\b[^>]*/?>", "", xml)
+    # Re-sign the assertion so signature passes and SubjectConfirmationData check is hit.
+    start = xml_no_scd.index("<saml:Assertion")
+    end = xml_no_scd.index("</saml:Assertion>") + len("</saml:Assertion>")
+    unsigned_assertion = _re.sub(r"<ds:Signature\b.*?</ds:Signature>", "", xml_no_scd[start:end], flags=_re.DOTALL)
+    sig_xml = _build_signature_xml(unsigned_assertion, "_assert-1", _IDP_KEY)
+    signed_assertion = unsigned_assertion.replace("</saml:Issuer>", f"</saml:Issuer>{sig_xml}", 1)
+    tampered = xml_no_scd[:start] + signed_assertion + xml_no_scd[end:]
+
+    with pytest.raises(SamlError) as exc:
+        verify_and_parse_response(
+            _b64(tampered),
+            _provider(),
+            acs_url=ACS_URL,
+            expected_entity_id=SP_ENTITY_ID,
+            expected_request_id="_req-123",
+        )
+    assert exc.value.code == "subject"
+
+
+def test_saml_unsigned_response_issuer_without_assertion_issuer_rejected():
+    now = datetime.now(timezone.utc)
+    nb = _fmt_dt(now - timedelta(seconds=30))
+    noa = _fmt_dt(now + timedelta(seconds=300))
+    unsigned_assertion = (
+        f'<saml:Assertion xmlns:saml="{NS_SAML}" ID="_assert-no-iss" Version="2.0" IssueInstant="{_fmt_dt(now)}">'
+        f"<saml:Subject>"
+        f'<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">alice@example.test</saml:NameID>'
+        f'<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">'
+        f'<saml:SubjectConfirmationData InResponseTo="_req-123" NotOnOrAfter="{noa}" Recipient="{ACS_URL}"/>'
+        f"</saml:SubjectConfirmation>"
+        f"</saml:Subject>"
+        f'<saml:Conditions NotBefore="{nb}" NotOnOrAfter="{noa}">'
+        f"<saml:AudienceRestriction><saml:Audience>{SP_ENTITY_ID}</saml:Audience></saml:AudienceRestriction>"
+        f"</saml:Conditions>"
+        f"</saml:Assertion>"
+    )
+    sig_xml = _build_signature_xml(unsigned_assertion, "_assert-no-iss", _IDP_KEY)
+    assertion_xml = unsigned_assertion.replace("<saml:Subject>", f"{sig_xml}<saml:Subject>", 1)
+    resp_xml = (
+        f'<samlp:Response xmlns:samlp="{NS_SAMLP}" xmlns:saml="{NS_SAML}" '
+        f'ID="_resp-no-iss" Version="2.0" IssueInstant="{_fmt_dt(now)}" '
+        f'Destination="{ACS_URL}" InResponseTo="_req-123">'
+        f"<saml:Issuer>{IDP_ENTITY_ID}</saml:Issuer>"
+        f'<samlp:Status><samlp:StatusCode Value="{STATUS_SUCCESS}"/></samlp:Status>'
+        f"{assertion_xml}"
+        f"</samlp:Response>"
+    )
+    with pytest.raises(SamlError) as exc:
+        verify_and_parse_response(
+            _b64(resp_xml),
+            _provider(),
+            acs_url=ACS_URL,
+            expected_entity_id=SP_ENTITY_ID,
+            expected_request_id="_req-123",
+        )
+    assert exc.value.code == "issuer"
+
+
+def test_saml_expired_idp_cert_rejected():
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(timezone.utc)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "expired-idp.example.test")])
+    expired_cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=10))
+        .not_valid_after(now - timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    expired_pem = expired_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    xml = _build_saml_response(key=key)
+    with pytest.raises(SamlError) as exc:
+        verify_and_parse_response(
+            _b64(xml),
+            _provider(idp_x509_cert=expired_pem),
+            acs_url=ACS_URL,
+            expected_entity_id=SP_ENTITY_ID,
+            expected_request_id="_req-123",
+        )
+    assert exc.value.code == "cert_expired"
+
+
+def test_scim_filter_unescape_and_aware_timestamp():
+    # \\" in SCIM filter string must unescape to a literal backslash followed by a quote: \"
+    assert scim.parse_user_filter(r'userName eq "a\\\"b"') == ("userName", 'a\\"b')
+    assert scim.parse_user_filter(r'userName eq "a\\\\b"') == ("userName", r"a\\b")
+
+    aware_dt = datetime(2026, 6, 1, 14, 30, 0, tzinfo=timezone(timedelta(hours=2)))
+    u = User(
+        email="tz@example.test",
+        hashed_password="x",
+        is_active=True,
+        is_superuser=False,
+        is_verified=True,
+        role=Role.VIEWER,
+        created_at=aware_dt,
+        updated_at=aware_dt,
+    )
+    res = scim.user_to_scim(u, "https://gateway.example.test")
+    assert res["meta"]["created"] == "2026-06-01T12:30:00Z"
+    assert res["meta"]["lastModified"] == "2026-06-01T12:30:00Z"
+    assert "+00:00Z" not in res["meta"]["created"]
+
+
+async def test_scim_superuser_put_and_patch_protected(sso_app_env):
+    client, SessionLocal = sso_app_env
+    tok_resp = await client.post("/admin/sso-providers/scim/tokens", json={"label": "SCIM Sec Test"})
+    assert tok_resp.status_code == 201
+    auth = {"Authorization": f"Bearer {tok_resp.json()['token']}"}
+
+    async with SessionLocal() as s:
+        admin = (await s.execute(select(User).where(User.email == "root-admin@example.test"))).scalar_one()
+        admin_id = str(admin.id)
+
+    # PUT attempting to deactivate superuser -> 403
+    r1 = await client.put(
+        f"/scim/v2/Users/{admin_id}",
+        headers=auth,
+        json={"userName": "root-admin@example.test", "active": False},
+    )
+    assert r1.status_code == 403
+
+    # PUT attempting to change superuser email -> 403
+    r2 = await client.put(
+        f"/scim/v2/Users/{admin_id}",
+        headers=auth,
+        json={"userName": "hijack@example.test", "active": True},
+    )
+    assert r2.status_code == 403
+
+    # PATCH attempting to deactivate superuser -> 403
+    r3 = await client.patch(
+        f"/scim/v2/Users/{admin_id}",
+        headers=auth,
+        json={
+            "schemas": [scim.SCHEMA_PATCH],
+            "Operations": [{"op": "replace", "path": "active", "value": False}],
+        },
+    )
+    assert r3.status_code == 403
+
+    # PATCH attempting to change superuser email -> 403
+    r4 = await client.patch(
+        f"/scim/v2/Users/{admin_id}",
+        headers=auth,
+        json={
+            "schemas": [scim.SCHEMA_PATCH],
+            "Operations": [{"op": "replace", "path": "userName", "value": "hijack@example.test"}],
+        },
+    )
+    assert r4.status_code == 403
+
+    # Confirm superuser record is untouched
+    async with SessionLocal() as s:
+        import uuid
+
+        admin = await s.get(User, uuid.UUID(admin_id))
+        assert admin is not None
+        assert admin.is_active is True
+        assert admin.email == "root-admin@example.test"

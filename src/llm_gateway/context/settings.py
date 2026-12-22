@@ -5,9 +5,34 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from .. import config
+from .. import cache_bus, config
+from ..cache import TTLCache
 
 logger = logging.getLogger(__name__)
+
+# Cache per-owner and per-key context config overrides (including empty dict
+# for negative lookups) so hot proxy requests skip Owner/APIKey SELECTs.
+_project_override_cache = TTLCache(ttl_seconds=30.0, max_size=1024)
+cache_bus.register("context.project_override", _project_override_cache)
+
+_key_override_cache = TTLCache(ttl_seconds=30.0, max_size=4096)
+cache_bus.register("context.key_override", _key_override_cache)
+
+
+def invalidate_project_override(owner_id: Optional[str] = None) -> None:
+    if owner_id is None:
+        _project_override_cache.clear()
+    else:
+        _project_override_cache.invalidate(owner_id)
+    cache_bus.publish_invalidation("context.project_override", owner_id)
+
+
+def invalidate_key_override(key_hash: Optional[str] = None) -> None:
+    if key_hash is None:
+        _key_override_cache.clear()
+    else:
+        _key_override_cache.invalidate(key_hash)
+    cache_bus.publish_invalidation("context.key_override", key_hash)
 
 VALID_MODES = ("off", "observe", "clear_tools", "compact", "hybrid")
 
@@ -261,13 +286,19 @@ async def _fetch_project_override(session: Any, owner_id: Optional[str]) -> dict
     """Read Owner.context_config if present; fail open on older schemas or mocks."""
     if not owner_id or owner_id == "anonymous" or session is None:
         return {}
+    hit, cached = _project_override_cache.get(owner_id)
+    if hit:
+        return cached
     try:
         from ..models import Owner
 
         owner = await session.get(Owner, owner_id)
         if owner is None:
+            _project_override_cache.set(owner_id, {})
             return {}
-        return _clean_stored_override(getattr(owner, "context_config", None))
+        override = _clean_stored_override(getattr(owner, "context_config", None))
+        _project_override_cache.set(owner_id, override)
+        return override
     except Exception as exc:
         logger.debug("context owner override skipped: %s", exc)
         return {}
@@ -283,6 +314,11 @@ async def _fetch_key_override(
     """Read APIKey.context_config by key_hash or key_prefix; fail open on older schemas or mocks."""
     if session is None or (not key_hash and not key_prefix):
         return {}
+    cache_key = key_hash if key_hash else None
+    if cache_key:
+        hit, cached = _key_override_cache.get(cache_key)
+        if hit:
+            return cached
     try:
         from ..models import APIKey
 
@@ -298,8 +334,13 @@ async def _fetch_key_override(
             res = await session.execute(stmt)
             api_key = res.scalars().first()
         if api_key is None:
+            if cache_key:
+                _key_override_cache.set(cache_key, {})
             return {}
-        return _clean_stored_override(getattr(api_key, "context_config", None))
+        override = _clean_stored_override(getattr(api_key, "context_config", None))
+        if cache_key:
+            _key_override_cache.set(cache_key, override)
+        return override
     except Exception as exc:
         logger.debug("context api key override skipped: %s", exc)
         return {}
@@ -315,11 +356,11 @@ async def _fetch_legacy_policy_mode(
     if not owner_id or owner_id == "anonymous" or session is None:
         return None
     try:
-        from ..models import PolicyProfile
+        from ..services.policy_profiles import get_profile
 
-        profile = await session.get(PolicyProfile, owner_id)
-        if profile is not None and isinstance(profile.client_profiles, dict):
-            cp = profile.client_profiles
+        profile = await get_profile(session, owner_id)
+        cp = profile.get("client_profiles") if isinstance(profile, dict) else getattr(profile, "client_profiles", None)
+        if isinstance(cp, dict):
             if client_id and isinstance(cp.get(client_id), dict):
                 ov = cp[client_id].get("context_memory_mode")
                 if isinstance(ov, str) and ov.strip().lower() in VALID_MODES:

@@ -552,6 +552,9 @@ async def put_project_context_config(
     owner.updated_at = _utcnow()
     session.add(owner)
     await session.commit()
+    from ..context.settings import invalidate_project_override
+
+    invalidate_project_override(owner_id_val)
 
     _audit(
         user,
@@ -625,6 +628,9 @@ async def put_key_context_config(
     key.updated_at = _utcnow()
     session.add(key)
     await session.commit()
+    from ..context.settings import invalidate_key_override
+
+    invalidate_key_override(key_hash)
 
     _audit(
         user,

@@ -1,3 +1,35 @@
+## [2.13.1] - 2026-12-22
+
+Release Notes: Post-2.13.0 security hardening, **−87.5% warm chat SQL queries** (`16 → 2` via `cache_bus`-backed TTL caches, **1.8×–2.65×** higher single-worker throughput), **MCP M6** (client-facing SSE streaming, `subscriptions/listen`, CI conformance workflow), and **99/117** provider presets verified against official vendor docs (8 URL/path/port fixes). Gateway, frontend and `llm-gpu-agent` are 2.13.1; no new migration.
+
+### 🔒 Security & Bug Fixes
+
+- **SAML 2.0 & SCIM 2.0 (`auth/sso/saml.py`, `scim.py`, `saml_router.py`)**:
+  - Added server-side SAML replay guard (`nonce` + Assertion `@ID` via Redis `SET NX EX` with bounded TTL fallback).
+  - Blocked SCIM `PUT`/`PATCH` from deactivating or mutating `email` on `is_superuser` accounts (`403`).
+  - Required Assertion `Issuer` when `Response` is unsigned, rejected missing `SubjectConfirmationData`, validated IdP X.509 certificate validity dates, added Postgres `with_for_update()` locking on JSON `SystemSetting` writes, fixed `\\\\"` filter unescaping, and normalized SCIM timestamps to UTC `Z`.
+- **Throttling (`routers/throttle.py`, `services/throttle_service.py`)**:
+  - Fixed `GET /admin/throttle/status` reading `queue.by_backend` (was `queue.depths`, which reported `0` queued).
+  - Probed fallback candidates non-blockingly (`queue_timeout_s=0.0`) to avoid sequential timeout stalls.
+  - Added bounded idle-key eviction (`_MAX_CONTROLLER_KEYS = 512`) in `ThrottleController`.
+- **MCP `stdio` & streaming guardrail audit (`routers/mcp_admin.py`, `proxy_helpers.py`)**:
+  - Restricted `transport == "stdio"` creation/modification to `ADMIN`/superuser accounts (`403` for managers).
+  - Accepted optional `owner_id` on `output_guardrail_kwargs` for tenant attribution on streaming output violations.
+
+### ⚡ Performance
+
+- **Hot-path SQL caching (`16 → 2` queries per warm `POST /v1/chat/completions`)**:
+  - Added `cache_bus`-registered TTL caches with mutation invalidation across `fallback_service.py` (`config.aliases`), `spend_service.py` (`spend.pricing`, `spend.owner_budget`, `spend.key_budget`), `spend_authority.py`, `owner_service.py` (`owner.provider_keys`, encrypted values only), `config_service.py` (`config.backends`), `proxy_helpers.py` (`owner.permissions`), `context/settings.py` (`context.{project,key}_override`), and `throttle_service.py` (`throttle.project_override`).
+  - Measured on `v2.13.0` → `2.13.1` (`scripts/benchmark_gateway.py --requests 200 --with-guardrails`): chat p50 dropped `49.7 → 28.0 ms` (`c=1`, `1.80×` RPS) and `371.6 → 145.1 ms` (`c=10`, `2.65×` RPS); updated `docs/GATEWAY_COMPARISON.md`.
+
+### ✨ Added
+
+- **MCP M6 (`mcp/subscriptions.py`, `mcp/proxy.py`, `scripts/mcp_conformance.py`, `.github/workflows/mcp-conformance.yml`)**:
+  - Client-facing SSE streaming on `GET /mcp` and `GET /mcp/{slug}` (`MCP_MAX_SSE_STREAMS=100`, 15s keep-alives, `Last-Event-ID` tolerance) plus `subscriptions/listen`.
+  - Zero-extra-deps conformance suite (`6/6` checks) and GitHub Actions CI workflow.
+- **Provider preset verification (`providers/catalog.py`, `docs/PROVIDERS.md`)**:
+  - Verified **+63** presets against official vendor docs (**`99/117` verified**; Self-hosted & local `15/15`, Enterprise & private `6/6`) and fixed 8 URL/path/port mismatches (`liquid`, `oci-genai`, `ibm-watsonx`, `exoscale`, `coreweave`, `martian`, `triton-inference`, `gpustack`).
+
 ## [2.13.0] - 2026-12-22
 
 Release Notes: 3-tier **Context Management overrides** (global → project → key) with project attribution in context history, **Adaptive GPU-aware request throttling & forecasting** (Gradient2 / Little's Law, fair priority queue, Holt DES + seasonal `gpu_metrics_1h` baselines, permission-safe server/model fallback), **MCP transport parity** (sandboxed `stdio` + legacy HTTP+`sse` upstream bridges + UI), **Enterprise SSO** (pure-Python **SAML 2.0 SP** + **SCIM 2.0** provisioning + admin UI), **117 provider presets** (up from 38), **10 opt-in bundled guardrail packs** wired into all proxy paths + Settings UI, and a reproducible v2.12+ latency benchmark script. Gateway, frontend and `llm-gpu-agent` are 2.13.0; needs migrations `034_context_project_key_config` and `035_throttle_policy` ([UPGRADE.md](UPGRADE.md)).

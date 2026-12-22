@@ -5,9 +5,23 @@ from sqlmodel import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from cryptography.fernet import Fernet
 
+from .. import cache_bus
+from ..cache import TTLCache
 from ..models import Owner, OwnerType, ProviderKey
 
 logger = logging.getLogger(__name__)
+
+# Cache encrypted provider BYOK tokens (or None for negative lookup) so hot
+# proxy requests avoid querying providerkey on every call while never keeping
+# plaintext keys in the cache.
+_provider_key_cache = TTLCache(ttl_seconds=30.0, max_size=2048)
+cache_bus.register("owner.provider_keys", _provider_key_cache)
+
+
+def invalidate_provider_key(owner_id: str, provider: str) -> None:
+    cache_key = f"{owner_id}:{provider}"
+    _provider_key_cache.invalidate(cache_key)
+    cache_bus.publish_invalidation("owner.provider_keys", cache_key)
 
 
 _NULLABLE_OWNER_FIELDS = frozenset({
@@ -81,6 +95,7 @@ class OwnerService:
         
         await session.commit()
         await session.refresh(pk)
+        invalidate_provider_key(owner_id, provider)
 
         # Auto-detect and populate provider model rates from catalog
         try:
@@ -92,12 +107,17 @@ class OwnerService:
         return pk
 
     async def get_decrypted_key(self, session: AsyncSession, owner_id: str, provider: str) -> Optional[str]:
-        result = await session.execute(
-            select(ProviderKey).where(ProviderKey.owner_id == owner_id, ProviderKey.provider_id == provider)
-        )
-        pk = result.scalars().first()
-        if pk:
-            return self.decrypt(pk.encrypted_key)
+        cache_key = f"{owner_id}:{provider}"
+        hit, encrypted = _provider_key_cache.get(cache_key)
+        if not hit:
+            result = await session.execute(
+                select(ProviderKey).where(ProviderKey.owner_id == owner_id, ProviderKey.provider_id == provider)
+            )
+            pk = result.scalars().first()
+            encrypted = pk.encrypted_key if pk else None
+            _provider_key_cache.set(cache_key, encrypted)
+        if encrypted:
+            return self.decrypt(encrypted)
         return None
 
     async def list_owners(

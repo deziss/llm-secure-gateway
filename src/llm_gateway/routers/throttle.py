@@ -58,7 +58,7 @@ def _build_status_targets(
 ) -> tuple[list[dict[str, Any]], int, int, Optional[float]]:
     inflight_map: dict[str, int] = controller_snap.get("inflight") or {}
     limiters_map: dict[str, dict[str, Any]] = controller_snap.get("limiters") or {}
-    queue_depths: dict[str, int] = (controller_snap.get("queue") or {}).get("depths") or {}
+    queue_depths: dict[str, int] = (controller_snap.get("queue") or {}).get("by_backend") or {}
     pressure_map: dict[str, float] = controller_snap.get("last_pressure") or {}
     reasons_map: dict[str, str] = controller_snap.get("last_reasons") or {}
     servers_fc: dict[str, Any] = forecasts_snap.get("servers") or {}
@@ -291,6 +291,9 @@ async def put_project_throttle_config(
     owner.updated_at = _utcnow()
     session.add(owner)
     await session.commit()
+    from ..services.throttle_service import invalidate_project_override
+
+    invalidate_project_override(owner_id_val)
 
     _audit(
         user,
@@ -451,6 +454,12 @@ async def admit_or_fallback(
         resp_headers = dict(throttle_headers(decision) or {})
 
         if getattr(decision, "should_fallback", False):
+            import copy
+
+            # Probe fallback candidates with zero queue wait so saturated
+            # targets are skipped immediately instead of stalling N * timeout.
+            probe_cfg = copy.copy(cfg)
+            probe_cfg.queue_timeout_s = 0.0
             perms = None if is_admin_ui else await _load_owner_permissions(session, owner_id)
             all_backends = await config_service.list_backends(session)
             backends_by_name = {b.name: b for b in all_backends}
@@ -495,7 +504,7 @@ async def admit_or_fallback(
                         alt_b.name,
                         model,
                         owner_id,
-                        cfg,
+                        probe_cfg,
                         pressure_reading=alt_pressure,
                     )
                     if getattr(alt_dec, "allowed", False):
@@ -550,7 +559,7 @@ async def admit_or_fallback(
                         t_backend.name,
                         t_model,
                         owner_id,
-                        cfg,
+                        probe_cfg,
                         pressure_reading=t_pressure,
                     )
                     if getattr(t_dec, "allowed", False):

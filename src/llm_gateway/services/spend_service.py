@@ -13,6 +13,8 @@ from fastapi import HTTPException
 from sqlalchemy import func, select, extract
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import cache_bus
+from ..cache import TTLCache
 from ..models import SpendRecord, Owner, APIKey, SystemSetting, ModelPricing
 from .pricing_catalog import (
     PROVIDER_PRICING_CATALOG,
@@ -21,6 +23,68 @@ from .pricing_catalog import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Pricing table and budget caps change infrequently; caching eliminates 4-6
+# redundant SELECTs per warm proxy request while cache_bus keeps replicas coherent.
+_PRICING_CACHE_KEY = "__pricing__"
+_pricing_cache = TTLCache(ttl_seconds=30.0, max_size=4)
+cache_bus.register("spend.pricing", _pricing_cache)
+
+_owner_budget_cache = TTLCache(ttl_seconds=15.0, max_size=1024)
+cache_bus.register("spend.owner_budget", _owner_budget_cache)
+
+_key_budget_cache = TTLCache(ttl_seconds=15.0, max_size=4096)
+cache_bus.register("spend.key_budget", _key_budget_cache)
+
+
+def invalidate_pricing() -> None:
+    """Clear the cached pricing table locally and across replicas."""
+    _pricing_cache.clear()
+    cache_bus.publish_invalidation("spend.pricing", None)
+
+
+def invalidate_owner_budget(owner_id: Optional[str] = None) -> None:
+    """Invalidate cached monthly budget for an owner (or all when None)."""
+    if owner_id is None:
+        _owner_budget_cache.clear()
+    else:
+        _owner_budget_cache.invalidate(owner_id)
+    cache_bus.publish_invalidation("spend.owner_budget", owner_id)
+
+
+def invalidate_key_budget(api_key_hash: Optional[str] = None) -> None:
+    """Invalidate cached monthly budget for an API key (or all when None)."""
+    if api_key_hash is None:
+        _key_budget_cache.clear()
+    else:
+        _key_budget_cache.invalidate(api_key_hash)
+    cache_bus.publish_invalidation("spend.key_budget", api_key_hash)
+
+
+async def get_owner_budget(session: AsyncSession, owner_id: str) -> Optional[float]:
+    """Return Owner.monthly_budget_usd through the shared TTL cache."""
+    hit, budget = _owner_budget_cache.get(owner_id)
+    if hit:
+        return budget
+    result = await session.execute(
+        select(Owner.monthly_budget_usd).where(Owner.id == owner_id)
+    )
+    budget = result.scalar_one_or_none()
+    _owner_budget_cache.set(owner_id, budget)
+    return budget
+
+
+async def get_key_budget(session: AsyncSession, api_key_hash: str) -> Optional[float]:
+    """Return APIKey.monthly_budget_usd through the shared TTL cache."""
+    hit, budget = _key_budget_cache.get(api_key_hash)
+    if hit:
+        return budget
+    result = await session.execute(
+        select(APIKey.monthly_budget_usd).where(APIKey.key_hash == api_key_hash)
+    )
+    budget = result.scalar_one_or_none()
+    _key_budget_cache.set(api_key_hash, budget)
+    return budget
 
 # Default pricing fallback (USD per 1K tokens) for legacy compatibility.
 DEFAULT_PRICING: dict[str, dict[str, float]] = {
@@ -55,6 +119,10 @@ DEFAULT_PRICING: dict[str, dict[str, float]] = {
 
 async def _load_pricing(session: AsyncSession) -> dict:
     """Load pricing table: DB ModelPricing overrides merged on top of defaults."""
+    hit, cached = _pricing_cache.get(_PRICING_CACHE_KEY)
+    if hit:
+        return cached
+
     merged: dict = dict(DEFAULT_PRICING)
 
     # 1. First, check legacy SystemSetting key=MODEL_PRICING if present
@@ -93,6 +161,7 @@ async def _load_pricing(session: AsyncSession) -> dict:
     except Exception as exc:
         logger.warning("Failed to load ModelPricing from DB: %s", exc)
 
+    _pricing_cache.set(_PRICING_CACHE_KEY, merged)
     return merged
 
 
@@ -272,10 +341,13 @@ async def check_budget(
     """
     # Check owner budget
     if owner_id and owner_id != "anonymous":
-        result = await session.execute(
-            select(Owner.monthly_budget_usd).where(Owner.id == owner_id)
-        )
-        budget = result.scalar_one_or_none()
+        hit, budget = _owner_budget_cache.get(owner_id)
+        if not hit:
+            result = await session.execute(
+                select(Owner.monthly_budget_usd).where(Owner.id == owner_id)
+            )
+            budget = result.scalar_one_or_none()
+            _owner_budget_cache.set(owner_id, budget)
         if budget is not None:
             spent = await get_monthly_spend(session, owner_id)
             if spent >= budget:
@@ -295,10 +367,13 @@ async def check_budget(
 
     # Check API key budget
     if api_key_hash:
-        result = await session.execute(
-            select(APIKey.monthly_budget_usd).where(APIKey.key_hash == api_key_hash)
-        )
-        budget = result.scalar_one_or_none()
+        hit, budget = _key_budget_cache.get(api_key_hash)
+        if not hit:
+            result = await session.execute(
+                select(APIKey.monthly_budget_usd).where(APIKey.key_hash == api_key_hash)
+            )
+            budget = result.scalar_one_or_none()
+            _key_budget_cache.set(api_key_hash, budget)
         if budget is not None:
             spent = await get_monthly_spend_by_key(session, api_key_hash)
             if spent >= budget:
@@ -427,6 +502,7 @@ async def upsert_model_pricing(
         session.add(existing)
         await session.commit()
         await session.refresh(existing)
+        invalidate_pricing()
         return existing
 
     if cached_input_cost_per_1m is _UNSET:
@@ -447,6 +523,7 @@ async def upsert_model_pricing(
     session.add(new_rule)
     await session.commit()
     await session.refresh(new_rule)
+    invalidate_pricing()
     return new_rule
 
 
@@ -460,6 +537,7 @@ async def delete_model_pricing(session: AsyncSession, pricing_id: int) -> bool:
         return False
     await session.delete(item)
     await session.commit()
+    invalidate_pricing()
     return True
 
 
@@ -471,5 +549,6 @@ async def sync_all_catalog_pricing(session: AsyncSession, provider: Optional[str
         if p in PROVIDER_PRICING_CATALOG:
             seeded = await auto_seed_pricing_for_provider(session, p)
             all_seeded.extend(seeded)
+    invalidate_pricing()
     return all_seeded
 

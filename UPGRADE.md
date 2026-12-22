@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to 2.13.1: Security Hardening, SQL Caching, MCP M6 & Verified Presets
+
+No new database migration required beyond `034`/`035` from `2.13.0`. Pull/rebuild `gateway` and `frontend` and restart both; gateway, frontend and `llm-gpu-agent` move to 2.13.1.
+
+- **MCP `stdio` RBAC**: creating or modifying `transport="stdio"` MCP servers now requires `ADMIN`/superuser role (previously `MANAGER`).
+- **MCP client SSE streaming**: `GET /mcp` and `GET /mcp/{slug}` now stream SSE when `Accept: text/event-stream` is sent (bounded by `MCP_MAX_SSE_STREAMS`, default `100`).
+- **Hot-path caching**: multi-replica deployments automatically stay coherent via existing `cache_bus` invalidations when `REDIS_URL` is configured.
+
 ## Upgrading to 2.13.0: Context Overrides, Adaptive Throttling, MCP Transports, SAML/SCIM & Guardrail Packs
 
 Run migrations (`python scripts/migrate.py`, or let the `migrate` container run on start):
