@@ -5,8 +5,11 @@ Clients connect to one endpoint with a gateway API key. The gateway lists the to
 server the key may use, checks each call against per-key and per-project rules, pins tool
 definitions, and calls the upstream with credentials the client never sees.
 
-Status: **2.12.0+ (M1–M5 shipped, plus `stdio` and legacy HTTP+`sse` upstream bridges)**.
-The CI inspector conformance runs (M6) are not shipped yet; see [What is not here yet](#what-is-not-here-yet).
+Status: **2.12.0+ (M1–M5 shipped, plus `stdio` and legacy HTTP+`sse` upstream bridges; 2.14.0
+adds client-side SSE streaming with `subscriptions/listen` and aggregated `prompts/*` and
+`resources/*` on `/mcp`)**. The in-repo conformance suite runs on every MCP change in CI; the
+`@modelcontextprotocol/inspector` check is an optional manual job. Remaining gaps are listed in
+[What is not here yet](#what-is-not-here-yet).
 
 | | Community | Pro / Enterprise |
 |---|---|---|
@@ -20,9 +23,9 @@ rest stop serving tools until you upgrade or remove servers.
 
 | Endpoint | What it serves |
 |---|---|
-| `POST /mcp` | Every active server. Tools are named `<server>__<tool>`, for example `github__create_issue`. |
+| `POST /mcp` | Every active server. Tools are named `<server>__<tool>`, for example `github__create_issue`. Prompts are named `<server>__<prompt>` and resources are re-written to `gw+mcp://<server>/<uri>`, so one client sees every server at once. |
 | `POST /mcp/<server>` | One server, with its original tool names. Also forwards `resources/*`, `prompts/*` and `completion/complete` (`MCP_PASSTHROUGH_METHODS`). |
-| `GET /mcp`, `GET /mcp/<server>` | `405` (no standalone SSE stream). |
+| `GET /mcp`, `GET /mcp/<server>` | `text/event-stream` server-initiated stream (`Accept: text/event-stream`) plus `subscriptions/listen` notifications; `405` for any other `Accept`. |
 | `DELETE /mcp`, `DELETE /mcp/<server>` | `204` (legacy session end; sessions are stateless). |
 
 The admin UI lives at **`/mcp-servers`**, never `/mcp`.
@@ -46,7 +49,10 @@ Toward upstreams the gateway is a dual-era client too: it tries a modern request
 falls back to `initialize` + session when the upstream answers a 4xx without a modern error.
 The era found is shown on the server row.
 
-Responses are single JSON objects; the gateway does not stream SSE to clients yet.
+`POST` responses are single JSON objects. When a client asks for the SSE stream (`GET` with
+`Accept: text/event-stream`), the gateway holds one open stream per caller and pushes list-change
+notifications and `subscriptions/listen` updates on it; the stream is capped per caller and per
+pod and is not replayed after a reconnect.
 
 ## Authentication and scope
 
@@ -473,6 +479,7 @@ they expire.
 
 - Revoking upstream tokens at the upstream (RFC 7009) on disconnect: the gateway deletes its
   copy only.
-- **M6**: MCP inspector `protocol-eras` and `security` recipes in CI, latency budget.
-- SSE streaming to clients and `subscriptions/listen`. `resources/*` and `prompts/*` are
-  served only on `/mcp/<slug>`, not aggregated on `/mcp`.
+- **M6**: MCP inspector recipes beyond the single optional manual `@modelcontextprotocol/inspector`
+  job (no `protocol-eras` or `security` recipes in CI yet) and the latency budget.
+- Resumable SSE streams: a dropped `GET /mcp` stream is not replayed, so a reconnecting client
+  re-lists instead of catching up on missed notifications.

@@ -16,6 +16,7 @@ SSE notifications (``notifications/tools/list_changed``) and keep-alives.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -413,6 +414,33 @@ def _end_span(span, *, ok: bool, error: Optional[str]) -> None:
         pass
 
 
+async def _forward_to_server(
+    ctx: _Ctx,
+    msg_id: Any,
+    server: Any,
+    method: str,
+    clean_params: dict[str, Any],
+    *,
+    audit_event: str,
+) -> JSONResponse:
+    """Forward a single non-tool JSON-RPC request to ``server`` and translate errors."""
+    try:
+        resp = await get_upstream_client().request(server, method, clean_params, principal=ctx.user)
+    except UpstreamAuthRequired as exc:
+        _audit(ctx, audit_event, f"mcp:{server.slug}/{method}", "deny", reason="upstream_not_connected")
+        return _connect_required(ctx, msg_id, exc)
+    except UpstreamError as exc:
+        logger.warning("mcp: %s %s upstream error: %s", server.slug, method, exc)
+        _audit(ctx, audit_event, f"mcp:{server.slug}/{method}", "error", error=str(exc)[:256])
+        return _json(p.error(msg_id, p.INTERNAL_ERROR, f"MCP server '{server.slug}' is unavailable"))
+    _audit(ctx, audit_event, f"mcp:{server.slug}/{method}", "allow" if "result" in resp else "error")
+    if "error" in resp:
+        err = resp.get("error") or {}
+        return _json(p.error(msg_id, int(err.get("code", p.INTERNAL_ERROR)), str(err.get("message", "error")),
+                             err.get("data")))
+    return _finish(ctx, msg_id, resp.get("result") or {})
+
+
 async def _passthrough(ctx: _Ctx, msg_id: Any, method: str, params: dict) -> JSONResponse:
     server = next(iter(await _servers_in_scope(ctx)), None)
     if server is None:
@@ -424,21 +452,130 @@ async def _passthrough(ctx: _Ctx, msg_id: Any, method: str, params: dict) -> JSO
         _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "deny", reason="permission")
         return _method_not_found(ctx, msg_id, method)
     clean = {k: v for k, v in params.items() if k != "_meta"}
-    try:
-        resp = await get_upstream_client().request(server, method, clean, principal=ctx.user)
-    except UpstreamAuthRequired as exc:
-        _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "deny", reason="upstream_not_connected")
-        return _connect_required(ctx, msg_id, exc)
-    except UpstreamError as exc:
-        logger.warning("mcp: %s %s upstream error: %s", server.slug, method, exc)
-        _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "error", error=str(exc)[:256])
-        return _json(p.error(msg_id, p.INTERNAL_ERROR, f"MCP server '{server.slug}' is unavailable"))
-    _audit(ctx, "mcp.passthrough", f"mcp:{server.slug}/{method}", "allow" if "result" in resp else "error")
-    if "error" in resp:
-        err = resp.get("error") or {}
-        return _json(p.error(msg_id, int(err.get("code", p.INTERNAL_ERROR)), str(err.get("message", "error")),
-                             err.get("data")))
-    return _finish(ctx, msg_id, resp.get("result") or {})
+    return await _forward_to_server(ctx, msg_id, server, method, clean, audit_event="mcp.passthrough")
+
+
+# --------------------------------------------------------------------------- #
+# Aggregated prompts/* and resources/* on /mcp
+# --------------------------------------------------------------------------- #
+async def _eligible_fanout_servers(ctx: _Ctx, method: str) -> list:
+    """Active servers allowed by governance rules and connected for oauth_user."""
+    rules = await ctx.rules()
+    servers = await _servers_in_scope(ctx)
+    connected: Optional[set[int]] = None
+    eligible: list = []
+    for server in servers:
+        if not rules.decide(server.id, server.default_effect, method):
+            continue
+        if (server.auth_mode or "").lower() == "oauth_user":
+            from . import upstream_oauth as uo
+
+            if connected is None:
+                connected = await uo.connected_server_ids(ctx.session, await uo.principal_user_id(ctx.user))
+            if server.id not in connected:
+                continue
+        eligible.append(server)
+    return eligible
+
+
+async def _fanout_list(ctx: _Ctx, method: str, result_key: str) -> list[tuple[Any, dict]]:
+    """Best-effort fan-out for list methods; skips servers that fail or lack the method."""
+    servers = await _eligible_fanout_servers(ctx, method)
+    if not servers:
+        return []
+    client = get_upstream_client()
+
+    async def _fetch(server: Any) -> list[tuple[Any, dict]]:
+        try:
+            resp = await client.request(server, method, {}, principal=ctx.user)
+        except (UpstreamAuthRequired, UpstreamError) as exc:
+            logger.debug("mcp: fan-out %s skipped %s: %s", method, server.slug, exc)
+            return []
+        if "error" in resp:
+            err = resp.get("error") or {}
+            logger.debug("mcp: fan-out %s skipped %s (rpc %s)", method, server.slug, err.get("code"))
+            return []
+        items = (resp.get("result") or {}).get(result_key)
+        if not isinstance(items, list):
+            return []
+        return [(server, item) for item in items if isinstance(item, dict)]
+
+    batches = await asyncio.gather(*(_fetch(s) for s in servers))
+    return [pair for batch in batches for pair in batch]
+
+
+async def _prompts_list(ctx: _Ctx, msg_id: Any) -> JSONResponse:
+    out: list[dict] = []
+    for server, item in await _fanout_list(ctx, "prompts/list", "prompts"):
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        prompt = dict(item)
+        prompt["name"] = registry.aggregated_name(server.slug, name)
+        out.append(prompt)
+    return _finish(ctx, msg_id, {"prompts": out})
+
+
+async def _prompts_get(ctx: _Ctx, msg_id: Any, params: dict) -> JSONResponse:
+    name = params.get("name")
+    parts = registry.split_aggregated_name(name)
+    if parts is None:
+        return _json(p.error(msg_id, p.INVALID_PARAMS, f"Unknown prompt: {name}"))
+    slug, prompt_name = parts
+    server = next((s for s in await _servers_in_scope(ctx) if s.slug == slug), None)
+    if server is None:
+        _audit(ctx, "mcp.prompts.get", f"mcp:{slug}/{prompt_name}", "deny", reason="unknown")
+        return _json(p.error(msg_id, p.INVALID_PARAMS, f"Unknown prompt: {name}"))
+    rules = await ctx.rules()
+    if not rules.decide(server.id, server.default_effect, "prompts/get"):
+        _audit(ctx, "mcp.prompts.get", f"mcp:{slug}/{prompt_name}", "deny", reason="permission")
+        return _method_not_found(ctx, msg_id, "prompts/get")
+    clean = {k: v for k, v in params.items() if k != "_meta"}
+    clean["name"] = prompt_name
+    return await _forward_to_server(ctx, msg_id, server, "prompts/get", clean, audit_event="mcp.prompts.get")
+
+
+async def _resources_list(ctx: _Ctx, msg_id: Any) -> JSONResponse:
+    out: list[dict] = []
+    for server, item in await _fanout_list(ctx, "resources/list", "resources"):
+        uri = item.get("uri")
+        if not isinstance(uri, str) or not uri:
+            continue
+        res = dict(item)
+        res["uri"] = registry.encode_resource_uri(server.slug, uri)
+        out.append(res)
+    return _finish(ctx, msg_id, {"resources": out})
+
+
+async def _resources_templates_list(ctx: _Ctx, msg_id: Any) -> JSONResponse:
+    out: list[dict] = []
+    for server, item in await _fanout_list(ctx, "resources/templates/list", "resourceTemplates"):
+        tmpl = item.get("uriTemplate")
+        if not isinstance(tmpl, str) or not tmpl:
+            continue
+        res = dict(item)
+        res["uriTemplate"] = registry.encode_resource_uri(server.slug, tmpl)
+        out.append(res)
+    return _finish(ctx, msg_id, {"resourceTemplates": out})
+
+
+async def _resources_read(ctx: _Ctx, msg_id: Any, params: dict) -> JSONResponse:
+    raw_uri = params.get("uri")
+    parts = registry.decode_resource_uri(raw_uri)
+    if parts is None:
+        return _json(p.error(msg_id, p.INVALID_PARAMS, f"Invalid or unwrapped resource URI: {raw_uri}"))
+    slug, orig_uri = parts
+    server = next((s for s in await _servers_in_scope(ctx) if s.slug == slug), None)
+    if server is None:
+        _audit(ctx, "mcp.resources.read", f"mcp:{slug}/resources/read", "deny", reason="unknown")
+        return _json(p.error(msg_id, p.INVALID_PARAMS, f"Unknown resource URI: {raw_uri}"))
+    rules = await ctx.rules()
+    if not rules.decide(server.id, server.default_effect, "resources/read"):
+        _audit(ctx, "mcp.resources.read", f"mcp:{slug}/resources/read", "deny", reason="permission")
+        return _method_not_found(ctx, msg_id, "resources/read")
+    clean = {k: v for k, v in params.items() if k != "_meta"}
+    clean["uri"] = orig_uri
+    return await _forward_to_server(ctx, msg_id, server, "resources/read", clean, audit_event="mcp.resources.read")
 
 
 # --------------------------------------------------------------------------- #
@@ -563,6 +700,17 @@ async def _handle(request: Request, session: AsyncSession, slug: Optional[str]) 
         return _finish(ctx, msg_id, payload)
     if method == "tools/call":
         return await _tools_call(ctx, msg_id, params)
+    if slug is None:
+        if method == "prompts/list":
+            return await _prompts_list(ctx, msg_id)
+        if method == "prompts/get":
+            return await _prompts_get(ctx, msg_id, params)
+        if method == "resources/list":
+            return await _resources_list(ctx, msg_id)
+        if method == "resources/templates/list":
+            return await _resources_templates_list(ctx, msg_id)
+        if method == "resources/read":
+            return await _resources_read(ctx, msg_id, params)
     if slug is not None and method in PASSTHROUGH_METHODS:
         return await _passthrough(ctx, msg_id, method, params)
     return _method_not_found(ctx, msg_id, method)

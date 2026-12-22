@@ -164,7 +164,7 @@ async def test_header_mismatch_and_unsupported_version(client, auth, db_session)
 
 
 async def test_unknown_method_is_404_on_modern(client, auth):
-    r = await _post(client, "/mcp", "resources/list")
+    r = await _post(client, "/mcp", "unknown/method")
     assert r.status_code == 404 and r.json()["error"]["code"] == -32601
 
 

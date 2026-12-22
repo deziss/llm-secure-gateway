@@ -122,27 +122,31 @@ RFC 8693 `token_exchange`), and Streamable HTTP / SSE / sandboxed stdio transpor
 
 ## Where it lags
 
-- Several of the newly added presets (79 of 117) are marked `verified=False` until their `/models`
-  endpoints are checked against vendor docs. A provider outside the catalog works only if it speaks
-  the OpenAI protocol.
-- MCP client responses are single JSON objects (server-to-client SSE streaming is not built yet),
-  `resources/*` and `prompts/*` work only on `/mcp/<slug>`, and automated MCP inspector conformance
-  runs in CI (M6) are still pending.
+- 11 of 117 provider presets remain `verified=False` (`103/117` verified, including `Self-hosted
+  & local` `15/15` and `Enterprise & private` `6/6`) until their `/models` endpoints are confirmed
+  against vendor docs; 3 more are kept but marked `deprecated` (`kluster`, `glhf`, `openpipe`). A
+  provider outside the catalog works only if it speaks the OpenAI protocol.
+- MCP SSE streaming (`GET /mcp`, `subscriptions/listen`) and CI conformance
+  (`mcp-conformance.yml`) shipped in `v2.13.1`; `prompts/*` and `resources/*` are now aggregated on
+  `/mcp` (`<slug>__<prompt>`, `gw+mcp://<slug>/...`), but only a single optional
+  `@modelcontextprotocol/inspector` job drives the conformance suite.
 - Prefix-aware routing infers affinity from its own routing history. llm-d reads real cache state
   at the serving layer, which is more accurate, but it needs Kubernetes.
-- Session cookies are stateless, so turning on SSO-only mode does not revoke existing password
-  sessions. They expire on their own, or you rotate `AUTH_SECRET` to sign everyone out
+- Turning on SSO-only mode selectively revokes pre-existing password and legacy session cookies
+  (while keeping SSO sessions and break-glass password sessions active), and admins can revoke an
+  individual user's sessions via `POST /admin/users/{user_id}/revoke-sessions`; revocation checks
+  cached state with cross-worker invalidation (`cache_bus`) rather than a full session table
   ([SSO.md](SSO.md#sso-only-mode-and-break-glass)).
 - Community has no observability history, alert center, export integrations, registration, invites
   or SSO. Those are Pro.
 - No SOC 2, HIPAA or similar certificates. The audit, RBAC, encryption and capture-level features
-  help with compliance work, but we hold no attestation.
+  help with compliance work, but we hold no attestation. See [COMPLIANCE_MAPPING.md](COMPLIANCE_MAPPING.md).
 - No hosted SaaS. The Gateway is self-hosted only.
 - Bundled guardrail packs are pattern-based (regex + optional exemplar gate), not ML classifier
   models or third-party vendor SaaS packs.
 - The code is Python and AGPL-3.0. Go and Rust routers aim for lower per-request overhead, and
   some legal teams will not accept AGPL for a service they modify.
-- Hot-path SQL caching in v2.13.0 cut warm chat requests from 16 queries to 2 and raised
+- Hot-path SQL caching in `v2.13.1` cut warm chat requests from 16 queries to 2 and raised
   single-worker loopback throughput to `68.9` RPS at c=10 (`guardrails=off`, `98.2 ms` added p50;
   see [Latency](#latency)), though Python/FastAPI overhead remains higher than Go or Rust forwarders
   and the run occurred under moderate host load (`3.08–3.68` on 12 cores).

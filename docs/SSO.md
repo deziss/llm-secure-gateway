@@ -196,10 +196,18 @@ no provider enabled, password sign-in keeps working.
 - Password logins from anyone else answer `403 SSO_REQUIRED` after the password checks
   out. A wrong password still answers the usual error.
 - The sign-in page hides the password form behind **Administrator sign-in**.
-- **Existing password sessions are not revoked.** Session cookies are stateless JWTs
-  without an issue time or sign-in method, so turning on SSO-only cannot tell them apart.
-  They expire on their own (the normal or remember-me lifetime). To end them at once,
-  rotate `AUTH_SECRET` and restart: that signs everyone out (and voids reset links).
+- **Existing password sessions stop working (since 2.14.0).** Session cookies are still
+  stateless JWTs, but each one now carries an issue time and the method that signed it in,
+  so turning the toggle on revokes password and pre-2.14.0 sessions from that moment while
+  SSO and break-glass sessions survive. No migration and no restart are needed; the switch
+  is stamped into the `SSO_ONLY_ACTIVATED_AT` setting and cleared when you turn it off.
+  Turning it on and off in quick succession can also revoke SSO sessions minted in between,
+  so treat the toggle as a one-way switch. Rotating `AUTH_SECRET` remains the blunt option
+  that signs everyone out (and voids reset links).
+- **One user, on demand**: `POST /admin/users/{user_id}/revoke-sessions` (admins only)
+  rejects that user's existing session cookies from then on, whatever signed them in, and
+  shows in the audit log as `auth.sessions_revoked`. It answers
+  `{"status": "sessions_revoked", "user_id": "...", "revoked_at": <unix seconds>}`.
 
 **Locked out** (for example, the IdP is down and no break-glass password works):
 

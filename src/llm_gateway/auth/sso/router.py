@@ -17,6 +17,7 @@ import hmac
 import logging
 import os
 import re
+import time
 from typing import List, Optional
 from urllib.parse import urlencode, urlsplit
 
@@ -186,12 +187,12 @@ async def sso_callback(
     from fastapi_users.db import SQLAlchemyUserDatabase
     from ..users import (
         cookie_transport,
-        get_jwt_strategy,
-        get_remember_jwt_strategy,
+        get_sso_jwt_strategy,
+        get_sso_remember_jwt_strategy,
         remember_cookie_transport,
     )
 
-    strategy = get_remember_jwt_strategy() if st.remember else get_jwt_strategy()
+    strategy = get_sso_remember_jwt_strategy() if st.remember else get_sso_jwt_strategy()
     transport = remember_cookie_transport if st.remember else cookie_transport
     token = await strategy.write_token(user)
     login_resp = await transport.get_login_response(token)
@@ -574,7 +575,13 @@ async def put_sso_settings(
     if body.break_glass_emails is not None:
         await _write_setting(session, BREAK_GLASS_KEY, ",".join(emails))
     if body.sso_only is not None:
+        from ..users import SSO_ONLY_ACTIVATED_AT_KEY
+
         await _write_setting(session, SSO_ONLY_KEY, "true" if body.sso_only else "false")
+        if body.sso_only and not currently_on:
+            await _write_setting(session, SSO_ONLY_ACTIVATED_AT_KEY, str(int(time.time())))
+        elif not body.sso_only:
+            await _write_setting(session, SSO_ONLY_ACTIVATED_AT_KEY, "0")
     _audit(
         "settings_changed",
         "allow",

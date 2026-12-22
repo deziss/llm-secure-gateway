@@ -16,6 +16,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import quote, unquote
 
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 # so "<slug>__<tool>" always splits unambiguously at the first "__".
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,31}$")
 TOOL_SEP = "__"
+RESOURCE_URI_SCHEME = "gw+mcp://"
 # Tool names: printable ASCII without whitespace, at most 128 chars (SEP-986 style).
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_\-./]{1,128}$")
 RESERVED_SLUGS = frozenset({"admin", "oauth", "well-known", "servers", "health", "quota"})
@@ -64,6 +66,27 @@ def split_aggregated_name(name: Any) -> Optional[tuple[str, str]]:
     if not valid_slug(slug) or not tool:
         return None
     return slug, tool
+
+
+def encode_resource_uri(slug: str, uri: str) -> str:
+    """Wrap an upstream resource URI for the aggregated `/mcp` endpoint."""
+    return f"{RESOURCE_URI_SCHEME}{slug}/{quote(str(uri), safe='')}"
+
+
+def decode_resource_uri(uri: Any) -> Optional[tuple[str, str]]:
+    """Decode ``gw+mcp://<slug>/<percent-encoded-uri>`` into ``(slug, orig_uri)``."""
+    if not isinstance(uri, str) or not uri.startswith(RESOURCE_URI_SCHEME):
+        return None
+    rest = uri[len(RESOURCE_URI_SCHEME) :]
+    if "/" not in rest:
+        return None
+    slug, encoded = rest.split("/", 1)
+    if not valid_slug(slug) or not encoded:
+        return None
+    orig = unquote(encoded)
+    if not orig:
+        return None
+    return slug, orig
 
 
 def tool_definition(tool: dict) -> dict:

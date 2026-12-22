@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to 2.14.0: SSO Session Revocation, MCP Aggregation, Verified Presets & Extension Hooks
+
+No new database migration required. Pull/rebuild `gateway` and `frontend` and restart both; gateway, frontend and `llm-gpu-agent` move to 2.14.0.
+
+- **SSO-only cutover**: turning on `sso_only` now automatically invalidates pre-existing password/legacy cookies for non-break-glass users while keeping SSO cookies active.
+- **Per-user session revocation**: admins can call `POST /admin/users/{user_id}/revoke-sessions` to invalidate all active tokens for a user.
+- **MCP `/mcp`**: now aggregates `prompts/*` and `resources/*` across active servers; `/mcp/<slug>` continues to serve unmodified names and URIs.
+
 ## Upgrading to 2.13.1: Security Hardening, SQL Caching, MCP M6 & Verified Presets
 
 No new database migration required beyond `034`/`035` from `2.13.0`. Pull/rebuild `gateway` and `frontend` and restart both; gateway, frontend and `llm-gpu-agent` move to 2.13.1.

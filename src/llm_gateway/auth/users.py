@@ -1,17 +1,28 @@
+import json
+import logging
+import time
 import uuid
 from typing import Optional
+import jwt
 from fastapi import Depends, Request
-from fastapi_users import FastAPIUsers
+from fastapi_users import FastAPIUsers, exceptions
 from fastapi_users.authentication import (
     AuthenticationBackend,
     BearerTransport,
     CookieTransport,
     JWTStrategy,
 )
+from fastapi_users.jwt import decode_jwt, generate_jwt
 from .. import config
 from .models import User
 from .manager import get_user_manager
 from .manager import SECRET
+
+logger = logging.getLogger(__name__)
+
+# SystemSetting keys for selective session revocation (zero Alembic migration)
+SSO_ONLY_ACTIVATED_AT_KEY = "SSO_ONLY_ACTIVATED_AT"
+USER_SESSION_REVOKED_AT_KEY = "USER_SESSION_REVOKED_AT_JSON"
 
 # Transports
 bearer_transport = BearerTransport(tokenUrl="auth/jwt/login")
@@ -19,6 +30,123 @@ bearer_transport = BearerTransport(tokenUrl="auth/jwt/login")
 
 SESSION_SECONDS = 3600
 REMEMBER_SECONDS = config.REMEMBER_ME_DAYS * 24 * 3600
+
+
+def _parse_int(raw, default: int = 0) -> int:
+    if isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+async def _is_token_revoked(data: dict, user: User, user_manager) -> bool:
+    """Return True if the JWT is revoked by SSO-only activation or per-user revocation."""
+    session = getattr(getattr(user_manager, "user_db", None), "session", None)
+    if session is None:
+        return False
+
+    from ..services.config_service import get_config_service
+    from .sso.provisioning import BREAK_GLASS_KEY, emergency_password_login
+
+    cfg = get_config_service()
+    iat = _parse_int(data.get("iat"), 0)
+    auth_method = data.get("auth_method")
+
+    # 1. Selective password-session revocation when SSO-only mode is activated.
+    activated_raw = await cfg.get_setting(session, SSO_ONLY_ACTIVATED_AT_KEY, "0")
+    activated_at = _parse_int(activated_raw, 0)
+    if activated_at > 0 and auth_method != "sso" and iat < activated_at:
+        if not emergency_password_login():
+            raw_bg = await cfg.get_setting(session, BREAK_GLASS_KEY, "")
+            bg_emails = [
+                e.strip().lower()
+                for e in raw_bg.replace(";", ",").split(",")
+                if e.strip()
+            ]
+            if bg_emails:
+                is_exempt = (user.email or "").strip().lower() in bg_emails
+            else:
+                is_exempt = bool(user.is_superuser)
+            if not is_exempt:
+                return True
+
+    # 2. Per-user session revocation (applies to all tokens: password, sso, break-glass).
+    raw_map = await cfg.get_setting(session, USER_SESSION_REVOKED_AT_KEY, "{}")
+    if raw_map:
+        try:
+            revoked_map = json.loads(raw_map)
+        except (TypeError, ValueError):
+            logger.warning("Corrupt JSON in SystemSetting %s; ignoring", USER_SESSION_REVOKED_AT_KEY)
+            revoked_map = {}
+        if isinstance(revoked_map, dict):
+            revoked_at = _parse_int(revoked_map.get(str(user.id)), 0)
+            if revoked_at > 0 and iat < revoked_at:
+                return True
+
+    return False
+
+
+class GatewayJWTStrategy(JWTStrategy):
+    """JWTStrategy that embeds ``iat`` and ``auth_method`` and checks revocation state."""
+
+    def __init__(
+        self,
+        secret,
+        lifetime_seconds: Optional[int],
+        token_audience: list[str] = ["fastapi-users:auth"],
+        algorithm: str = "HS256",
+        public_key=None,
+        auth_method: str = "password",
+    ):
+        super().__init__(
+            secret=secret,
+            lifetime_seconds=lifetime_seconds,
+            token_audience=token_audience,
+            algorithm=algorithm,
+            public_key=public_key,
+        )
+        self.auth_method = auth_method
+
+    async def write_token(self, user: User) -> str:
+        data = {
+            "sub": str(user.id),
+            "aud": self.token_audience,
+            "iat": int(time.time()),
+            "auth_method": self.auth_method,
+        }
+        return generate_jwt(
+            data, self.encode_key, self.lifetime_seconds, algorithm=self.algorithm
+        )
+
+    async def read_token(self, token: Optional[str], user_manager) -> Optional[User]:
+        if token is None:
+            return None
+
+        try:
+            data = decode_jwt(
+                token, self.decode_key, self.token_audience, algorithms=[self.algorithm]
+            )
+            user_id = data.get("sub")
+            if user_id is None:
+                return None
+        except jwt.PyJWTError:
+            return None
+
+        try:
+            parsed_id = user_manager.parse_id(user_id)
+            user = await user_manager.get(parsed_id)
+        except (exceptions.UserNotExists, exceptions.InvalidID):
+            return None
+
+        if user is None:
+            return None
+
+        if await _is_token_revoked(data, user, user_manager):
+            return None
+
+        return user
 
 
 def build_cookie_transport(max_age: int = SESSION_SECONDS) -> CookieTransport:
@@ -37,12 +165,20 @@ cookie_transport = build_cookie_transport()
 remember_cookie_transport = build_cookie_transport(REMEMBER_SECONDS)
 
 # Strategy
-def get_jwt_strategy() -> JWTStrategy:
-    return JWTStrategy(secret=SECRET, lifetime_seconds=SESSION_SECONDS)
+def get_jwt_strategy() -> GatewayJWTStrategy:
+    return GatewayJWTStrategy(secret=SECRET, lifetime_seconds=SESSION_SECONDS, auth_method="password")
 
 
-def get_remember_jwt_strategy() -> JWTStrategy:
-    return JWTStrategy(secret=SECRET, lifetime_seconds=REMEMBER_SECONDS)
+def get_remember_jwt_strategy() -> GatewayJWTStrategy:
+    return GatewayJWTStrategy(secret=SECRET, lifetime_seconds=REMEMBER_SECONDS, auth_method="password")
+
+
+def get_sso_jwt_strategy() -> GatewayJWTStrategy:
+    return GatewayJWTStrategy(secret=SECRET, lifetime_seconds=SESSION_SECONDS, auth_method="sso")
+
+
+def get_sso_remember_jwt_strategy() -> GatewayJWTStrategy:
+    return GatewayJWTStrategy(secret=SECRET, lifetime_seconds=REMEMBER_SECONDS, auth_method="sso")
 
 # Backends
 auth_backend_bearer = AuthenticationBackend(

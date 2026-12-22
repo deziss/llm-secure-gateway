@@ -415,12 +415,12 @@ async def saml_acs(
     from ..manager import UserManager
     from ..users import (
         cookie_transport,
-        get_jwt_strategy,
-        get_remember_jwt_strategy,
+        get_sso_jwt_strategy,
+        get_sso_remember_jwt_strategy,
         remember_cookie_transport,
     )
 
-    strategy = get_remember_jwt_strategy() if st.remember else get_jwt_strategy()
+    strategy = get_sso_remember_jwt_strategy() if st.remember else get_sso_jwt_strategy()
     transport = remember_cookie_transport if st.remember else cookie_transport
     token = await strategy.write_token(user)
     login_resp = await transport.get_login_response(token)

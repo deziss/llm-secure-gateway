@@ -64,3 +64,22 @@ jobs:
             -e LICENCIA_COMMUNITY_UNLIMITED="false" \
             llm-gateway:mcp-ci \
             python -m pytest tests/test_mcp*.py -q -p no:cacheprovider
+
+  inspector:
+    name: MCP Inspector CLI Check (Optional)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check @modelcontextprotocol/inspector CLI
+        run: |
+          npx -y @modelcontextprotocol/inspector --cli --help

@@ -1,3 +1,27 @@
+## [2.14.0] - 2026-12-22
+
+Release Notes: Selective **password-session revocation on SSO-only** (+ `POST /admin/users/{id}/revoke-sessions`, zero migration), **MCP `/mcp` aggregation** of `prompts/*` and `resources/*` (+ optional `@modelcontextprotocol/inspector` CI job), **103/117** provider presets verified (`3` deprecated, `11` unverified), zero-dep **external ML guardrail sidecar adapter** (`guardrail_external.py`) and **KV-events tracker** (`routing/kv_events.py`), plus `docs/COMPLIANCE_MAPPING.md` and synced `docs/GATEWAY_COMPARISON.md`. Gateway, frontend and `llm-gpu-agent` are 2.14.0; no new migration.
+
+### ✨ Added
+
+- **Selective password-session revocation (`auth/users.py`, `auth/sso/{router,saml_router}.py`, `routers/users.py`)**:
+  - `GatewayJWTStrategy` embeds `iat` and `auth_method` (`"password"` | `"sso"`). Enabling `sso_only` records `SSO_ONLY_ACTIVATED_AT` and rejects prior password/legacy cookies for non-break-glass users while keeping SSO cookies active.
+  - Added admin `POST /admin/users/{user_id}/revoke-sessions` (`USER_SESSION_REVOKED_AT_JSON` with Postgres `with_for_update()` and `cache_bus` invalidation).
+- **MCP `/mcp` `prompts/*` & `resources/*` aggregation (`mcp/registry.py`, `mcp/proxy.py`, `.github/workflows/mcp-conformance.yml`)**:
+  - Aggregated `prompts/list` & `prompts/get` as `<slug>__<prompt>` and `resources/list`, `resources/templates/list` & `resources/read` using reversible `gw+mcp://<slug>/<encoded-uri>` (leaving `/mcp/<slug>` untouched).
+  - Added optional `workflow_dispatch` `@modelcontextprotocol/inspector` CLI job.
+- **Provider catalog (`providers/catalog.py`, `docs/PROVIDERS.md`)**:
+  - Added `deprecated: bool = False` to `ProviderSpec`; promoted 4 more presets (`103/117` verified), marked 3 deprecated (`kluster`, `glhf`, `openpipe`), left 11 unverified.
+- **Extension hooks (`services/guardrail_external.py`, `routing/kv_events.py`)**:
+  - Added SSRF-guarded async external ML guardrail sidecar adapter (`GUARDRAIL_EXTERNAL_URL`, fail-open/closed, 32 KB cap).
+  - Added thread-safe bounded-LRU `KvEventStore` for serving-layer KV-cache block events.
+- **Docs (`docs/COMPLIANCE_MAPPING.md`, `docs/GATEWAY_COMPARISON.md`, `docs/MCP.md`, `docs/SSO.md`, `docs/API_REFERENCE.md`, `README.md`)**:
+  - Added SOC 2 / HIPAA / ISO 27001 control mapping (no external attestation claimed) and synced stale comparison bullets.
+  - Synced `docs/MCP.md` with what actually shipped (client-facing SSE streaming and `subscriptions/listen`,
+    aggregated `prompts/*` / `resources/*` on `/mcp`, the inspector job's real status), documented per-user
+    session revocation in `docs/SSO.md` and `docs/API_REFERENCE.md`, and added the `COMPLIANCE_MAPPING.md`
+    row to the README documentation directory.
+
 ## [2.13.1] - 2026-12-22
 
 Release Notes: Post-2.13.0 security hardening, **−87.5% warm chat SQL queries** (`16 → 2` via `cache_bus`-backed TTL caches, **1.8×–2.65×** higher single-worker throughput), **MCP M6** (client-facing SSE streaming, `subscriptions/listen`, CI conformance workflow), and **99/117** provider presets verified against official vendor docs (8 URL/path/port fixes). Gateway, frontend and `llm-gpu-agent` are 2.13.1; no new migration.

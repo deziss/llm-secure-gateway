@@ -459,6 +459,7 @@ The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUI
 | [docs/SPEND_BASIS.md](docs/SPEND_BASIS.md) | Spend authority: in-flight reservations that stop a budget being raced past, estimation basis, `X-Gateway-Spend-Basis` |
 | [docs/GUARDRAIL_CONFORMANCE.md](docs/GUARDRAIL_CONFORMANCE.md) | Which proxied paths run guardrails (all of them), and the executable conformance suite behind that claim |
 | [docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md) | Supply chain: SLSA provenance + CycloneDX SBOM attestations on published images, how to verify them |
+| [docs/COMPLIANCE_MAPPING.md](docs/COMPLIANCE_MAPPING.md) | Which control (SOC 2, HIPAA, ISO 27001) each shipped capability answers, and explicitly no attestation |
 | [TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md) | Configuration guide for Arize Phoenix, OpenTelemetry, and Prometheus |
 | [docs/MCP.md](docs/MCP.md) | MCP gateway (beta): registering MCP servers, tool permissions and pinning, OAuth for MCP clients, client setup |
 | [docs/SSO.md](docs/SSO.md) | OIDC single sign-on (Pro): Keycloak, Entra ID, Okta, Google, Authentik; role mapping, SSO-only and break-glass |

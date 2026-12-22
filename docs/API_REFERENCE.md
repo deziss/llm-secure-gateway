@@ -506,6 +506,15 @@ Update user fields (role, is_active, etc.). Admin only.
 ### `POST /admin/users/{user_id}/reset-password`
 Reset user password. Admin only.
 
+### `POST /admin/users/{user_id}/revoke-sessions` (2.14.0)
+Reject every session cookie the user already holds, whatever signed it in. Admin only.
+No password rotation and no restart. `400` on a malformed UUID, `404` on an unknown user.
+
+**Response**
+```json
+{ "status": "sessions_revoked", "user_id": "0b6e...", "revoked_at": 1766375000 }
+```
+
 ### `DELETE /admin/users/{user_id}`
 Delete a user account. Admin only.
 
