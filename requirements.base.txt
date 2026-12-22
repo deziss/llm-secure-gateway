@@ -203,7 +203,7 @@ python-multipart==0.0.34
     # via
     #   llm-gateway (pyproject.toml)
     #   fastapi-users
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via uvicorn
 redis==8.2.0
     # via llm-gateway (pyproject.toml)
