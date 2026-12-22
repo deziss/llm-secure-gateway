@@ -1,3 +1,32 @@
+## [2.13.0] - 2026-12-22
+
+Release Notes: 3-tier **Context Management overrides** (global → project → key) with project attribution in context history, **Adaptive GPU-aware request throttling & forecasting** (Gradient2 / Little's Law, fair priority queue, Holt DES + seasonal `gpu_metrics_1h` baselines, permission-safe server/model fallback), **MCP transport parity** (sandboxed `stdio` + legacy HTTP+`sse` upstream bridges + UI), **Enterprise SSO** (pure-Python **SAML 2.0 SP** + **SCIM 2.0** provisioning + admin UI), **117 provider presets** (up from 38), **10 opt-in bundled guardrail packs** wired into all proxy paths + Settings UI, and a reproducible v2.12+ latency benchmark script. Gateway, frontend and `llm-gpu-agent` are 2.13.0; needs migrations `034_context_project_key_config` and `035_throttle_policy` ([UPGRADE.md](UPGRADE.md)).
+
+### ✨ Added
+
+- **3-tier Context Management overrides (`034_context_project_key_config`)**:
+  - Added per-project and per-API-key context management overrides resolving `global` → `project` → `key` across `context/{store,settings,manager}.py` and `/admin/context/*`.
+  - Surfaces project name/ID in context history and adds override dialogs in Projects, API keys, and Observe › Context.
+- **Adaptive throttling, GPU forecasting & fallback (`035_throttle_policy`)**:
+  - Added `Owner.throttle_config`, `GpuForecaster` (`services/gpu_forecaster.py`: Holt DES + `gpu_metrics_1h` seasonal baselines), `Gradient2Limiter`, `FairAdmissionQueue`, and `ThrottleController` (`services/throttle_service.py`).
+  - Added `/admin/throttle/{status,forecasts,settings,projects/{owner_id}/config}` with RBAC, audit logging, and `cache_bus` invalidation.
+  - Wired fail-open `admit_or_fallback` into `routers/proxy.py` and `routers/v2_proxy.py` (supports alternate healthy server spillover and cross-model fallback chains; `THROTTLE_MODE` defaults to `observe` in `docker-compose.prod.yml` and `.env.example`).
+  - Added live status panel, global settings form, and per-project throttling dialog (`frontend/src/features/throttle/`).
+- **MCP parity (`stdio` + legacy HTTP+`sse` + UI)**:
+  - Added sandboxed `McpStdioTransport` (`src/llm_gateway/mcp/stdio.py`, off by default behind `MCP_ALLOW_STDIO_UPSTREAMS=true` + required `MCP_STDIO_ALLOWED_COMMANDS`, minimal sanitized env, encrypted `stdio_env`).
+  - Added legacy HTTP+SSE `McpSseTransport` (`src/llm_gateway/mcp/sse_client.py`) with `PinnedTransport` SSRF protection, strict same-origin `endpoint` validation, and single 401 OAuth token-refresh retry.
+  - Verified existing upstream OAuth (`client_credentials`, `oauth_user`, RFC 8693 `token_exchange`) end-to-end; added transport selector, `stdio_*` fields, and `HTTP`/`SSE`/`stdio` badges to `/mcp-servers`.
+- **Enterprise SSO: SAML 2.0 SP & SCIM 2.0 (`auth/sso/saml.py`, `scim.py`, `saml_router.py`)**:
+  - Pure-Python SAML 2.0 SP (metadata, HTTP-Redirect `AuthnRequest`, XXE/billion-laughs-safe XML parsing, Exclusive/Inclusive C14N, `cryptography` XMLDSig verification, XSW guards; no `xmlsec` binary and zero new dependencies).
+  - RFC 7643/7644 SCIM 2.0 provisioning under `/scim/v2` (`ServiceProviderConfig`, `Schemas`, `ResourceTypes`, `Users` CRUD, safe `filter`, `PatchOp`, deactivate-on-`DELETE`) with constant-time SHA-256 hashed bearer tokens shown once on creation.
+  - Persisted in `SystemSetting` (zero extra migrations); added `SamlProvidersPanel` and `ScimTokensPanel` under **Settings › Single sign-on**.
+- **Provider catalog (38 → 117 presets) & 10 bundled guardrail packs**:
+  - Expanded `src/llm_gateway/providers/catalog.py` to **117 unique presets** across 7 groups (preserving all 38 original specs, excluding retired providers, marking unverified entries `verified=False`).
+  - Added 10 zero-dependency opt-in guardrail packs (`src/llm_gateway/services/guardrail_packs.py`, `GUARDRAIL_PACKS`, default `""`), wired into all 4 `PRE_CALL` sites and both `POST_CALL` output paths, exposed via `GET /admin/settings/guardrail-packs`, and toggleable under **Settings › Compliance**.
+- **Benchmark & docs refresh (`scripts/benchmark_gateway.py`, `docs/`)**:
+  - Added zero-extra-deps 3-process loopback benchmark script measuring direct mock vLLM vs full gateway overhead.
+  - Updated `docs/GATEWAY_COMPARISON.md`, `docs/MCP.md`, `docs/SSO.md`, `docs/PROVIDERS.md`, and `docs/GUARDRAIL_CONFORMANCE.md` to eliminate stale `2.2.8`, `v0.19.0`, `38 presets`, and MCP/SSO drift.
+
 ## [2.12.0] - 2026-12-21
 
 Release Notes: Public **Docs & guides** hub at `/guides` (Quickstart, API reference, Virtual models & routing, Guidelines, Support & contact), sidebar `Resources` group, topbar `Docs` and `Help` icon links, quick links in Settings, and admin-editable contact & support details exposed via `UIContext`. Gateway, frontend and `llm-gpu-agent` are 2.12.0; no migration.

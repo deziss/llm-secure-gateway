@@ -11,6 +11,31 @@ logger = logging.getLogger(__name__)
 
 VALID_MODES = ("off", "observe", "clear_tools", "compact", "hybrid")
 
+OVERRIDE_KEYS = (
+    "mode",
+    "isolate_agents",
+    "blob_min_bytes",
+    "keep_recent_tool_pairs",
+    "keep_recent_turns",
+    "bg_summary_pct",
+    "compact_trigger_pct",
+    "target_pct",
+    "summary_model",
+    "embedding_model",
+    "tokenize_enabled",
+)
+
+_BOOL_KEYS = frozenset({"isolate_agents", "tokenize_enabled"})
+_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "blob_min_bytes": (256, 1024 * 1024),
+    "keep_recent_tool_pairs": (1, 64),
+    "keep_recent_turns": (2, 128),
+    "bg_summary_pct": (20, 95),
+    "compact_trigger_pct": (30, 95),
+    "target_pct": (10, 90),
+}
+_STR_KEYS = frozenset({"summary_model", "embedding_model"})
+
 
 def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
     if val is None or val == "":
@@ -75,14 +100,121 @@ def default_config() -> ContextConfig:
     )
 
 
-async def load_context_config(
-    config_service: Any = None,
-    session: Any = None,
-    *,
-    owner_id: Optional[str] = None,
-    client_id: Optional[str] = None,
-) -> ContextConfig:
-    """Load effective ContextConfig from SystemSetting -> env fallback -> PolicyProfile override."""
+def context_config_to_dict(cfg: ContextConfig) -> dict[str, Any]:
+    """Serialize overridable ContextConfig fields to a plain dict."""
+    return {key: getattr(cfg, key) for key in OVERRIDE_KEYS}
+
+
+def validate_context_override(payload: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Validate and normalize a per-project or per-key context_config override.
+
+    Returns ``None`` when ``payload`` is ``None`` or empty after dropping ``None``/``""``
+    entries (which clear an override back to inherit). Raises ``ValueError`` for invalid
+    types, unknown keys, or out-of-range values.
+    """
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise ValueError("context_config must be a JSON object")
+
+    unknown = sorted(set(payload.keys()) - set(OVERRIDE_KEYS))
+    if unknown:
+        raise ValueError(f"Unknown context_config keys: {', '.join(unknown)}")
+
+    cleaned: dict[str, Any] = {}
+    for key, val in payload.items():
+        if val is None or (isinstance(val, str) and val.strip() == ""):
+            continue
+        if key == "mode":
+            if not isinstance(val, str):
+                raise ValueError("mode must be a string")
+            m = val.strip().lower()
+            if m not in VALID_MODES:
+                raise ValueError(f"Invalid mode {val!r}; expected one of {VALID_MODES}")
+            cleaned[key] = m
+        elif key in _BOOL_KEYS:
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be a boolean")
+            cleaned[key] = val
+        elif key in _INT_BOUNDS:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{key} must be an integer")
+            lo, hi = _INT_BOUNDS[key]
+            if val < lo or val > hi:
+                raise ValueError(f"{key} must be between {lo} and {hi}")
+            cleaned[key] = val
+        elif key in _STR_KEYS:
+            if not isinstance(val, str):
+                raise ValueError(f"{key} must be a string")
+            s = val.strip()
+            if len(s) > 256:
+                raise ValueError(f"{key} must be at most 256 characters")
+            cleaned[key] = s
+
+    return cleaned or None
+
+
+def _order_thresholds(cfg: ContextConfig) -> None:
+    """Keep bg_summary_pct, compact_trigger_pct, and target_pct ordered sanely."""
+    cfg.bg_summary_pct = min(cfg.bg_summary_pct, cfg.compact_trigger_pct)
+    cfg.target_pct = min(
+        cfg.target_pct,
+        cfg.compact_trigger_pct - 5 if cfg.compact_trigger_pct > 15 else cfg.target_pct,
+    )
+
+
+def _apply_override(cfg: ContextConfig, data: Optional[dict[str, Any]]) -> list[str]:
+    """Apply validated/sanitized override fields from ``data`` onto ``cfg``."""
+    if not isinstance(data, dict) or not data:
+        return []
+    applied: list[str] = []
+    for key in OVERRIDE_KEYS:
+        if key not in data:
+            continue
+        val = data[key]
+        if val is None or (isinstance(val, str) and val.strip() == ""):
+            continue
+        if key == "mode":
+            if isinstance(val, str) and val.strip().lower() in VALID_MODES:
+                cfg.mode = val.strip().lower()
+                applied.append(key)
+        elif key in _BOOL_KEYS:
+            if isinstance(val, bool):
+                setattr(cfg, key, val)
+                applied.append(key)
+            elif isinstance(val, str) and val.strip().lower() in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+                setattr(cfg, key, _bool(val, getattr(cfg, key)))
+                applied.append(key)
+        elif key in _INT_BOUNDS:
+            if isinstance(val, bool):
+                continue
+            lo, hi = _INT_BOUNDS[key]
+            try:
+                n = int(val)
+            except (TypeError, ValueError):
+                continue
+            setattr(cfg, key, max(lo, min(hi, n)))
+            applied.append(key)
+        elif key in _STR_KEYS:
+            if isinstance(val, str):
+                s = val.strip()[:256]
+                if s:
+                    setattr(cfg, key, s)
+                    applied.append(key)
+    return applied
+
+
+def _clean_stored_override(raw: Any) -> dict[str, Any]:
+    """Extract a clean override dict from persisted JSON, failing open on bad entries."""
+    if not isinstance(raw, dict):
+        return {}
+    tmp = default_config()
+    applied = _apply_override(tmp, raw)
+    return {key: getattr(tmp, key) for key in applied}
+
+
+async def _load_global_config(config_service: Any = None, session: Any = None) -> ContextConfig:
+    """Load global ContextConfig from env defaults overlaid with SystemSetting rows."""
     cfg = default_config()
     if config_service is not None and session is not None:
         try:
@@ -122,26 +254,167 @@ async def load_context_config(
                 cfg.isolate_agents = _bool(raw_iso, cfg.isolate_agents)
         except Exception as exc:
             logger.debug("context settings read skipped: %s", exc)
+    return cfg
 
-    # Optional per-owner / per-client override stored inside PolicyProfile.client_profiles.
-    if owner_id and owner_id != "anonymous" and session is not None:
-        try:
-            from ..models import PolicyProfile
-            profile = await session.get(PolicyProfile, owner_id)
-            if profile is not None and isinstance(profile.client_profiles, dict):
-                cp = profile.client_profiles
-                if client_id and isinstance(cp.get(client_id), dict):
-                    ov = cp[client_id].get("context_memory_mode")
-                    if isinstance(ov, str) and ov.strip().lower() in VALID_MODES:
-                        cfg.mode = ov.strip().lower()
-                elif isinstance(cp.get("_context_memory_mode"), str):
-                    ov = cp["_context_memory_mode"].strip().lower()
-                    if ov in VALID_MODES:
-                        cfg.mode = ov
-        except Exception as exc:
-            logger.debug("context policy override skipped: %s", exc)
 
-    # Keep thresholds ordered sanely.
-    cfg.bg_summary_pct = min(cfg.bg_summary_pct, cfg.compact_trigger_pct)
-    cfg.target_pct = min(cfg.target_pct, cfg.compact_trigger_pct - 5 if cfg.compact_trigger_pct > 15 else cfg.target_pct)
+async def _fetch_project_override(session: Any, owner_id: Optional[str]) -> dict[str, Any]:
+    """Read Owner.context_config if present; fail open on older schemas or mocks."""
+    if not owner_id or owner_id == "anonymous" or session is None:
+        return {}
+    try:
+        from ..models import Owner
+
+        owner = await session.get(Owner, owner_id)
+        if owner is None:
+            return {}
+        return _clean_stored_override(getattr(owner, "context_config", None))
+    except Exception as exc:
+        logger.debug("context owner override skipped: %s", exc)
+        return {}
+
+
+async def _fetch_key_override(
+    session: Any,
+    *,
+    key_hash: Optional[str] = None,
+    key_prefix: Optional[str] = None,
+    owner_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Read APIKey.context_config by key_hash or key_prefix; fail open on older schemas or mocks."""
+    if session is None or (not key_hash and not key_prefix):
+        return {}
+    try:
+        from ..models import APIKey
+
+        api_key = None
+        if key_hash:
+            api_key = await session.get(APIKey, key_hash)
+        if api_key is None and key_prefix:
+            from sqlalchemy import select
+
+            stmt = select(APIKey).where(APIKey.prefix == key_prefix)
+            if owner_id and owner_id != "anonymous":
+                stmt = stmt.where(APIKey.owner_id == owner_id)
+            res = await session.execute(stmt)
+            api_key = res.scalars().first()
+        if api_key is None:
+            return {}
+        return _clean_stored_override(getattr(api_key, "context_config", None))
+    except Exception as exc:
+        logger.debug("context api key override skipped: %s", exc)
+        return {}
+
+
+async def _fetch_legacy_policy_mode(
+    session: Any,
+    *,
+    owner_id: Optional[str] = None,
+    client_id: Optional[str] = None,
+) -> Optional[str]:
+    """Read legacy PolicyProfile.client_profiles context memory mode override."""
+    if not owner_id or owner_id == "anonymous" or session is None:
+        return None
+    try:
+        from ..models import PolicyProfile
+
+        profile = await session.get(PolicyProfile, owner_id)
+        if profile is not None and isinstance(profile.client_profiles, dict):
+            cp = profile.client_profiles
+            if client_id and isinstance(cp.get(client_id), dict):
+                ov = cp[client_id].get("context_memory_mode")
+                if isinstance(ov, str) and ov.strip().lower() in VALID_MODES:
+                    return ov.strip().lower()
+            elif isinstance(cp.get("_context_memory_mode"), str):
+                ov = cp["_context_memory_mode"].strip().lower()
+                if ov in VALID_MODES:
+                    return ov
+    except Exception as exc:
+        logger.debug("context policy override skipped: %s", exc)
+    return None
+
+
+async def _resolve_context_layers(
+    config_service: Any = None,
+    session: Any = None,
+    *,
+    owner_id: Optional[str] = None,
+    key_hash: Optional[str] = None,
+    key_prefix: Optional[str] = None,
+    client_id: Optional[str] = None,
+) -> tuple[ContextConfig, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str]]:
+    """Resolve global -> legacy policy -> project -> key context config layers."""
+    global_cfg = await _load_global_config(config_service, session)
+    global_ordered = ContextConfig(**global_cfg.__dict__)
+    _order_thresholds(global_ordered)
+    global_dict = context_config_to_dict(global_ordered)
+
+    cfg = ContextConfig(**global_cfg.__dict__)
+    sources: dict[str, str] = {key: "global" for key in OVERRIDE_KEYS}
+
+    project_override = await _fetch_project_override(session, owner_id)
+    if "mode" not in project_override:
+        legacy_mode = await _fetch_legacy_policy_mode(session, owner_id=owner_id, client_id=client_id)
+        if legacy_mode is not None:
+            cfg.mode = legacy_mode
+            sources["mode"] = "legacy_policy"
+
+    for key in _apply_override(cfg, project_override):
+        sources[key] = "project"
+
+    key_override = await _fetch_key_override(
+        session,
+        key_hash=key_hash,
+        key_prefix=key_prefix,
+        owner_id=owner_id,
+    )
+    for key in _apply_override(cfg, key_override):
+        sources[key] = "key"
+
+    _order_thresholds(cfg)
+    return cfg, global_dict, project_override, key_override, sources
+
+
+async def resolve_effective_context_config(
+    config_service: Any = None,
+    session: Any = None,
+    *,
+    owner_id: Optional[str] = None,
+    key_hash: Optional[str] = None,
+    key_prefix: Optional[str] = None,
+    client_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return full 3-tier resolution breakdown: global, project, key, effective, and sources."""
+    cfg, global_dict, project_override, key_override, sources = await _resolve_context_layers(
+        config_service,
+        session,
+        owner_id=owner_id,
+        key_hash=key_hash,
+        key_prefix=key_prefix,
+        client_id=client_id,
+    )
+    return {
+        "global": global_dict,
+        "project": project_override,
+        "key": key_override,
+        "effective": context_config_to_dict(cfg),
+        "sources": sources,
+    }
+
+
+async def load_context_config(
+    config_service: Any = None,
+    session: Any = None,
+    *,
+    owner_id: Optional[str] = None,
+    client_id: Optional[str] = None,
+    key_hash: Optional[str] = None,
+) -> ContextConfig:
+    """Load effective ContextConfig from SystemSetting -> env fallback -> project/key overrides."""
+    cfg, _, _, _, _ = await _resolve_context_layers(
+        config_service,
+        session,
+        owner_id=owner_id,
+        key_hash=key_hash,
+        client_id=client_id,
+    )
     return cfg

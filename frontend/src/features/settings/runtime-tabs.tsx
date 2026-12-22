@@ -12,6 +12,7 @@ import { api } from "@/lib/api";
 import { useApiMutation } from "@/lib/mutation";
 import { ClientProfilesPanel } from "./client-profiles-panel";
 import { SettingSwitch, type SettingValues, useSaveSetting } from "./controls";
+import { GuardrailPacksPanel } from "./guardrail-packs-panel";
 import { clampExpiryDays, validateWebhookUrl } from "./logic";
 import { MediaBridgesPanel } from "./media-bridges-panel";
 import { Divider } from "./parts";
@@ -481,6 +482,8 @@ export function ComplianceTab({ ctx, values }: { ctx: UIContext; values: Setting
           </Link>
         </Panel>
       )}
+
+      <GuardrailPacksPanel values={values} />
     </div>
   );
 }

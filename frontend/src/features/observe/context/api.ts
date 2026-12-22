@@ -13,6 +13,64 @@ export interface ContextConfig {
   summary_model: string;
   embedding_model: string;
   tokenize_enabled: boolean;
+  isolate_agents?: boolean;
+}
+
+export type ContextOverrideKey =
+  | "mode"
+  | "isolate_agents"
+  | "blob_min_bytes"
+  | "keep_recent_tool_pairs"
+  | "keep_recent_turns"
+  | "bg_summary_pct"
+  | "compact_trigger_pct"
+  | "target_pct"
+  | "summary_model"
+  | "embedding_model"
+  | "tokenize_enabled";
+
+export type ContextOverrideConfig = Partial<
+  Record<ContextOverrideKey, string | number | boolean | null>
+>;
+
+export type ContextConfigSource = "global" | "project" | "key" | "legacy_policy";
+
+export type ContextEffectiveConfig = ContextConfig & {
+  mode: ContextMode;
+  isolate_agents: boolean;
+};
+
+export interface ContextEffectiveResponse {
+  global: ContextEffectiveConfig;
+  project: ContextOverrideConfig;
+  key: ContextOverrideConfig;
+  effective: ContextEffectiveConfig;
+  sources: Partial<Record<ContextOverrideKey, ContextConfigSource>>;
+  owner_id: string;
+  project_name?: string | null;
+  prefix?: string | null;
+}
+
+export interface ContextProjectOverrideItem {
+  owner_id: string;
+  project_name?: string | null;
+  owner_type?: string | null;
+  config: ContextOverrideConfig;
+  updated_at?: string | null;
+}
+
+export interface ContextKeyOverrideItem {
+  prefix: string;
+  owner_id: string;
+  project_name?: string | null;
+  is_active?: boolean;
+  config: ContextOverrideConfig;
+  updated_at?: string | null;
+}
+
+export interface ContextOverridesResponse {
+  projects: ContextProjectOverrideItem[];
+  keys: ContextKeyOverrideItem[];
 }
 
 export interface ContextMetrics {
@@ -34,6 +92,9 @@ export interface ContextMetricsResponse {
 
 export interface ContextSessionRow {
   owner_id: string;
+  project_name?: string | null;
+  owner_type?: string | null;
+  api_key_prefix?: string | null;
   session_id: string;
   model: string;
   max_context_tokens: number | null;
@@ -141,3 +202,38 @@ export function deleteContextSession(sessionId: string, ownerId: string) {
     { method: "DELETE" },
   );
 }
+
+export const projectContextConfigQuery = (ownerId: string) =>
+  queryOptions({
+    queryKey: ["context", "project-config", ownerId],
+    queryFn: () =>
+      api<ContextEffectiveResponse>(
+        `/admin/context/projects/${encodeURIComponent(ownerId)}/config`,
+      ),
+  });
+
+export function updateProjectContextConfig(ownerId: string, config: ContextOverrideConfig | null) {
+  return api<ContextEffectiveResponse>(
+    `/admin/context/projects/${encodeURIComponent(ownerId)}/config`,
+    { method: "PUT", body: { config } },
+  );
+}
+
+export const keyContextConfigQuery = (prefix: string) =>
+  queryOptions({
+    queryKey: ["context", "key-config", prefix],
+    queryFn: () =>
+      api<ContextEffectiveResponse>(`/admin/context/keys/${encodeURIComponent(prefix)}/config`),
+  });
+
+export function updateKeyContextConfig(prefix: string, config: ContextOverrideConfig | null) {
+  return api<ContextEffectiveResponse>(`/admin/context/keys/${encodeURIComponent(prefix)}/config`, {
+    method: "PUT",
+    body: { config },
+  });
+}
+
+export const contextOverridesQuery = queryOptions({
+  queryKey: ["context", "overrides"],
+  queryFn: () => api<ContextOverridesResponse>("/admin/context/overrides"),
+});

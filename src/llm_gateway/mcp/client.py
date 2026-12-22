@@ -24,7 +24,9 @@ from typing import Any, Callable, Optional
 import httpx
 
 from . import protocol as p
+from .sse_client import McpSseTransport, SseUpstreamError
 from .ssrf import PinnedTransport, SSRFError, effective_allow_private, read_capped, validate_url
+from .stdio import McpStdioTransport, StdioUpstreamError
 from .upstream_auth import (
     AUTH_MODES_OAUTH,
     PER_USER_MODES,
@@ -147,6 +149,12 @@ class McpUpstreamClient:
         self._locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._init_results: dict[int, dict] = {}
         self._ids = itertools.count(1)
+        self._stdio = McpStdioTransport()
+        self._sse = McpSseTransport(transport_factory=transport_factory)
+
+    @staticmethod
+    def _transport_of(server) -> str:
+        return (getattr(server, "transport", None) or "streamable-http").strip().lower()
 
     # ------------------------------------------------------------------ pool
     def _key(self, server) -> tuple:
@@ -186,6 +194,8 @@ class McpUpstreamClient:
         for k in [k for k in self._sessions if k[0] == server_id]:
             self._sessions.pop(k, None)
         self._init_results.pop(server_id, None)
+        self._stdio.forget(server_id)
+        self._sse.forget(server_id)
         try:
             from .upstream_oauth import forget_server
 
@@ -200,6 +210,8 @@ class McpUpstreamClient:
                 pass
 
     async def aclose(self) -> None:
+        await self._stdio.aclose()
+        await self._sse.aclose()
         clients = list(self._clients.values())
         self._clients.clear()
         for c in clients:
@@ -378,9 +390,35 @@ class McpUpstreamClient:
             return resp
         raise UpstreamError("Upstream session could not be re-established")  # pragma: no cover
 
+    async def _sse_auth_cb(self, server, principal):
+        async def _cb(*, force_refresh: bool = False, stale: Optional[str] = None) -> dict[str, str]:
+            return await self._auth(server, principal, force_refresh=force_refresh, stale=stale)
+
+        return _cb
+
     async def request(self, server, method: str, params: Optional[dict] = None, *, principal: Any = None,
                       extra_meta: Optional[dict] = None, input_schema: Any = None) -> dict:
         """Send one request; return the upstream JSON-RPC response object (result or error)."""
+        transport = self._transport_of(server)
+        if transport == "stdio":
+            try:
+                resp = await self._stdio.request(server, method, params, extra_meta=extra_meta)
+                self._eras[server.id] = p.ERA_LEGACY
+                return resp
+            except StdioUpstreamError as exc:
+                raise UpstreamError(str(exc), status=exc.status, rpc_error=exc.rpc_error) from exc
+        if transport == "sse":
+            skey = await self._session_key(server, principal)
+            auth_cb = await self._sse_auth_cb(server, principal)
+            try:
+                resp = await self._sse.request(
+                    server, method, params, session_key=skey, auth_cb=auth_cb, extra_meta=extra_meta
+                )
+                self._eras[server.id] = p.ERA_LEGACY
+                return resp
+            except SseUpstreamError as exc:
+                raise UpstreamError(str(exc), status=exc.status, rpc_error=exc.rpc_error) from exc
+
         era = self._eras.get(server.id) or server.protocol_era
         if era != p.ERA_LEGACY:
             msg = self._modern_message(method, params, extra_meta)
@@ -408,11 +446,31 @@ class McpUpstreamClient:
         return await self._request_legacy(server, method, params, principal=principal, extra_meta=extra_meta)
 
     def era_of(self, server) -> Optional[str]:
+        if self._transport_of(server) in ("stdio", "sse"):
+            return p.ERA_LEGACY
         return self._eras.get(server.id) or server.protocol_era
 
     # ------------------------------------------------------------------ API
     async def discover(self, server, *, principal: Any = None) -> dict:
         """Identity, era, version and capabilities of the upstream."""
+        transport = self._transport_of(server)
+        if transport == "stdio":
+            try:
+                info = await self._stdio.discover(server)
+                self._eras[server.id] = p.ERA_LEGACY
+                return info
+            except StdioUpstreamError as exc:
+                raise UpstreamError(str(exc), status=exc.status, rpc_error=exc.rpc_error) from exc
+        if transport == "sse":
+            skey = await self._session_key(server, principal)
+            auth_cb = await self._sse_auth_cb(server, principal)
+            try:
+                info = await self._sse.discover(server, session_key=skey, auth_cb=auth_cb)
+                self._eras[server.id] = p.ERA_LEGACY
+                return info
+            except SseUpstreamError as exc:
+                raise UpstreamError(str(exc), status=exc.status, rpc_error=exc.rpc_error) from exc
+
         resp = await self.request(server, "server/discover", {}, principal=principal)
         era = self.era_of(server)
         if era == p.ERA_LEGACY:

@@ -239,6 +239,7 @@ class APIKey(SQLModel, table=True):
     rotation_grace_days: int = Field(default=7, description="Overlap window in days when this key is rotated")
     rotated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False), description="When this key was replaced by a rotation")
     rotation_notified_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False), description="Last time the rotation-due sweep notified about this key")
+    context_config: Optional[dict] = Field(default=None, sa_column=Column(JSON), description="Per-key RCM override config (null fields inherit project/global)")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     is_active: bool = True
@@ -274,6 +275,8 @@ class Owner(SQLModel, table=True):
     rate_limit_rpm: Optional[int] = Field(default=None, description="Project-wide requests per minute (None=gateway default, 0=unlimited)")
     rate_limit_tpm: Optional[int] = Field(default=None, description="Project-wide tokens per minute (None=gateway default, 0=unlimited)")
     max_concurrency: Optional[int] = Field(default=None, description="Project-wide in-flight requests (None=gateway default, 0=unlimited)")
+    context_config: Optional[dict] = Field(default=None, sa_column=Column(JSON), description="Per-project RCM override config (null fields inherit global)")
+    throttle_config: Optional[dict] = Field(default=None, sa_column=Column(JSON), description="Per-project adaptive throttling & fallback override (null fields inherit global)")
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     
@@ -939,6 +942,7 @@ class ContextSession(SQLModel, table=True):
     tenant_hash: str = Field(max_length=32, index=True)
     owner_id: str = Field(max_length=128, index=True)
     session_id: str = Field(max_length=128, index=True)
+    api_key_prefix: Optional[str] = Field(default=None, max_length=64, index=True, description="Non-secret API key prefix that last updated this session")
     model: str = Field(default="", max_length=128)
     max_context_tokens: Optional[int] = None
     current_tokens: int = Field(default=0)

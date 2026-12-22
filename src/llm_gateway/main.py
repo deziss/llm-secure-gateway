@@ -236,11 +236,35 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).warning("context compaction worker unavailable: %s", exc)
 
+    # Predictive GPU-aware throttling: leader-only seasonal baseline refresh every 15 min
+    throttle_task = None
+    try:
+        async def _seasonal_baseline_loop() -> None:
+            log = logging.getLogger(__name__)
+            await asyncio.sleep(15)
+            while True:
+                try:
+                    from .observability.leader import is_leader
+                    if is_leader():
+                        from .database import get_session_context
+                        from .services.gpu_forecaster import get_gpu_forecaster
+                        async with get_session_context() as _ts:
+                            await get_gpu_forecaster().refresh_seasonal_baselines(_ts)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as _exc:
+                    log.warning("throttle seasonal baseline refresh skipped: %s", _exc)
+                await asyncio.sleep(900)
+
+        throttle_task = asyncio.create_task(_seasonal_baseline_loop())
+    except Exception as exc:
+        logging.getLogger(__name__).warning("throttle baseline loop unavailable: %s", exc)
+
     try:
         yield
     finally:
         fed_task.cancel()
-        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, ctx_task, cache_bus_task):
+        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, ctx_task, throttle_task, cache_bus_task):
             if t is not None:
                 t.cancel()
         await flush_all_buffers()
@@ -379,6 +403,8 @@ from .routers.reports import router as reports_router
 app.include_router(reports_router)
 from .routers.context import router as context_router
 app.include_router(context_router)
+from .routers.throttle import router as throttle_router
+app.include_router(throttle_router)
 app.include_router(bots_router)
 app.include_router(aliases_router)
 app.include_router(spend_router)
@@ -390,6 +416,17 @@ app.include_router(notifications_router, dependencies=_alert_center_gate)
 from .auth.sso.router import public_router as sso_public_router, admin_router as sso_admin_router  # noqa: E402
 app.include_router(sso_public_router)
 app.include_router(sso_admin_router)
+# SAML 2.0 SP + SCIM 2.0 provisioning (capability "sso").
+from .auth.sso.saml_router import (  # noqa: E402
+    saml_public_router,
+    saml_admin_router,
+    scim_admin_router,
+    scim_router,
+)
+app.include_router(saml_public_router)
+app.include_router(saml_admin_router)
+app.include_router(scim_admin_router)
+app.include_router(scim_router)
 # MCP gateway: admin API plus the /mcp endpoints. Must precede the proxy
 # catch-all below, which would otherwise swallow POST /mcp.
 from .routers.mcp_admin import router as mcp_admin_router, permissions_router as mcp_permissions_router  # noqa: E402

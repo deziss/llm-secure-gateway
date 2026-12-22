@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## Upgrading to 2.13.0: Context Overrides, Adaptive Throttling, MCP Transports, SAML/SCIM & Guardrail Packs
+
+Run migrations (`python scripts/migrate.py`, or let the `migrate` container run on start):
+- `034_context_project_key_config`: adds nullable JSON context override columns for projects and API keys (additive, SQLite + Postgres compatible).
+- `035_throttle_policy`: adds nullable JSON `throttle_config` on `owner` (additive, SQLite + Postgres compatible).
+
+Pull/rebuild `gateway` and `frontend` and restart both; gateway, frontend and `llm-gpu-agent` move to 2.13.0.
+
+- **Adaptive throttling (`THROTTLE_MODE`)**: defaults to `observe` (scores pressure & forecasts without rejecting traffic). Switch to `queue` or `throttle_and_fallback` under **Settings › General** or per project when ready.
+- **MCP `stdio` upstreams**: intentionally **off by default**. To enable, set `MCP_ALLOW_STDIO_UPSTREAMS=true` and a non-empty `MCP_STDIO_ALLOWED_COMMANDS` allowlist.
+- **SAML 2.0 & SCIM 2.0**: zero extra migrations (stored in `SystemSetting`, gated by the `sso` capability). Configure under **Settings › Single sign-on**.
+- **Bundled guardrail packs (`GUARDRAIL_PACKS`)**: opt-in, defaults to `""`. Enable individual packs (or `all`) under **Settings › Compliance** alongside `ENABLE_GUARDRAILS=true`.
+
 ## Upgrading to 2.12.0: Public Docs & guides hub and configurable Support details
 
 No database migration required. Pull/rebuild `gateway`, `frontend` and reload `nginx` (for the new `/guides` SPA route rule); gateway, frontend and `llm-gpu-agent` move to 2.12.0.

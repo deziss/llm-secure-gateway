@@ -23,6 +23,7 @@ import {
   toSsoPayload,
   validateSso,
 } from "./logic";
+import { SamlProvidersPanel, ScimTokensPanel } from "./saml-scim-panels";
 
 export interface SsoSettings {
   sso_only: boolean;
@@ -86,6 +87,8 @@ export function SsoTab({ ctx }: { ctx: UIContext }) {
     <div className="grid gap-4">
       <ProvidersPanel />
       <SsoOnlyPanel />
+      <SamlProvidersPanel />
+      <ScimTokensPanel />
     </div>
   );
 }

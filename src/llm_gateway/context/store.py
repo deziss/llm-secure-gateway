@@ -271,6 +271,7 @@ class ContextStore:
                         "owner_id": owner_id,
                         "tenant_hash": k["tenant"],
                         "session_id": session_id,
+                        "api_key_prefix": data.get("api_key_prefix") or None,
                         "model": data.get("model", ""),
                         "max_context_tokens": int(data["max_context_tokens"]) if data.get("max_context_tokens") else None,
                         "current_tokens": int(data.get("current_tokens") or 0),
@@ -302,6 +303,7 @@ class ContextStore:
                     "owner_id": row.owner_id,
                     "tenant_hash": row.tenant_hash,
                     "session_id": row.session_id,
+                    "api_key_prefix": getattr(row, "api_key_prefix", None) or None,
                     "model": row.model,
                     "max_context_tokens": row.max_context_tokens,
                     "current_tokens": row.current_tokens,
@@ -330,6 +332,7 @@ class ContextStore:
         prefix_len: int = 0,
         tokens_saved_delta: int = 0,
         active_task: Optional[str] = None,
+        api_key_prefix: Optional[str] = None,
         db: Optional[AsyncSession] = None,
     ) -> dict[str, Any]:
         now = _utcnow()
@@ -341,6 +344,8 @@ class ContextStore:
         version = int((existing or {}).get("memory_version") or 1)
         compactions = int((existing or {}).get("compaction_count") or 0)
         eff_prefix_len = max(0, int(prefix_len)) if prefix_len else int((existing or {}).get("prefix_len") or 0)
+        norm_api_key_prefix = (api_key_prefix or "").strip()[:64] or None
+        eff_api_key_prefix = norm_api_key_prefix or (existing or {}).get("api_key_prefix") or None
         saved_total = int((existing or {}).get("tokens_saved_total") or 0) + delta
 
         r = self._redis()
@@ -358,6 +363,8 @@ class ContextStore:
                     "active_task": (active_task or "")[:500],
                     "updated_at": now_s,
                 }
+                if existing is None or eff_api_key_prefix:
+                    mapping["api_key_prefix"] = eff_api_key_prefix or ""
                 if existing is None:
                     mapping["tokens_saved_total"] = str(delta)
                 await r.hset(k["sess"], mapping=mapping)
@@ -382,6 +389,7 @@ class ContextStore:
                         tenant_hash=k["tenant"],
                         owner_id=owner_id,
                         session_id=session_id,
+                        api_key_prefix=eff_api_key_prefix,
                         model=model[:128],
                         max_context_tokens=max_context_tokens,
                         current_tokens=max(0, int(current_tokens)),
@@ -408,6 +416,8 @@ class ContextStore:
                         values["max_context_tokens"] = max_context_tokens
                     if active_task:
                         values["active_task"] = active_task[:500]
+                    if norm_api_key_prefix:
+                        values["api_key_prefix"] = norm_api_key_prefix
                     if delta > 0:
                         values["tokens_saved_total"] = ContextSession.tokens_saved_total + delta
                     await db.execute(
@@ -430,6 +440,7 @@ class ContextStore:
             "owner_id": owner_id,
             "tenant_hash": k["tenant"],
             "session_id": session_id,
+            "api_key_prefix": eff_api_key_prefix,
             "epoch": epoch,
             "memory_version": version,
             "current_tokens": max(0, int(current_tokens)),
@@ -861,6 +872,7 @@ class ContextStore:
             {
                 "owner_id": r.owner_id,
                 "session_id": r.session_id,
+                "api_key_prefix": getattr(r, "api_key_prefix", None) or None,
                 "model": r.model,
                 "max_context_tokens": r.max_context_tokens,
                 "current_tokens": r.current_tokens,

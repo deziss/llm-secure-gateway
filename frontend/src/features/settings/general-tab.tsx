@@ -1,8 +1,12 @@
 import { Link } from "@tanstack/react-router";
-import { BookOpen, Bug, ExternalLink, FileCode2, LifeBuoy, Route } from "lucide-react";
+import { BookOpen, Bug, ExternalLink, FileCode2, Gauge, LifeBuoy, Route } from "lucide-react";
+import { useState } from "react";
 import { setTheme, type ThemeChoice, useTheme } from "@/app/theme";
+import { Button } from "@/components/ui/button";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Segmented } from "@/components/ui/segmented";
+import { ThrottleOverrideForm } from "@/features/throttle/throttle-override-form";
+import { ThrottleStatusPanel } from "@/features/throttle/throttle-status-panel";
 import { SettingSwitch, type SettingValues } from "./controls";
 import { Divider } from "./parts";
 import { SupportSettingsPanel } from "./support-panel";
@@ -16,6 +20,7 @@ const THEME_OPTIONS: { value: ThemeChoice; label: string }[] = [
 /** Theme is per browser, so it is available to every role. The lab toggles are admin only. */
 export function GeneralTab({ isAdmin, values }: { isAdmin: boolean; values: SettingValues }) {
   const theme = useTheme();
+  const [showThrottleStatus, setShowThrottleStatus] = useState(true);
   return (
     <div className="grid gap-4">
       <Panel>
@@ -116,6 +121,35 @@ export function GeneralTab({ isAdmin, values }: { isAdmin: boolean; values: Sett
       </Panel>
 
       {isAdmin && <SupportSettingsPanel values={values} />}
+
+      {isAdmin && (
+        <Panel>
+          <PanelHeader
+            icon={<Gauge aria-hidden />}
+            title="Adaptive throttling & forecasting"
+            description="Global pressure thresholds, adaptive concurrency bounds, priority queueing, forecasting, and fallback defaults."
+            actions={
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={showThrottleStatus}
+                onClick={() => setShowThrottleStatus((v) => !v)}
+              >
+                {showThrottleStatus ? "Hide live status" : "Show live status"}
+              </Button>
+            }
+          />
+          <div className="space-y-5 p-4">
+            {showThrottleStatus && (
+              <>
+                <ThrottleStatusPanel embedded />
+                <Divider />
+              </>
+            )}
+            <ThrottleOverrideForm scope="global" />
+          </div>
+        </Panel>
+      )}
 
       {isAdmin && (
         <Panel>

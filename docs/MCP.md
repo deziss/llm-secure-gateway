@@ -5,8 +5,8 @@ Clients connect to one endpoint with a gateway API key. The gateway lists the to
 server the key may use, checks each call against per-key and per-project rules, pins tool
 definitions, and calls the upstream with credentials the client never sees.
 
-Status: **2.6.0 betas M1 to M5** (this page). The inspector conformance runs (M6) are not
-shipped yet; see [What is not here yet](#what-is-not-here-yet).
+Status: **2.12.0+ (M1–M5 shipped, plus `stdio` and legacy HTTP+`sse` upstream bridges)**.
+The CI inspector conformance runs (M6) are not shipped yet; see [What is not here yet](#what-is-not-here-yet).
 
 | | Community | Pro / Enterprise |
 |---|---|---|
@@ -73,13 +73,17 @@ A browser request with an `Origin` header must match the gateway's own origin or
 
 - **Slug**: 1-32 lowercase letters, digits and single hyphens. It prefixes tool names and
   names the endpoint `/mcp/<slug>`.
-- **URL**: the server's Streamable HTTP endpoint. `https` only, unless the server is private
-  (below).
+- **Transport**: *Streamable HTTP* (default), legacy *HTTP+SSE* (`sse`, 2024-11-05 two-channel
+  bridge with strict same-origin `endpoint` validation), or sandboxed *stdio* (`stdio`, off by
+  default behind `MCP_ALLOW_STDIO_UPSTREAMS=true` and `MCP_STDIO_ALLOWED_COMMANDS`; uses
+  `create_subprocess_exec` with a minimal sanitized environment and encrypted `stdio_env`).
+- **URL**: the server's Streamable HTTP or SSE endpoint (`https` only, unless the server is
+  private below). Defaults to `stdio://<slug>` for `stdio` servers.
 - **Upstream authentication**: *None*, *Static header* (for example
   `Authorization: Bearer <token>` or `X-Api-Key: <token>`), or one of the OAuth modes in
   [Upstream OAuth](#upstream-oauth): *client credentials*, *each user's own account*
-  (`oauth_user`) or *token exchange*. Secrets are stored encrypted with `ENCRYPTION_KEY` and
-  shown masked. The client's own key or token is never forwarded.
+  (`oauth_user`) or *token exchange*. Secrets are stored encrypted with `GATEWAY_SECRET_KEY`
+  (falling back to `ENCRYPTION_KEY`) and shown masked. The client's own key or token is never forwarded.
 - **Tools without a rule**: *Deny* (default) or *Allow*.
 - **Private network server**: allows loopback, RFC 1918, CGNAT and IPv6 ULA addresses (and
   plain `http`). It also needs `MCP_ALLOW_PRIVATE_UPSTREAMS=true` on the gateway.
@@ -444,6 +448,8 @@ Server bodies take `"oauth": {...}` for the OAuth modes: `authorization_server`,
 | Variable | Default | Meaning |
 |---|---|---|
 | `MCP_ALLOW_PRIVATE_UPSTREAMS` | `false` | Allow private-address upstreams (with the per-server flag) |
+| `MCP_ALLOW_STDIO_UPSTREAMS` | `false` | Allow sandboxed `transport="stdio"` upstream subprocesses |
+| `MCP_STDIO_ALLOWED_COMMANDS` | empty (deny all) | Comma-separated executable allowlist required when `stdio` is enabled |
 | `MCP_CORS_ORIGINS` | empty | Browser origins allowed on `/mcp` |
 | `MCP_MAX_REQUEST_BYTES` | `1048576` | Largest request body on `/mcp` |
 | `MCP_PASSTHROUGH_METHODS` | resources, prompts, completion | Methods forwarded on `/mcp/<slug>` |

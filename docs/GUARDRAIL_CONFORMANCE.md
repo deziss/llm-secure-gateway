@@ -67,6 +67,27 @@ The suite is a genuine regression test: reverting the `/direct` fix makes
 | `GUARDRAIL_OUTPUT_ENABLED` | follows input | Assistant-output scan (stream + non-stream) |
 | `GUARDRAIL_OUTPUT_ACTION` | `warn` | `block` replaces violative output with a redaction notice |
 | `ENABLE_PII_MASKING` | `false` | Request-side scrubbing; response-side via `GUARDRAIL_OUTPUT_PII_MASKING` |
+| `GUARDRAIL_PACKS` | `""` | Opt-in comma-separated bundled guardrail packs (or `all` / `*`) |
+
+## Bundled guardrail packs
+
+In addition to the built-in injection patterns and optional exemplar gate, the gateway
+ships **10 zero-dependency, toggleable guardrail packs** in
+`src/llm_gateway/services/guardrail_packs.py` (enabled via `GUARDRAIL_PACKS`):
+
+1. `owasp_llm_top10` — LLM01 prompt injection, LLM02 XSS/insecure output, LLM06 sensitive info, LLM07 prompt leakage
+2. `secrets_and_credentials` — cloud/API keys, tokens, DB URIs, private keys, JWTs
+3. `pii_finance_health` — SSN, payment cards, IBAN, MRN/PHI, Aadhaar/PAN, passport markers
+4. `prompt_injection_strict` — multi-language overrides, delimiter spoofing, chat-template tags
+5. `jailbreak_adversarial` — DAN/STAN/DUDE/AIM personas, hypothetical bypasses, refusal suppression
+6. `code_and_shell_safety` — destructive shell commands, reverse shells, `curl | sh`, `eval`/`exec`/pickle
+7. `data_exfiltration` — markdown image beacons, webhook exfil, `.env`/`.ssh`/passwd extraction
+8. `toxicity_harassment` — high-precision severe harassment, self-harm, and violence cues
+9. `sql_nosql_injection` — `UNION SELECT`, stacked SQL queries, Mongo `$ne`/`$where`/`$regex` injection
+10. `compliance_restricted_topics` — dangerous weapons, malware, and ransomware authoring cues
+
+Each pack declares the phases it applies to (`pre_call`, `post_call`, `tool_args`,
+`tool_output`) and runs with precompiled `re.IGNORECASE` patterns.
 
 See [API_REFERENCE.md](API_REFERENCE.md) for the full guardrail reference and
 [GATEWAY_COMPARISON.md](GATEWAY_COMPARISON.md) for how the depth compares to

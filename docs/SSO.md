@@ -1,7 +1,8 @@
-# Single sign-on (OIDC)
+# Single sign-on (OIDC, SAML 2.0 & SCIM 2.0)
 
 Available on Pro and Enterprise licences (capability `sso`). Users sign in with any
-OpenID Connect provider; the gateway then issues its normal session cookie, so roles,
+OpenID Connect provider or SAML 2.0 Identity Provider, and enterprises can automate user
+lifecycle via SCIM 2.0; the gateway then issues its normal session cookie, so roles,
 projects and every admin page work exactly as with a password login.
 
 - [How it works](#how-it-works)
@@ -9,6 +10,8 @@ projects and every admin page work exactly as with a password login.
 - [Keycloak](#keycloak) · [Microsoft Entra ID](#microsoft-entra-id) · [Okta](#okta) · [Google](#google-workspace) · [Authentik](#authentik)
 - [Roles and accounts](#roles-and-accounts)
 - [SSO-only mode and break-glass](#sso-only-mode-and-break-glass)
+- [SAML 2.0 Service Provider](#saml-20-service-provider)
+- [SCIM 2.0 Provisioning](#scim-20-provisioning)
 - [Troubleshooting](#troubleshooting)
 
 ## How it works
@@ -223,3 +226,42 @@ when they are not yet stored in the database.
 | `superuser_link_blocked` | The email belongs to a superuser, ADMIN or MANAGER. Privileged accounts are never linked automatically; they sign in with their password (or an admin links them by hand). |
 | `no_account` | Auto-provisioning is off and no account matches. |
 | `inactive` | The gateway account is suspended. |
+
+## SAML 2.0 Service Provider
+
+The gateway includes a built-in pure-Python SAML 2.0 Service Provider (`auth/sso/saml.py`,
+`auth/sso/saml_router.py`) requiring no `xmlsec` binary and no extra dependencies. It is
+gated by the `sso` licence capability and reuses the same role-mapping, allowed-domain,
+break-glass, audit and session-cookie plumbing as OIDC.
+
+| Endpoint | Description |
+|---|---|
+| `GET /auth/sso/saml/{provider_id}/metadata` | SP metadata XML (`application/samlmetadata+xml`, HTTP-POST ACS binding, `emailAddress` NameIDFormat) |
+| `GET /auth/sso/saml/{provider_id}/login` | Redirects to the IdP using HTTP-Redirect DEFLATE binding and sets a sealed HttpOnly state cookie |
+| `POST /auth/sso/saml/{provider_id}/acs` | Verifies the signed `SAMLResponse`, checks `RelayState` / `InResponseTo` / `Issuer` / `Audience` / timestamps, provisions or links the user, and sets the session cookie |
+| `/admin/sso-providers/saml` | Admin CRUD API (`GET`, `POST`, `GET/{id}`, `PUT/{id}`, `DELETE/{id}`), persisted in `SystemSetting` (`SSO_SAML_PROVIDERS_JSON`) |
+
+Security controls enforced on every ACS response:
+- Strict pre-parse rejection of `<!DOCTYPE`, `<!ENTITY`, `<!ATTLIST`, `<!NOTATION`, `SYSTEM`, `PUBLIC`, and `<?xml-stylesheet`, plus 256 KB / depth 64 / 10k-node caps (XXE & billion-laughs protection).
+- Pure-Python W3C Exclusive/Inclusive C14N and XMLDSig verification via `cryptography` (`RSA-SHA256/384/512`, `ECDSA-SHA256/384/512`; `RSA-SHA1` rejected unless explicitly enabled).
+- XML Signature Wrapping (XSW) defenses: unique XML IDs, single direct-child `Assertion`, direct-child `Signature`, and single `Reference` bound to the exact extracted element.
+
+## SCIM 2.0 Provisioning
+
+The gateway exposes RFC 7643/7644 SCIM 2.0 user provisioning endpoints under `/scim/v2`
+(gated by the `sso` capability and constant-time SHA-256 hashed bearer tokens stored in
+`SSO_SCIM_TOKENS_JSON`).
+
+| Endpoint | Description |
+|---|---|
+| `GET /admin/sso-providers/scim/tokens` | Lists token metadata (never returns raw tokens or hashes) |
+| `POST /admin/sso-providers/scim/tokens` | Creates a bearer token (raw token shown **once**) |
+| `DELETE /admin/sso-providers/scim/tokens/{token_id}` | Revokes a SCIM bearer token |
+| `GET /scim/v2/ServiceProviderConfig` · `/Schemas` · `/ResourceTypes` | Standard SCIM 2.0 discovery documents |
+| `GET /scim/v2/Users` | Lists users with `startIndex`, `count`, and safe `filter` (`userName eq`, `externalId eq`, `emails.value eq`) |
+| `POST /scim/v2/Users` | Creates a user (or reactivates/returns `409` on conflict) |
+| `GET / PUT / PATCH /scim/v2/Users/{user_id}` | Reads, replaces, or patches user attributes (`active`, `userName`, `emails`, `displayName`, `name.*`, `externalId`) |
+| `DELETE /scim/v2/Users/{user_id}` | Deactivates the user (`is_active = false`) to preserve audit history (superusers protected with `403`) |
+
+Secrets for OIDC providers and MCP servers are encrypted with `GATEWAY_SECRET_KEY` (falling
+back to `ENCRYPTION_KEY`).

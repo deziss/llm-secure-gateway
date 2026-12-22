@@ -9,7 +9,7 @@ HTTP 529 (Gateway Overloaded) and Retry-After: 1.
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
@@ -73,3 +73,18 @@ async def backpressure_guard(max_concurrent: int | None = None) -> AsyncGenerato
         yield
     finally:
         _inflight_count = max(0, _inflight_count - 1)
+
+
+def throttle_headers(decision: Any) -> dict[str, str]:
+    """Return ``X-Gateway-Throttle-*`` headers derived from a ``ThrottleDecision``."""
+    if decision is None:
+        return {}
+    headers = {
+        "X-Gateway-Throttle-Action": str(getattr(decision, "action", "allow")),
+        "X-Gateway-Throttle-Wait-Ms": f"{float(getattr(decision, 'wait_ms', 0.0)):.2f}",
+        "X-Gateway-Pressure-Score": f"{float(getattr(decision, 'pressure', 0.0)):.3f}",
+    }
+    reason = getattr(decision, "reason", None)
+    if reason:
+        headers["X-Gateway-Throttle-Reason"] = str(reason)
+    return headers

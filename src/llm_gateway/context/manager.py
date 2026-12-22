@@ -86,6 +86,8 @@ async def prepare_context(
     owner_id: str = "anonymous",
     config_service: Any = None,
     client_id: Optional[str] = None,
+    key_hash: Optional[str] = None,
+    api_key_prefix: Optional[str] = None,
     cfg: Optional[ContextConfig] = None,
     store: Optional[ContextStore] = None,
     summarize_fn: Optional[SummarizeFn] = None,
@@ -97,8 +99,18 @@ async def prepare_context(
         return plan
 
     try:
+        req_user = getattr(getattr(request, "state", None), "user", None)
+        eff_key_hash = key_hash if key_hash is not None else getattr(req_user, "key_hash", None)
+        eff_key_prefix = api_key_prefix if api_key_prefix is not None else getattr(req_user, "prefix", None)
+        eff_key_hash = eff_key_hash if isinstance(eff_key_hash, str) and eff_key_hash else None
+        eff_key_prefix = eff_key_prefix if isinstance(eff_key_prefix, str) and eff_key_prefix else None
+
         effective = cfg or await load_context_config(
-            config_service, session, owner_id=owner_id, client_id=client_id
+            config_service,
+            session,
+            owner_id=owner_id,
+            client_id=client_id,
+            key_hash=eff_key_hash,
         )
         plan.mode = effective.mode
         if not effective.enabled:
@@ -272,18 +284,19 @@ async def prepare_context(
         plan.detail = detail
 
         if sid:
-            await active_store.upsert_session_state(
-                owner_id,
-                sid,
-                model=model or "",
-                max_context_tokens=limit,
-                current_tokens=tokens_after,
-                prefix_hash=hashes[-1] if hashes else None,
-                prefix_len=len(hashes),
-                tokens_saved_delta=saved,
-                active_task=active_task,
-                db=session,
-            )
+            upsert_kwargs: dict[str, Any] = {
+                "model": model or "",
+                "max_context_tokens": limit,
+                "current_tokens": tokens_after,
+                "prefix_hash": hashes[-1] if hashes else None,
+                "prefix_len": len(hashes),
+                "tokens_saved_delta": saved,
+                "active_task": active_task,
+                "db": session,
+            }
+            if eff_key_prefix:
+                upsert_kwargs["api_key_prefix"] = eff_key_prefix
+            await active_store.upsert_session_state(owner_id, sid, **upsert_kwargs)
             if action != "observe" or plan.is_fork:
                 await active_store.record_event(
                     owner_id,

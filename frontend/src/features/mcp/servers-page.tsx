@@ -13,7 +13,7 @@ import { StatusBadge } from "@/components/ui/status";
 import { useUIContext } from "@/features/session/api";
 import { useApiMutation } from "@/lib/mutation";
 import { deleteServer, type McpServer, mcpKeys, quotaQuery, serversQuery, testServer } from "./api";
-import { clientConfig, quotaMessage, serverHealth } from "./logic";
+import { clientConfig, quotaMessage, serverHealth, transportLabel } from "./logic";
 import { PermissionsDialog } from "./permissions-dialog";
 import { ServerDialog } from "./server-dialogs";
 import { ToolsDrawer } from "./tools-drawer";
@@ -76,8 +76,17 @@ export function McpServersPage() {
       sortValue: (s) => s.slug,
       cell: (s) => (
         <div className="grid gap-0.5">
-          <span className="readout font-semibold">{s.slug}</span>
-          <span className="text-caption text-ink-muted">{s.url}</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="readout font-semibold">{s.slug}</span>
+            <Badge tone={s.transport === "stdio" ? "accent" : "neutral"}>
+              {transportLabel(s.transport)}
+            </Badge>
+          </div>
+          <span className="text-caption text-ink-muted">
+            {s.transport === "stdio" && s.stdio_command
+              ? [s.stdio_command, ...(s.stdio_args ?? [])].join(" ")
+              : s.url}
+          </span>
         </div>
       ),
     },
@@ -128,7 +137,15 @@ export function McpServersPage() {
       header: "Upstream auth",
       sortValue: (s) => s.auth_mode,
       cell: (s) =>
-        s.auth_mode === "static" ? (
+        s.transport === "stdio" ? (
+          s.stdio_env_keys && s.stdio_env_keys.length > 0 ? (
+            <span className="readout text-sm">
+              {s.stdio_env_keys.length} env var{s.stdio_env_keys.length === 1 ? "" : "s"}
+            </span>
+          ) : (
+            <span className="text-ink-faint">Local process</span>
+          )
+        ) : s.auth_mode === "static" ? (
           <span className="readout text-sm">{s.header_name}</span>
         ) : (
           <span className="text-ink-faint">None</span>
@@ -235,7 +252,9 @@ export function McpServersPage() {
             rows={servers.data}
             columns={columns}
             rowKey={(s) => s.slug}
-            searchText={(s) => `${s.slug} ${s.name} ${s.url}`}
+            searchText={(s) =>
+              `${s.slug} ${s.name} ${s.url} ${s.transport} ${s.stdio_command ?? ""}`
+            }
             searchLabel="Filter servers"
             initialSort={{ id: "slug" }}
             empty={
@@ -247,8 +266,8 @@ export function McpServersPage() {
                   </Button>
                 }
               >
-                Register a Streamable HTTP MCP server. The gateway lists its tools, pins their
-                definitions, and serves them to keys you allow.
+                Register a Streamable HTTP, HTTP+SSE, or local stdio MCP server. The gateway lists
+                its tools, pins their definitions, and serves them to keys you allow.
               </EmptyState>
             }
           />
@@ -259,6 +278,7 @@ export function McpServersPage() {
         key={`server-${dialog.n}`}
         open={dialog.open}
         server={dialog.server}
+        stdioUpstreamsEnabled={servers.data?.[0]?.stdio_upstreams_enabled}
         onOpenChange={(o) => !o && setDialog((d) => ({ ...d, open: false }))}
       />
       <ToolsDrawer server={toolsFor} onOpenChange={(o) => !o && setToolsFor(null)} />

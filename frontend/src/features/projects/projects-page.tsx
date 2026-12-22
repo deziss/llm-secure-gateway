@@ -1,6 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Bot, KeyRound, Pencil, Plug, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  Bot,
+  Gauge,
+  KeyRound,
+  Layers,
+  Pencil,
+  Plug,
+  Plus,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
@@ -17,11 +27,13 @@ import { tierLabel } from "@/features/settings/logic";
 import { useApiMutation } from "@/lib/mutation";
 import { deleteProject, type IssuedKey, type Owner, ownersQuery, userEmailsQuery } from "./api";
 import { ClientAgentsDialog } from "./client-agents-dialog";
+import { ContextConfigDialog } from "./context-config-dialog";
 import { KeyRevealDialog, KeysDialog } from "./keys-dialog";
 import { PermissionsDialog } from "./permissions-dialog";
 import { ProjectFormDialog } from "./project-form";
 import { initials, ownerLinkLabel, TYPE_LABEL } from "./projects-logic";
 import { SnippetsDialog } from "./snippets-dialog";
+import { ThrottleConfigDialog } from "./throttle-config-dialog";
 
 type Dialogs =
   | { kind: "none" }
@@ -29,6 +41,8 @@ type Dialogs =
   | { kind: "keys"; owner: Owner }
   | { kind: "perms"; owner: Owner }
   | { kind: "agents"; owner: Owner }
+  | { kind: "context"; owner: Owner }
+  | { kind: "throttle"; owner: Owner }
   | { kind: "mcp"; owner: Owner };
 
 export function ProjectsPage() {
@@ -192,6 +206,18 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
               onClick: () => setDialogs({ kind: "agents", owner: o }),
             },
             {
+              icon: Layers,
+              label: `Context settings for ${o.name}`,
+              hidden: !isManager,
+              onClick: () => setDialogs({ kind: "context", owner: o }),
+            },
+            {
+              icon: Gauge,
+              label: `Throttling for ${o.name}`,
+              hidden: !isManager,
+              onClick: () => setDialogs({ kind: "throttle", owner: o }),
+            },
+            {
               icon: Pencil,
               label: `Edit ${o.name}`,
               hidden: !isManager,
@@ -343,6 +369,18 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
       />
       <ClientAgentsDialog
         owner={dialogs.kind === "agents" ? dialogs.owner : null}
+        onClose={() => setDialogs({ kind: "none" })}
+      />
+      <ContextConfigDialog
+        owner={
+          dialogs.kind === "context" ? { id: dialogs.owner.id, name: dialogs.owner.name } : null
+        }
+        onClose={() => setDialogs({ kind: "none" })}
+      />
+      <ThrottleConfigDialog
+        owner={
+          dialogs.kind === "throttle" ? { id: dialogs.owner.id, name: dialogs.owner.name } : null
+        }
         onClose={() => setDialogs({ kind: "none" })}
       />
       {dialogs.kind === "mcp" && (

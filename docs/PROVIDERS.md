@@ -99,16 +99,17 @@ drops the cached token.
 
 ## Presets
 
-URLs were checked against each provider's docs on 2026-12-12. Rows marked *unverified* could
-only be confirmed by probing the host.
+The catalog currently ships **117 presets** across 7 groups. The original 38 cloud/hyperscaler/platform URLs were checked against each provider's docs on 2026-12-12. Rows marked *unverified* have not yet been confirmed against vendor `/models` listings.
 
 | Group | Presets |
 |---|---|
-| Cloud APIs | OpenAI, Anthropic, Google Gemini (AI Studio), Groq, Mistral AI, DeepSeek, xAI, Cohere (compatibility API), Perplexity, Moonshot (Kimi), Z.ai *(unverified /models)*, MiniMax, Upstage |
-| Hyperscalers | Azure OpenAI, Azure AI Foundry, Amazon Bedrock, Amazon Bedrock (OpenAI-compatible "Mantle"), Google Vertex AI, Databricks, Cloudflare Workers AI, Scaleway, NVIDIA API catalog |
-| Inference platforms | Together AI, Fireworks AI, Cerebras, DeepInfra, Nebius Token Factory, SambaNova, Hyperbolic *(unverified)*, Novita AI, Baseten, FriendliAI, SiliconFlow, Hugging Face Inference Providers, Ollama Cloud |
-| Aggregators and gateways | OpenRouter, Vercel AI Gateway |
-| Regional | Alibaba Model Studio (DashScope intl) |
+| Cloud APIs (19) | OpenAI, Anthropic, Google Gemini (AI Studio), Groq, Mistral AI, DeepSeek, xAI (Grok), Cohere (compatibility API), Perplexity (Sonar), Moonshot (Kimi), Z.ai (GLM) *(unverified)*, MiniMax, Upstage (Solar), AI21 Labs *(unverified)*, Aleph Alpha *(unverified)*, Arcee AI *(unverified)*, Inflection AI *(unverified)*, Liquid AI *(unverified)*, Writer *(unverified)* |
+| Hyperscalers (19) | Azure OpenAI, Azure AI Foundry, Amazon Bedrock, Amazon Bedrock (OpenAI-compatible), Google Vertex AI, Databricks Model Serving, Cloudflare Workers AI, Scaleway Generative APIs, NVIDIA API catalog, Azure AI Foundry (Anthropic) *(unverified)*, Oracle Cloud Generative AI *(unverified)*, IBM watsonx.ai *(unverified)*, OVHcloud AI Endpoints *(unverified)*, IONOS AI Model Hub *(unverified)*, Exoscale AI *(unverified)*, Gcore Inference at the Edge *(unverified)*, Vultr Serverless Inference *(unverified)*, DigitalOcean Gradient AI *(unverified)*, Snowflake Cortex REST API *(unverified)* |
+| Inference platforms (31) | Together AI, Fireworks AI, Cerebras, DeepInfra, Nebius Token Factory, SambaNova Cloud, Hyperbolic *(unverified)*, Novita AI, Baseten Model APIs, FriendliAI Serverless, SiliconFlow, Hugging Face Inference Providers, Ollama Cloud, Chutes *(unverified)*, Clarifai *(unverified)*, CoreWeave Inference *(unverified)*, Crusoe Cloud Inference *(unverified)*, DeepBricks *(unverified)*, Featherless AI *(unverified)*, GMI Cloud *(unverified)*, Inference.net *(unverified)*, io.net Intelligence *(unverified)*, Kluster AI *(unverified)*, Modal OpenAI-Compatible Endpoint *(unverified)*, MonsterAPI *(unverified)*, Nscale Serverless Inference *(unverified)*, Parasail *(unverified)*, Predibase *(unverified)*, Replicate *(unverified)*, RunPod Serverless vLLM *(unverified)*, Targon *(unverified)* |
+| Aggregators and gateways (12) | OpenRouter, Vercel AI Gateway, AI/ML API *(unverified)*, Abacus.AI RouteLLM *(unverified)*, glhf.chat *(unverified)*, Helicone AI Gateway *(unverified)*, Martian *(unverified)*, OpenPipe *(unverified)*, Poe API *(unverified)*, Portkey AI Gateway *(unverified)*, Requesty *(unverified)*, TensorZero Gateway *(unverified)* |
+| Regional (15) | Alibaba Model Studio (DashScope intl), 01.AI (Yi) *(unverified)*, Zhipu AI (CN) *(unverified)*, Baichuan *(unverified)*, Alibaba Model Studio (DashScope CN) *(unverified)*, Volcengine Ark (Doubao) *(unverified)*, Tencent Hunyuan *(unverified)*, Baidu Qianfan *(unverified)*, MiniMax (CN) *(unverified)*, Moonshot Kimi (CN) *(unverified)*, SiliconFlow (CN) *(unverified)*, StepFun *(unverified)*, iFLYTEK Spark *(unverified)*, Sarvam AI *(unverified)*, Ola Krutrim *(unverified)* |
+| Self-hosted & local (15) | vLLM *(unverified)*, SGLang *(unverified)*, Ollama (self-hosted) *(unverified)*, llama.cpp Server *(unverified)*, Hugging Face TGI *(unverified)*, Ray Serve LLM *(unverified)*, NVIDIA NIM (self-hosted) *(unverified)*, NVIDIA Triton / TensorRT-LLM *(unverified)*, LMDeploy *(unverified)*, Xinference *(unverified)*, LocalAI *(unverified)*, KServe *(unverified)*, LM Studio *(unverified)*, Jan Local API *(unverified)*, GPUStack *(unverified)* |
+| Enterprise & private (6) | LiteLLM Proxy *(unverified)*, Kong AI Gateway *(unverified)*, Envoy AI Gateway *(unverified)*, Bifrost AI Gateway *(unverified)*, SAP AI Core *(unverified)*, Open WebUI (OpenAI API) *(unverified)* |
 
 Left out on purpose because they are retired: GitHub Models (retired 2026-07-30), Lambda
 Inference, Lepton, OctoAI and Anyscale Endpoints.

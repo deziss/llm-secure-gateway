@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Ban, Code2, Gauge, RotateCw } from "lucide-react";
+import { Ban, Code2, Gauge, Layers, RotateCw } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm";
@@ -28,6 +28,7 @@ import {
   rotateKey,
   updateKey,
 } from "./api";
+import { ContextConfigDialog } from "./context-config-dialog";
 import { activeKeys, keyLimitSummary, limitToText, parseLimit } from "./projects-logic";
 
 /** Keys for one project: list, issue, rotate, revoke. The one-time key goes to onIssued. */
@@ -68,6 +69,7 @@ function KeysBody({
   const confirm = useConfirm();
   const canEditLimits = atLeast(ctx, "manager");
   const [limitsFor, setLimitsFor] = useState<ApiKey | null>(null);
+  const [contextFor, setContextFor] = useState<ApiKey | null>(null);
   const keys = useQuery(ownerKeysQuery(owner.id));
   const live = activeKeys(keys.data ?? []);
   const expiryDays = useQuery(keyExpiryDaysQuery).data ?? 0;
@@ -146,6 +148,11 @@ function KeysBody({
                               label: `Limits for ${k.prefix}`,
                               onClick: () => setLimitsFor(k),
                             },
+                            {
+                              icon: Layers,
+                              label: `Context settings for ${k.prefix}`,
+                              onClick: () => setContextFor(k),
+                            },
                           ]
                         : []),
                       {
@@ -180,6 +187,18 @@ function KeysBody({
       </section>
 
       <KeyLimitsDialog owner={owner} apiKey={limitsFor} onClose={() => setLimitsFor(null)} />
+      <ContextConfigDialog
+        apiKey={
+          contextFor
+            ? {
+                prefix: contextFor.prefix,
+                owner_id: contextFor.owner_id,
+                project_name: owner.name,
+              }
+            : null
+        }
+        onClose={() => setContextFor(null)}
+      />
 
       <IssueKeyForm
         owner={owner}

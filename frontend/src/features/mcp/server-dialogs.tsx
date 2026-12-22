@@ -1,7 +1,7 @@
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Field, Select, Switch } from "@/components/ui/field";
+import { Field, Select, Switch, Textarea } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { useApiMutation } from "@/lib/mutation";
 import { createServer, type McpServer, mcpKeys, updateServer } from "./api";
@@ -12,6 +12,7 @@ import {
   isOAuthMode,
   type ServerValues,
   serverToValues,
+  TRANSPORTS,
   toServerPayload,
   validateServer,
 } from "./logic";
@@ -20,17 +21,22 @@ export function ServerDialog({
   open,
   onOpenChange,
   server,
+  stdioUpstreamsEnabled,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Present = edit. */
   server?: McpServer | null;
+  stdioUpstreamsEnabled?: boolean;
 }) {
   const editing = !!server;
   const [v, setV] = useState<ServerValues>(server ? serverToValues(server) : emptyServer());
   const [errors, setErrors] = useState<FormErrors>({});
   const set = <K extends keyof ServerValues>(k: K, val: ServerValues[K]) =>
     setV((p) => ({ ...p, [k]: val }));
+  const isStdio = v.transport === "stdio";
+  const stdioEnabled = server?.stdio_upstreams_enabled ?? stdioUpstreamsEnabled;
+  const envKeys = server?.stdio_env_keys ?? [];
 
   const save = useApiMutation(
     () =>
@@ -60,7 +66,7 @@ export function ServerDialog({
       onOpenChange={onOpenChange}
       size="lg"
       title={editing ? `Edit ${server?.slug}` : "Add MCP server"}
-      description="An upstream MCP server (Streamable HTTP). Clients reach it through the gateway with their API key; the upstream only ever sees the credential configured here."
+      description="An upstream MCP server (Streamable HTTP, Legacy HTTP+SSE, or local stdio). Clients reach it through the gateway with their API key; the upstream only ever sees the credential configured here."
       footer={
         <>
           <Button onClick={() => onOpenChange(false)}>Cancel</Button>
@@ -99,45 +105,24 @@ export function ServerDialog({
             )}
           </Field>
         </div>
-        <Field
-          label="MCP endpoint URL"
-          error={errors.url}
-          hint="https only, unless the server is private and private upstreams are enabled."
-        >
-          {(p) => (
-            <Input
-              {...p}
-              className="readout"
-              value={v.url}
-              placeholder="https://mcp.example.com/mcp"
-              onChange={(e) => set("url", e.target.value)}
-              autoComplete="off"
-            />
-          )}
-        </Field>
-        <Field label="Description">
-          {(p) => (
-            <Input
-              {...p}
-              value={v.description}
-              onChange={(e) => set("description", e.target.value)}
-            />
-          )}
-        </Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field
-            label="Upstream authentication"
-            hint="The client's own key or token is never forwarded."
+            label="Transport"
+            hint={
+              isStdio
+                ? `Defaults to stdio://${v.slug.trim() || "<slug>"}.`
+                : "How the gateway connects to this upstream server."
+            }
           >
             {(p) => (
               <Select
                 {...p}
-                value={v.authMode}
-                onChange={(e) => set("authMode", e.target.value as ServerValues["authMode"])}
+                value={v.transport}
+                onChange={(e) => set("transport", e.target.value as ServerValues["transport"])}
               >
-                {AUTH_MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
+                {TRANSPORTS.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
                   </option>
                 ))}
               </Select>
@@ -161,45 +146,186 @@ export function ServerDialog({
             )}
           </Field>
         </div>
-        {v.authMode === "static" && (
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Header name" error={errors.headerName}>
+        {isStdio ? (
+          <fieldset className="grid gap-4 rounded-md border border-hairline p-3">
+            <legend className="px-1 text-sm font-medium">Local stdio subprocess</legend>
+            {stdioEnabled === false && (
+              <div
+                role="status"
+                className="rounded-control border border-hairline bg-warn-soft px-3 py-2 text-sm text-ink"
+              >
+                Stdio upstreams are disabled on this gateway. Set{" "}
+                <code className="readout">MCP_ALLOW_STDIO_UPSTREAMS=true</code> and{" "}
+                <code className="readout">MCP_STDIO_ALLOWED_COMMANDS</code> on the gateway before
+                saving a stdio server.
+              </div>
+            )}
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label="Command"
+                error={errors.stdioCommand}
+                hint={
+                  stdioEnabled === undefined
+                    ? "Requires MCP_ALLOW_STDIO_UPSTREAMS=true and MCP_STDIO_ALLOWED_COMMANDS."
+                    : "Must be listed in MCP_STDIO_ALLOWED_COMMANDS."
+                }
+              >
+                {(p) => (
+                  <Input
+                    {...p}
+                    className="readout"
+                    value={v.stdioCommand}
+                    placeholder="npx"
+                    onChange={(e) => set("stdioCommand", e.target.value)}
+                    autoComplete="off"
+                  />
+                )}
+              </Field>
+              <Field
+                label="Working directory (optional)"
+                error={errors.stdioCwd}
+                hint="Directory the subprocess starts in."
+              >
+                {(p) => (
+                  <Input
+                    {...p}
+                    className="readout"
+                    value={v.stdioCwd}
+                    placeholder="/srv/mcp"
+                    onChange={(e) => set("stdioCwd", e.target.value)}
+                    autoComplete="off"
+                  />
+                )}
+              </Field>
+            </div>
+            <Field
+              label="Arguments (one per line or space-separated)"
+              error={errors.stdioArgs}
+              hint="Passed directly to exec without a shell."
+            >
               {(p) => (
-                <Input
+                <Textarea
                   {...p}
-                  className="readout"
-                  value={v.headerName}
-                  onChange={(e) => set("headerName", e.target.value)}
+                  className="readout min-h-20"
+                  value={v.stdioArgs}
+                  placeholder={"-y\n@modelcontextprotocol/server-filesystem\n/data"}
+                  onChange={(e) => set("stdioArgs", e.target.value)}
                   autoComplete="off"
                 />
               )}
             </Field>
             <Field
-              label="Header value"
-              error={errors.secret}
+              label="Environment variables (KEY=VALUE, stored encrypted)"
+              error={errors.stdioEnv}
               hint={
-                server?.has_secret
-                  ? "Stored encrypted. Leave as is to keep it."
-                  : "Stored encrypted."
+                envKeys.length > 0
+                  ? `Stored keys: ${envKeys.join(", ")}. Leave empty to keep them unchanged; JSON object format is also accepted.`
+                  : "One KEY=VALUE per line or a JSON object. Stored encrypted."
               }
+            >
+              {(p) => (
+                <Textarea
+                  {...p}
+                  className="readout min-h-20"
+                  value={v.stdioEnv}
+                  placeholder={"API_KEY=your-secret\nLOG_LEVEL=info"}
+                  onChange={(e) => set("stdioEnv", e.target.value)}
+                  autoComplete="off"
+                />
+              )}
+            </Field>
+            <p className="text-caption text-ink-faint">
+              Endpoint identifier:{" "}
+              <code className="readout">{`stdio://${v.slug.trim() || "<slug>"}`}</code> (URL is
+              optional).
+            </p>
+          </fieldset>
+        ) : (
+          <>
+            <Field
+              label="MCP endpoint URL"
+              error={errors.url}
+              hint="https only, unless the server is private and private upstreams are enabled."
             >
               {(p) => (
                 <Input
                   {...p}
-                  type="password"
                   className="readout"
-                  value={v.secret}
-                  placeholder="Bearer …"
-                  onChange={(e) => set("secret", e.target.value)}
-                  autoComplete="new-password"
+                  value={v.url}
+                  placeholder="https://mcp.example.com/mcp"
+                  onChange={(e) => set("url", e.target.value)}
+                  autoComplete="off"
                 />
               )}
             </Field>
-          </div>
+            <Field
+              label="Upstream authentication"
+              hint="The client's own key or token is never forwarded."
+            >
+              {(p) => (
+                <Select
+                  {...p}
+                  value={v.authMode}
+                  onChange={(e) => set("authMode", e.target.value as ServerValues["authMode"])}
+                >
+                  {AUTH_MODES.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+            {v.authMode === "static" && (
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="Header name" error={errors.headerName}>
+                  {(p) => (
+                    <Input
+                      {...p}
+                      className="readout"
+                      value={v.headerName}
+                      onChange={(e) => set("headerName", e.target.value)}
+                      autoComplete="off"
+                    />
+                  )}
+                </Field>
+                <Field
+                  label="Header value"
+                  error={errors.secret}
+                  hint={
+                    server?.has_secret
+                      ? "Stored encrypted. Leave as is to keep it."
+                      : "Stored encrypted."
+                  }
+                >
+                  {(p) => (
+                    <Input
+                      {...p}
+                      type="password"
+                      className="readout"
+                      value={v.secret}
+                      placeholder="Bearer …"
+                      onChange={(e) => set("secret", e.target.value)}
+                      autoComplete="new-password"
+                    />
+                  )}
+                </Field>
+              </div>
+            )}
+            {isOAuthMode(v.authMode) && (
+              <OAuthFields v={v} set={set} errors={errors} hasSecret={!!server?.has_secret} />
+            )}
+          </>
         )}
-        {isOAuthMode(v.authMode) && (
-          <OAuthFields v={v} set={set} errors={errors} hasSecret={!!server?.has_secret} />
-        )}
+        <Field label="Description">
+          {(p) => (
+            <Input
+              {...p}
+              value={v.description}
+              onChange={(e) => set("description", e.target.value)}
+            />
+          )}
+        </Field>
         <Field label="Timeout (seconds)" error={errors.timeoutS} className="sm:max-w-48">
           {(p) => (
             <Input
@@ -210,16 +336,18 @@ export function ServerDialog({
             />
           )}
         </Field>
-        <Switch
-          checked={v.allowPrivate}
-          onCheckedChange={(c) => set("allowPrivate", c)}
-          label="Private network server"
-          description={
-            server && !server.private_upstreams_enabled
-              ? "Also needs MCP_ALLOW_PRIVATE_UPSTREAMS=true on the gateway, which is off."
-              : "Allows loopback and RFC 1918 addresses. Also needs MCP_ALLOW_PRIVATE_UPSTREAMS=true. Metadata and link-local addresses stay blocked."
-          }
-        />
+        {!isStdio && (
+          <Switch
+            checked={v.allowPrivate}
+            onCheckedChange={(c) => set("allowPrivate", c)}
+            label="Private network server"
+            description={
+              server && !server.private_upstreams_enabled
+                ? "Also needs MCP_ALLOW_PRIVATE_UPSTREAMS=true on the gateway, which is off."
+                : "Allows loopback and RFC 1918 addresses. Also needs MCP_ALLOW_PRIVATE_UPSTREAMS=true. Metadata and link-local addresses stay blocked."
+            }
+          />
+        )}
         <Switch
           checked={v.enabled}
           onCheckedChange={(c) => set("enabled", c)}

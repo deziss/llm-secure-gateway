@@ -233,12 +233,16 @@ async def anthropic_messages_endpoint(
     if isinstance(body, dict) and "messages" in body:
         enable_guardrails = await config_service.get_setting(session, "ENABLE_GUARDRAILS", "false")
         if str(enable_guardrails).lower() == "true":
-            from ..services.guardrails_service import evaluate_guardrail, GuardrailPhase
+            from ..services.guardrails_service import (
+                evaluate_guardrail, GuardrailPhase, enabled_guardrail_packs,
+            )
             sensitivity = await config_service.get_setting(session, "GUARDRAIL_SENSITIVITY", "medium")
+            packs = await enabled_guardrail_packs(session, config_service=config_service)
             decision = evaluate_guardrail(
                 GuardrailPhase.PRE_CALL,
                 body.get("messages", []),
                 sensitivity=sensitivity,
+                enabled_packs=packs,
             )
             if not decision.is_allowed:
                 logger.warning("Prompt injection blocked: %s", decision.matches)
@@ -876,12 +880,16 @@ async def _proxy_request_core(
     if isinstance(body, dict) and "messages" in body:
         enable_guardrails = await config_service.get_setting(session, "ENABLE_GUARDRAILS", "false")
         if str(enable_guardrails).lower() == "true":
-            from ..services.guardrails_service import evaluate_guardrail, GuardrailPhase
+            from ..services.guardrails_service import (
+                evaluate_guardrail, GuardrailPhase, enabled_guardrail_packs,
+            )
             sensitivity = await config_service.get_setting(session, "GUARDRAIL_SENSITIVITY", "medium")
+            packs = await enabled_guardrail_packs(session, config_service=config_service)
             decision = evaluate_guardrail(
                 GuardrailPhase.PRE_CALL,
                 body.get("messages", []),
                 sensitivity=sensitivity,
+                enabled_packs=packs,
             )
             if not decision.is_allowed:
                 logger.warning("Prompt injection blocked: %s", decision.matches)
@@ -1138,6 +1146,34 @@ async def _proxy_request_core(
             server_name=backend.name, server_type=backend_type_name(backend), user_id=owner_id,
             input_value=input_val, input_mime_type=input_mime,
         )
+        from .throttle import admit_or_fallback, record_throttle_completion, release_throttle_ticket
+        _throttle_ticket = None
+        _throttle_handed_off = False
+        _tgate = await admit_or_fallback(
+            session=session,
+            config_service=config_service,
+            backend=backend,
+            model=model or "unknown",
+            body=body,
+            owner_id=owner_id,
+            is_admin_ui=is_admin_ui,
+            headers=headers,
+            request=request,
+        )
+        _throttle_ticket = _tgate.ticket
+        recovery_headers.update(_tgate.response_headers)
+        if _tgate.fallback_action:
+            backend = _tgate.backend
+            model = _tgate.model
+            body = _tgate.body
+            headers = _tgate.headers
+            body = inject_stream_usage(body, backend_type_name(backend))
+            span.set_attribute("throttle.action", _tgate.fallback_action)
+            span.set_attribute("backend.name", backend.name)
+            span.set_attribute("backend.url", backend.base_url)
+            span.set_attribute("model", model or "unknown")
+            span.set_attribute("llm.model_name", model or "unknown")
+
         from ..observability.agents import extract_run_context
         run_ctx = extract_run_context(request.headers, body if isinstance(body, dict) else None,
                                       agent_name, owner_id)
@@ -1188,6 +1224,7 @@ async def _proxy_request_core(
                     track_done(tracker, success=False, status_code=400, error_type="bad_request")
                     span.set_status(trace.Status(trace.StatusCode.ERROR, "context_length_exceeded"))
                     span.end()
+                    await release_throttle_ticket(_throttle_ticket)
                     await release_rate_limit_concurrency(request)
                     return ctx.reject
                 if ctx.action != "none":
@@ -1232,6 +1269,12 @@ async def _proxy_request_core(
             enable_spend = await config_service.get_setting(session, "ENABLE_SPEND_TRACKING", "true")
 
             async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes], cancelled: bool = False):
+                await release_throttle_ticket(_throttle_ticket)
+                record_throttle_completion(
+                    backend.name,
+                    served_model,
+                    success=(not cancelled and r.status_code < 400),
+                )
                 await release_rate_limit_concurrency(request)
                 total_tokens = in_tokens + out_tokens
                 await record_request_tokens(request, total_tokens)
@@ -1275,9 +1318,10 @@ async def _proxy_request_core(
                     except Exception as e:
                         logger.debug("Failed to store cache: %s", e)
 
-            async def _finish_proxy(trk, req):
+            async def _finish_proxy(trk, req, tkt):
                 if trk is not None:
                     finish_open_tracker(trk)
+                await release_throttle_ticket(tkt)
                 await release_rate_limit_concurrency(req)
 
             # 3. Pass span to streaming generator which handles ending it
@@ -1308,15 +1352,18 @@ async def _proxy_request_core(
             if _tts_plan is not None:
                 _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
                 response_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]
+            _throttle_handed_off = True
             return StreamingResponse(
                 _gen,
                 status_code=r.status_code,
                 headers=response_headers,
-                background=BackgroundTask(_finish_proxy, tracker, request),
+                background=BackgroundTask(_finish_proxy, tracker, request, _throttle_ticket),
             )
 
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RequestError) as exc:
             # All URLs failed
+            await release_throttle_ticket(_throttle_ticket)
+            record_throttle_completion(backend.name, model or "unknown", success=False)
             await release_rate_limit_concurrency(request)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(exc)))
             span.record_exception(exc)
@@ -1339,6 +1386,8 @@ async def _proxy_request_core(
             )
                 
     except Exception as e:
+        if "_throttle_handed_off" in locals() and not _throttle_handed_off:
+            await release_throttle_ticket(_throttle_ticket)
         await release_rate_limit_concurrency(request)
         # Dispatched but failed without reaching the stream (e.g. fallback chain exhausted):
         # record it, otherwise the failure is invisible to metrics.

@@ -185,6 +185,9 @@ services:
     # Dynamic routing across multi-backend pools: prefix_aware preserves vLLM KV
     # prefix caches while spilling over to least-loaded hosts via gpu_aware.
     - ROUTING_STRATEGY=${ROUTING_STRATEGY:-prefix_aware}
+    # Predictive GPU-aware throttling (off | observe | throttle | throttle_and_fallback).
+    # Defaults to observe so production records decisions without blocking traffic.
+    - THROTTLE_MODE=${THROTTLE_MODE:-observe}
     - REDIS_URL=${REDIS_URL:-}
     # The admin UI is served by the `frontend` service; the gateway serves API only.
     # Set SERVE_UI=true to have the gateways serve it again (no frontend service needed).

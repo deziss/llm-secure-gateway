@@ -9,6 +9,12 @@ import re
 import json
 from typing import Optional, Any
 
+from .guardrail_packs import (
+    evaluate_guardrail_packs,
+    list_guardrail_packs,
+    parse_enabled_packs,
+)
+
 logger = logging.getLogger(__name__)
 
 # Injection patterns grouped by severity
@@ -175,20 +181,20 @@ async def output_guardrail_state(session) -> tuple[bool, str]:
         return False, "block"
 
 
-def make_output_guardrail_fn() -> "callable":
+def make_output_guardrail_fn(enabled_packs: Optional[list[str]] = None) -> "callable":
     """Return a sync callable(text) -> GuardrailDecision for POST_CALL checks.
 
     Passed into ``stream_with_telemetry`` and the non-streaming output checks;
     keeps the streaming layer free of phase/enum imports.
     """
     def _check(text: str) -> GuardrailDecision:
-        return evaluate_guardrail(GuardrailPhase.POST_CALL, text)
+        return evaluate_guardrail(GuardrailPhase.POST_CALL, text, enabled_packs=enabled_packs)
     return _check
 
 
-def output_guardrail_fn():
+def output_guardrail_fn(enabled_packs: Optional[list[str]] = None):
     """Sync wrapper usable as a module-level test double."""
-    return make_output_guardrail_fn()
+    return make_output_guardrail_fn(enabled_packs=enabled_packs)
 
 
 def audit_guardrail_event(owner_id: Optional[str], model: Optional[str], decision: GuardrailDecision,
@@ -246,22 +252,63 @@ def extract_assistant_text(resp: Any) -> str:
     return "".join(p for p in parts if p)
 
 
+async def enabled_guardrail_packs(session, config_service=None) -> list[str]:
+    """Resolve enabled bundled guardrail pack IDs from ``GUARDRAIL_PACKS``.
+
+    Defaults to ``""`` (opt-in) so existing deployments and tests are unaffected
+    until an operator enables specific packs or ``all``.
+    """
+    try:
+        if config_service is None:
+            from ..services import config_service as _config_service
+            config_service = _config_service
+
+        raw = await config_service.get_setting(session, "GUARDRAIL_PACKS", "")
+        return parse_enabled_packs(raw)
+    except Exception as exc:  # pragma: no cover - config lookup must never break a request
+        logger.warning("Guardrail packs lookup failed: %s", exc)
+        return []
+
+
+def _extract_messages_text(messages: list[dict]) -> str:
+    parts: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        txt = _extract_text_from_content(msg.get("content"))
+        if txt:
+            parts.append(txt)
+    return "\n".join(parts)
+
+
 def evaluate_guardrail(
     phase: GuardrailPhase,
     payload: Any,
     sensitivity: str = "medium",
     fail_mode: str = "closed",
+    enabled_packs: Optional[list[str]] = None,
 ) -> GuardrailDecision:
     """Evaluate guardrail across specific phase."""
     try:
         if phase == GuardrailPhase.PRE_CALL:
             messages = payload if isinstance(payload, list) else []
             is_safe, conf, matches = check_prompt_injection(messages, sensitivity=sensitivity)
-            if not is_safe:
+            pack_matches = (
+                evaluate_guardrail_packs(phase, _extract_messages_text(messages), enabled_packs)
+                if enabled_packs
+                else []
+            )
+            if not is_safe or pack_matches:
+                all_matches = list(matches) + pack_matches
+                reason = (
+                    "Prompt injection detected in input messages"
+                    if not is_safe
+                    else f"Guardrail pack violation: {', '.join(sorted({m['pack_id'] for m in pack_matches}))}"
+                )
                 return GuardrailDecision(
                     action=GuardrailAction.BLOCK,
-                    reason="Prompt injection detected in input messages",
-                    matches=matches,
+                    reason=reason,
+                    matches=all_matches,
                 )
             return GuardrailDecision(action=GuardrailAction.ALLOW)
 
@@ -272,11 +319,18 @@ def evaluate_guardrail(
             for pat in DANGEROUS_TOOL_PATTERNS:
                 if pat.search(args_str):
                     matched.append(pat.pattern)
-            if matched:
+            pack_matches = (
+                evaluate_guardrail_packs(phase, args_str, enabled_packs)
+                if enabled_packs
+                else []
+            )
+            if matched or pack_matches:
                 return GuardrailDecision(
                     action=GuardrailAction.BLOCK,
-                    reason=f"Dangerous command pattern in tool arguments: {matched}",
-                    matches=matched,
+                    reason=f"Dangerous command pattern in tool arguments: {matched}"
+                    if matched
+                    else f"Guardrail pack violation in tool arguments: {', '.join(sorted({m['pack_id'] for m in pack_matches}))}",
+                    matches=matched + pack_matches,
                 )
             return GuardrailDecision(action=GuardrailAction.ALLOW)
 
@@ -286,11 +340,18 @@ def evaluate_guardrail(
             for pat in SENSITIVE_OUTPUT_PATTERNS:
                 if pat.search(text):
                     matched.append(pat.pattern)
-            if matched:
+            pack_matches = (
+                evaluate_guardrail_packs(phase, text, enabled_packs)
+                if enabled_packs
+                else []
+            )
+            if matched or pack_matches:
                 return GuardrailDecision(
                     action=GuardrailAction.BLOCK,
-                    reason=f"Sensitive secret pattern detected in response output",
-                    matches=matched,
+                    reason="Sensitive secret pattern detected in response output"
+                    if matched
+                    else f"Guardrail pack violation in response output: {', '.join(sorted({m['pack_id'] for m in pack_matches}))}",
+                    matches=matched + pack_matches,
                 )
             return GuardrailDecision(action=GuardrailAction.ALLOW)
 

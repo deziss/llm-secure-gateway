@@ -55,6 +55,7 @@ async def get_settings(
         "ENABLE_PII_MASKING": os.getenv("ENABLE_PII_MASKING", "false"),
         "ENABLE_GUARDRAILS": os.getenv("ENABLE_GUARDRAILS", "false"),
         "GUARDRAIL_SENSITIVITY": os.getenv("GUARDRAIL_SENSITIVITY", "medium"),
+        "GUARDRAIL_PACKS": os.getenv("GUARDRAIL_PACKS", ""),
         "GUARDRAIL_OUTPUT_ENABLED": os.getenv("GUARDRAIL_OUTPUT_ENABLED", ""),
         "GUARDRAIL_OUTPUT_ACTION": os.getenv("GUARDRAIL_OUTPUT_ACTION", "block"),
         "GUARDRAIL_OUTPUT_PII_MASKING": os.getenv("GUARDRAIL_OUTPUT_PII_MASKING", ""),
@@ -158,6 +159,20 @@ def _validate_support_setting(key: str, value: str) -> None:
         )
     if key == "SUPPORT_EMAIL" and ("@" not in v or " " in v):
         raise HTTPException(status_code=422, detail="SUPPORT_EMAIL must be a valid email address")
+
+
+@router.get("/settings/guardrail-packs")
+async def get_guardrail_packs(
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_admin),
+) -> dict:
+    """List bundled guardrail packs and the currently enabled pack IDs."""
+    from ..services.guardrails_service import enabled_guardrail_packs, list_guardrail_packs
+
+    return {
+        "packs": list_guardrail_packs(),
+        "enabled": await enabled_guardrail_packs(session),
+    }
 
 
 @router.patch("/settings/{key}")

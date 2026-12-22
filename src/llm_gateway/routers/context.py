@@ -11,9 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.models import Role
 from ..context import ContextStore, compact_messages, default_config, metrics_snapshot, rank_memories
-from ..context.settings import VALID_MODES, load_context_config
+from ..context.settings import (
+    VALID_MODES,
+    load_context_config,
+    resolve_effective_context_config,
+    validate_context_override,
+)
 from ..database import get_session
-from ..models import ContextSession, Owner
+from ..models import APIKey, ContextSession, Owner, _utcnow
 from .admin import require_admin, require_manager
 
 logger = logging.getLogger(__name__)
@@ -32,6 +37,19 @@ async def _allowed_owner_ids(session: AsyncSession, user: Any) -> Optional[set[s
         return None
     res = await session.execute(select(Owner.id).where(Owner.user_id == str(user.id)))
     return set(res.scalars().all())
+
+
+async def _owner_meta_map(session: AsyncSession, owner_ids: set[str]) -> dict[str, dict[str, Any]]:
+    """Batch-load owner metadata (project_name, owner_type) in a single IN query."""
+    if not owner_ids:
+        return {}
+    stmt = select(Owner.id, Owner.name, Owner.type).where(Owner.id.in_(owner_ids))
+    rows = (await session.execute(stmt)).all()
+    out: dict[str, dict[str, Any]] = {}
+    for oid, name, otype in rows:
+        type_val = otype.value if hasattr(otype, "value") else (str(otype) if otype is not None else None)
+        out[oid] = {"project_name": name, "owner_type": type_val}
+    return out
 
 
 async def _ensure_owner_access(session: AsyncSession, user: Any, owner_id: str) -> None:
@@ -72,6 +90,10 @@ class ContextSettingsIn(BaseModel):
     summary_model: Optional[str] = None
     embedding_model: Optional[str] = None
     tokenize_enabled: Optional[bool] = None
+
+
+class ContextOverrideIn(BaseModel):
+    config: Optional[dict[str, Any]] = None
 
 
 class CompactIn(BaseModel):
@@ -123,7 +145,7 @@ async def put_context_settings(
     from sqlmodel import select
 
     from .. import cache_bus
-    from ..models import SystemSetting, _utcnow
+    from ..models import SystemSetting
     from ..services.config_service import _settings_cache, get_config_service
 
     updates: dict[str, str] = {}
@@ -182,40 +204,50 @@ async def list_context_sessions(
     if owner_id is not None:
         await _ensure_owner_access(session, user, owner_id)
         items = await store.list_sessions(session, owner_id=owner_id, limit=limit)
-        return {"sessions": items, "count": len(items)}
-
-    allowed = await _allowed_owner_ids(session, user)
-    if allowed is None:
-        items = await store.list_sessions(session, owner_id=None, limit=limit)
-    elif not allowed:
-        items = []
-    elif len(allowed) == 1:
-        items = await store.list_sessions(session, owner_id=next(iter(allowed)), limit=limit)
     else:
-        stmt = (
-            select(ContextSession)
-            .where(ContextSession.owner_id.in_(allowed))
-            .order_by(desc(ContextSession.updated_at))
-            .limit(max(1, min(200, limit)))
-        )
-        rows = (await session.execute(stmt)).scalars().all()
-        items = [
-            {
-                "owner_id": r.owner_id,
-                "session_id": r.session_id,
-                "model": r.model,
-                "max_context_tokens": r.max_context_tokens,
-                "current_tokens": r.current_tokens,
-                "epoch": r.epoch,
-                "memory_version": r.memory_version,
-                "compaction_count": r.compaction_count,
-                "tokens_saved_total": r.tokens_saved_total,
-                "active_task": r.active_task,
-                "last_compaction_at": r.last_compaction_at.isoformat() if r.last_compaction_at else None,
-                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
-            }
-            for r in rows
-        ]
+        allowed = await _allowed_owner_ids(session, user)
+        if allowed is None:
+            items = await store.list_sessions(session, owner_id=None, limit=limit)
+        elif not allowed:
+            items = []
+        elif len(allowed) == 1:
+            items = await store.list_sessions(session, owner_id=next(iter(allowed)), limit=limit)
+        else:
+            stmt = (
+                select(ContextSession)
+                .where(ContextSession.owner_id.in_(allowed))
+                .order_by(desc(ContextSession.updated_at))
+                .limit(max(1, min(200, limit)))
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            items = [
+                {
+                    "owner_id": r.owner_id,
+                    "session_id": r.session_id,
+                    "api_key_prefix": r.api_key_prefix,
+                    "model": r.model,
+                    "max_context_tokens": r.max_context_tokens,
+                    "current_tokens": r.current_tokens,
+                    "epoch": r.epoch,
+                    "memory_version": r.memory_version,
+                    "compaction_count": r.compaction_count,
+                    "tokens_saved_total": r.tokens_saved_total,
+                    "active_task": r.active_task,
+                    "last_compaction_at": r.last_compaction_at.isoformat() if r.last_compaction_at else None,
+                    "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                }
+                for r in rows
+            ]
+
+    if items:
+        owner_ids = {str(it["owner_id"]) for it in items if it.get("owner_id")}
+        meta_map = await _owner_meta_map(session, owner_ids)
+        for it in items:
+            meta = meta_map.get(str(it.get("owner_id") or ""))
+            it["project_name"] = meta["project_name"] if meta else None
+            it["owner_type"] = meta["owner_type"] if meta else None
+            it.setdefault("api_key_prefix", None)
+
     return {"sessions": items, "count": len(items)}
 
 
@@ -231,6 +263,10 @@ async def get_context_session(
     state = await store.get_session_state(owner_id, session_id, db=session)
     if state is None:
         raise HTTPException(status_code=404, detail="Context session not found")
+    meta = (await _owner_meta_map(session, {owner_id})).get(owner_id)
+    state["project_name"] = meta["project_name"] if meta else None
+    state["owner_type"] = meta["owner_type"] if meta else None
+    state.setdefault("api_key_prefix", None)
     events = await store.list_events(session, owner_id=owner_id, session_id=session_id, limit=50)
     return {"session": state, "events": events}
 
@@ -410,3 +446,203 @@ async def delete_context_tenant(
         deleted=deleted,
     )
     return {"owner_id": owner_id, "deleted": deleted}
+
+
+@router.get("/overrides")
+async def list_context_overrides(
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """List all projects and API keys with explicit context_config overrides."""
+    allowed = await _allowed_owner_ids(session, user)
+    if allowed is not None and not allowed:
+        return {"projects": [], "keys": []}
+
+    owner_stmt = select(Owner).where(Owner.context_config.is_not(None))
+    key_stmt = select(APIKey).where(APIKey.context_config.is_not(None))
+    if allowed is not None:
+        owner_stmt = owner_stmt.where(Owner.id.in_(allowed))
+        key_stmt = key_stmt.where(APIKey.owner_id.in_(allowed))
+
+    owners = (await session.execute(owner_stmt)).scalars().all()
+    keys = (await session.execute(key_stmt)).scalars().all()
+
+    meta_map: dict[str, dict[str, Any]] = {
+        o.id: {
+            "project_name": o.name,
+            "owner_type": o.type.value if hasattr(o.type, "value") else (str(o.type) if o.type is not None else None),
+        }
+        for o in owners
+    }
+    missing_owner_ids = {k.owner_id for k in keys} - meta_map.keys()
+    if missing_owner_ids:
+        meta_map.update(await _owner_meta_map(session, missing_owner_ids))
+
+    projects = [
+        {
+            "owner_id": o.id,
+            "project_name": o.name,
+            "owner_type": meta_map[o.id]["owner_type"],
+            "config": o.context_config,
+        }
+        for o in owners
+        if isinstance(o.context_config, dict) and bool(o.context_config)
+    ]
+    key_entries = [
+        {
+            "prefix": k.prefix,
+            "owner_id": k.owner_id,
+            "project_name": (meta_map.get(k.owner_id) or {}).get("project_name"),
+            "is_active": k.is_active,
+            "config": k.context_config,
+        }
+        for k in keys
+        if isinstance(k.context_config, dict) and bool(k.context_config)
+    ]
+    return {"projects": projects, "keys": key_entries}
+
+
+@router.get("/projects/{owner_id}/config")
+async def get_project_context_config(
+    owner_id: str,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Return effective resolved context config for a project/owner."""
+    from ..services.config_service import get_config_service
+
+    owner = (await session.execute(select(Owner).where(Owner.id == owner_id))).scalars().first()
+    if owner is None:
+        raise HTTPException(status_code=404, detail="Owner not found")
+    await _ensure_owner_access(session, user, owner_id)
+
+    resolved = await resolve_effective_context_config(
+        get_config_service(), session, owner_id=owner_id
+    )
+    return {
+        **resolved,
+        "owner_id": owner.id,
+        "project_name": owner.name,
+    }
+
+
+@router.put("/projects/{owner_id}/config")
+async def put_project_context_config(
+    owner_id: str,
+    body: ContextOverrideIn,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Set or clear a project/owner context config override."""
+    from ..services.config_service import get_config_service
+
+    owner = (await session.execute(select(Owner).where(Owner.id == owner_id))).scalars().first()
+    if owner is None:
+        raise HTTPException(status_code=404, detail="Owner not found")
+    await _ensure_owner_access(session, user, owner_id)
+
+    try:
+        cleaned = validate_context_override(body.config)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    owner_id_val = owner.id
+    project_name = owner.name
+    owner.context_config = cleaned
+    owner.updated_at = _utcnow()
+    session.add(owner)
+    await session.commit()
+
+    _audit(
+        user,
+        "context_project_config_updated",
+        f"context_project:{owner_id_val}",
+        owner_id=owner_id_val,
+        cleared=cleaned is None,
+        override_keys=sorted(cleaned.keys()) if isinstance(cleaned, dict) else [],
+    )
+
+    resolved = await resolve_effective_context_config(
+        get_config_service(), session, owner_id=owner_id_val
+    )
+    return {
+        **resolved,
+        "owner_id": owner_id_val,
+        "project_name": project_name,
+    }
+
+
+@router.get("/keys/{prefix}/config")
+async def get_key_context_config(
+    prefix: str,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Return effective resolved context config for an API key."""
+    from ..services.config_service import get_config_service
+
+    key = (await session.execute(select(APIKey).where(APIKey.prefix == prefix))).scalars().first()
+    if key is None:
+        raise HTTPException(status_code=404, detail="API key not found")
+    await _ensure_owner_access(session, user, key.owner_id)
+
+    resolved = await resolve_effective_context_config(
+        get_config_service(), session, owner_id=key.owner_id, key_hash=key.key_hash
+    )
+    meta = (await _owner_meta_map(session, {key.owner_id})).get(key.owner_id)
+    return {
+        **resolved,
+        "prefix": key.prefix,
+        "owner_id": key.owner_id,
+        "project_name": meta["project_name"] if meta else None,
+    }
+
+
+@router.put("/keys/{prefix}/config")
+async def put_key_context_config(
+    prefix: str,
+    body: ContextOverrideIn,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Set or clear an API key context config override."""
+    from ..services.config_service import get_config_service
+
+    key = (await session.execute(select(APIKey).where(APIKey.prefix == prefix))).scalars().first()
+    if key is None:
+        raise HTTPException(status_code=404, detail="API key not found")
+    await _ensure_owner_access(session, user, key.owner_id)
+
+    try:
+        cleaned = validate_context_override(body.config)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    key_prefix = key.prefix
+    key_owner_id = key.owner_id
+    key_hash = key.key_hash
+    key.context_config = cleaned
+    key.updated_at = _utcnow()
+    session.add(key)
+    await session.commit()
+
+    _audit(
+        user,
+        "context_key_config_updated",
+        f"context_key:{key_prefix}",
+        owner_id=key_owner_id,
+        prefix=key_prefix,
+        cleared=cleaned is None,
+        override_keys=sorted(cleaned.keys()) if isinstance(cleaned, dict) else [],
+    )
+
+    resolved = await resolve_effective_context_config(
+        get_config_service(), session, owner_id=key_owner_id, key_hash=key_hash
+    )
+    meta = (await _owner_meta_map(session, {key_owner_id})).get(key_owner_id)
+    return {
+        **resolved,
+        "prefix": key_prefix,
+        "owner_id": key_owner_id,
+        "project_name": meta["project_name"] if meta else None,
+    }

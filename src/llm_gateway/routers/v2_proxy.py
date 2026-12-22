@@ -141,10 +141,17 @@ async def direct_proxy(
     if isinstance(body, dict) and "messages" in body:
         enable_guardrails = await config_service.get_setting(session, "ENABLE_GUARDRAILS", "false")
         if str(enable_guardrails).lower() == "true":
-            from ..services.guardrails_service import evaluate_guardrail, GuardrailPhase
+            from ..services.guardrails_service import (
+                evaluate_guardrail, GuardrailPhase, enabled_guardrail_packs,
+            )
             sensitivity = await config_service.get_setting(session, "GUARDRAIL_SENSITIVITY", "medium")
-            decision = evaluate_guardrail(GuardrailPhase.PRE_CALL, body["messages"],
-                                          sensitivity=sensitivity)
+            packs = await enabled_guardrail_packs(session, config_service=config_service)
+            decision = evaluate_guardrail(
+                GuardrailPhase.PRE_CALL,
+                body["messages"],
+                sensitivity=sensitivity,
+                enabled_packs=packs,
+            )
             if not decision.is_allowed:
                 logger.warning("Guardrail blocked /direct request: %s", decision.matches)
                 raise HTTPException(status_code=400, detail=f"Guardrail violation: {decision.reason}")
@@ -545,12 +552,20 @@ async def dynamic_proxy(
     if isinstance(body, dict) and "messages" in body:
         enable_guardrails = await config_service.get_setting(session, "ENABLE_GUARDRAILS", "false")
         if str(enable_guardrails).lower() == "true":
-            from ..services.guardrails_service import check_prompt_injection
+            from ..services.guardrails_service import (
+                evaluate_guardrail, GuardrailPhase, enabled_guardrail_packs,
+            )
             sensitivity = await config_service.get_setting(session, "GUARDRAIL_SENSITIVITY", "medium")
-            is_safe, _, matches = check_prompt_injection(body["messages"], sensitivity=sensitivity)
-            if not is_safe:
-                logger.warning("Prompt injection blocked: %s", matches)
-                raise HTTPException(status_code=400, detail="Request blocked by safety guardrails: prompt injection detected")
+            packs = await enabled_guardrail_packs(session, config_service=config_service)
+            decision = evaluate_guardrail(
+                GuardrailPhase.PRE_CALL,
+                body["messages"],
+                sensitivity=sensitivity,
+                enabled_packs=packs,
+            )
+            if not decision.is_allowed:
+                logger.warning("Guardrail blocked request: %s", decision.matches)
+                raise HTTPException(status_code=400, detail=f"Guardrail violation: {decision.reason}")
 
         enable_pii = await config_service.get_setting(session, "ENABLE_PII_MASKING", "false")
         if str(enable_pii).lower() == "true":
@@ -739,6 +754,34 @@ async def dynamic_proxy(
             span, model=model or "unknown", provider=provider, operation="chat",
             server_name=backend.name, server_type=backend_type_name(backend), user_id=owner_id,
         )
+        from .throttle import admit_or_fallback, record_throttle_completion, release_throttle_ticket
+        _throttle_ticket = None
+        _throttle_handed_off = False
+        _tgate = await admit_or_fallback(
+            session=session,
+            config_service=config_service,
+            backend=backend,
+            model=model or "unknown",
+            body=body,
+            owner_id=owner_id,
+            is_admin_ui=is_admin_ui,
+            headers=headers,
+            request=request,
+        )
+        _throttle_ticket = _tgate.ticket
+        ctx_report.update(_tgate.response_headers)
+        if _tgate.fallback_action:
+            backend = _tgate.backend
+            model = _tgate.model
+            body = _tgate.body
+            headers = _tgate.headers
+            body = inject_stream_usage(body, backend_type_name(backend))
+            span.set_attribute("throttle.action", _tgate.fallback_action)
+            span.set_attribute("backend.name", backend.name)
+            span.set_attribute("backend.url", backend.base_url)
+            span.set_attribute("model", model or "unknown")
+            span.set_attribute("llm.model_name", model or "unknown")
+
         from ..observability.agents import extract_run_context
         run_ctx = extract_run_context(request.headers, body if isinstance(body, dict) else None,
                                       agent_name, owner_id)
@@ -777,6 +820,7 @@ async def dynamic_proxy(
                     record_context_reject(backend, model or "unknown", path, owner_id)
                     track_done(tracker, success=False, status_code=400, error_type="bad_request")
                     span.end()
+                    await release_throttle_ticket(_throttle_ticket)
                     return ctx.reject
                 if ctx.action != "none":
                     backend, model, headers, body = ctx.backend, ctx.model, ctx.headers, ctx.body
@@ -815,6 +859,12 @@ async def dynamic_proxy(
             enable_spend = await config_service.get_setting(session, "ENABLE_SPEND_TRACKING", "true")
 
             async def on_stream_complete(in_tokens: int, out_tokens: int, chunks: list[bytes], cancelled: bool = False):
+                await release_throttle_ticket(_throttle_ticket)
+                record_throttle_completion(
+                    backend.name,
+                    served_model,
+                    success=(not cancelled and r.status_code < 400),
+                )
                 _record_cache_usage_from_chunks(chunks, is_streaming)
                 if str(enable_spend).lower() == "true":
                     try:
@@ -853,6 +903,11 @@ async def dynamic_proxy(
                     except Exception as e:
                         logger.debug("Failed to store cache: %s", e)
 
+            async def _finish_v2_proxy(trk, tkt):
+                if trk is not None:
+                    finish_open_tracker(trk)
+                await release_throttle_ticket(tkt)
+
             from ..proxy_helpers import output_guardrail_kwargs, output_pii_kwargs
             _gen = stream_with_telemetry(
                 r, start_time, used_url, served_model, path, owner_id, span, client,
@@ -882,14 +937,17 @@ async def dynamic_proxy(
             if _tts_plan is not None and translation_mode == "none":
                 _gen = audio_bridge.wrap_response(_gen, _tts_plan, status_code=r.status_code, **_image_ctx)
                 _resp_headers[audio_bridge.TTS_HEADER] = _tts_plan["model"]
+            _throttle_handed_off = True
             return StreamingResponse(
                 _gen,
                 status_code=r.status_code,
                 headers=_resp_headers,
-                background=BackgroundTask(finish_open_tracker, tracker),
+                background=BackgroundTask(_finish_v2_proxy, tracker, _throttle_ticket),
             )
 
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RequestError) as exc:
+            await release_throttle_ticket(_throttle_ticket)
+            record_throttle_completion(backend.name, model or "unknown", success=False)
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(exc)))
             duration = time.time() - start_time
             track_done(tracker, success=False, status_code=502, error_type="upstream_failure")
@@ -906,6 +964,8 @@ async def dynamic_proxy(
             )
 
     except Exception as e:
+        if "_throttle_handed_off" in locals() and not _throttle_handed_off:
+            await release_throttle_ticket(_throttle_ticket)
         if tracker is not None and not tracker.finished:
             track_done(tracker, success=False, status_code=500, error_type="upstream_failure")
             record_request_metrics(

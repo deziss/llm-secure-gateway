@@ -150,17 +150,17 @@ const AdminObserveAlertsRoute = AdminObserveAlertsRouteImport.update({
   path: '/observe/alerts',
   getParentRoute: () => AdminRoute,
 } as any)
+const AdminObserveContextRoute = AdminObserveContextRouteImport.update({
+  id: '/observe/context',
+  path: '/observe/context',
+  getParentRoute: () => AdminRoute,
+} as any)
 const AdminObserveInfrastructureRoute =
   AdminObserveInfrastructureRouteImport.update({
     id: '/observe/infrastructure',
     path: '/observe/infrastructure',
     getParentRoute: () => AdminRoute,
   } as any)
-const AdminObserveContextRoute = AdminObserveContextRouteImport.update({
-  id: '/observe/context',
-  path: '/observe/context',
-  getParentRoute: () => AdminRoute,
-} as any)
 const AdminObserveTracesRoute = AdminObserveTracesRouteImport.update({
   id: '/observe/traces',
   path: '/observe/traces',
@@ -562,18 +562,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminObserveAlertsRouteImport
       parentRoute: typeof AdminRoute
     }
-    '/_admin/observe/infrastructure': {
-      id: '/_admin/observe/infrastructure'
-      path: '/observe/infrastructure'
-      fullPath: '/observe/infrastructure'
-      preLoaderRoute: typeof AdminObserveInfrastructureRouteImport
-      parentRoute: typeof AdminRoute
-    }
     '/_admin/observe/context': {
       id: '/_admin/observe/context'
       path: '/observe/context'
       fullPath: '/observe/context'
       preLoaderRoute: typeof AdminObserveContextRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/observe/infrastructure': {
+      id: '/_admin/observe/infrastructure'
+      path: '/observe/infrastructure'
+      fullPath: '/observe/infrastructure'
+      preLoaderRoute: typeof AdminObserveInfrastructureRouteImport
       parentRoute: typeof AdminRoute
     }
     '/_admin/observe/traces': {

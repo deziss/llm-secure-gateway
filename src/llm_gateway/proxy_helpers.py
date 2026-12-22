@@ -1708,20 +1708,21 @@ async def output_guardrail_kwargs(session, *, model: str = "") -> Dict[str, Any]
     and an audit callback.
     """
     from .services.guardrails_service import (
-        output_guardrail_state, make_output_guardrail_fn, audit_guardrail_event,
+        output_guardrail_state, enabled_guardrail_packs, make_output_guardrail_fn, audit_guardrail_event,
     )
 
     enabled, action = await output_guardrail_state(session)
     if not enabled:
         return {}
 
+    packs = await enabled_guardrail_packs(session)
     owner_id = ""
 
     def _on_violation(decision):
         audit_guardrail_event(owner_id or None, model or None, decision, where="stream_output")
 
     return {
-        "output_guardrail": make_output_guardrail_fn(),
+        "output_guardrail": make_output_guardrail_fn(enabled_packs=packs),
         "output_guardrail_action": action,
         "on_output_violation": _on_violation,
     }
@@ -1782,7 +1783,7 @@ async def check_response_guardrail(session, response_obj: Any, *, model: str = "
     redacted replacement response body when sensitive content was detected.
     """
     from .services.guardrails_service import (
-        output_guardrail_state, evaluate_guardrail, GuardrailPhase,
+        output_guardrail_state, enabled_guardrail_packs, evaluate_guardrail, GuardrailPhase,
         GuardrailAction, extract_assistant_text, audit_guardrail_event, GUARDRAIL_NOTICE,
     )
 
@@ -1793,7 +1794,8 @@ async def check_response_guardrail(session, response_obj: Any, *, model: str = "
         text = extract_assistant_text(response_obj)
         if not text:
             return None
-        decision = evaluate_guardrail(GuardrailPhase.POST_CALL, text)
+        packs = await enabled_guardrail_packs(session)
+        decision = evaluate_guardrail(GuardrailPhase.POST_CALL, text, enabled_packs=packs)
         if decision.is_allowed:
             return None
         audit_guardrail_event(None, model or None, decision, where=where)

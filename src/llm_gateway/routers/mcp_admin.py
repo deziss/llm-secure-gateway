@@ -30,6 +30,13 @@ from ..mcp.governance import EFFECTS, SUBJECT_KEY, SUBJECT_OWNER, invalidate_rul
 from ..mcp.models import McpServer, McpTool, McpToolPermission, McpUpstreamToken
 from ..mcp.quota import check_mcp_server_quota, mcp_server_limit
 from ..mcp.ssrf import SSRFError, effective_allow_private, private_upstreams_enabled, validate_url
+from ..mcp.stdio import (
+    STDIO_CONFIG_KEYS,
+    StdioUpstreamError,
+    stdio_enabled,
+    validate_stdio_command,
+    validate_stdio_env,
+)
 from ..mcp.upstream_auth import (
     AUTH_MODES,
     AUTH_MODES_OAUTH,
@@ -96,12 +103,17 @@ class ServerIn(BaseModel):
     slug: str = Field(min_length=1, max_length=32)
     name: Optional[str] = Field(default=None, max_length=128)
     description: Optional[str] = Field(default=None, max_length=1024)
-    url: str = Field(min_length=1, max_length=2048)
+    url: Optional[str] = Field(default=None, max_length=2048)
+    transport: Literal["streamable-http", "sse", "stdio"] = "streamable-http"
     enabled: bool = True
     auth_mode: str = "none"
     header_name: Optional[str] = None
     secret: Optional[str] = None
     oauth: Optional[OAuthSettings] = None
+    stdio_command: Optional[str] = Field(default=None, max_length=1024)
+    stdio_args: Optional[list[str]] = None
+    stdio_cwd: Optional[str] = Field(default=None, max_length=1024)
+    stdio_env: Optional[dict[str, str]] = None
     allow_private: bool = False
     default_effect: Literal["allow", "deny"] = "deny"
     timeout_s: float = Field(default=30.0, ge=1, le=300)
@@ -113,11 +125,16 @@ class ServerPatch(BaseModel):
     name: Optional[str] = Field(default=None, max_length=128)
     description: Optional[str] = Field(default=None, max_length=1024)
     url: Optional[str] = Field(default=None, max_length=2048)
+    transport: Optional[Literal["streamable-http", "sse", "stdio"]] = None
     enabled: Optional[bool] = None
     auth_mode: Optional[str] = None
     header_name: Optional[str] = None
     secret: Optional[str] = None
     oauth: Optional[OAuthSettings] = None
+    stdio_command: Optional[str] = Field(default=None, max_length=1024)
+    stdio_args: Optional[list[str]] = None
+    stdio_cwd: Optional[str] = Field(default=None, max_length=1024)
+    stdio_env: Optional[dict[str, str]] = None
     allow_private: Optional[bool] = None
     default_effect: Optional[Literal["allow", "deny"]] = None
     timeout_s: Optional[float] = Field(default=None, ge=1, le=300)
@@ -144,7 +161,9 @@ class PermissionIn(BaseModel):
 def _server_out(s: McpServer, *, active: Optional[bool] = None, tool_counts: Optional[dict] = None) -> dict:
     stored = decrypt_secrets(s.secrets_enc) if s.secrets_enc else {}
     secret = stored.get("value") or stored.get("client_secret")
+    stdio_env = stored.get("stdio_env") if isinstance(stored.get("stdio_env"), dict) else {}
     cfg = s.auth_config or {}
+    is_stdio = s.transport == "stdio"
     return {
         "id": s.id,
         "slug": s.slug,
@@ -156,9 +175,14 @@ def _server_out(s: McpServer, *, active: Optional[bool] = None, tool_counts: Opt
         "transport": s.transport,
         "auth_mode": s.auth_mode,
         "header_name": (s.auth_config or {}).get("header_name"),
-        "has_secret": bool(secret),
+        "has_secret": bool(secret or (is_stdio and stdio_env)),
         "secret": mask_secret(secret) if secret else None,
         "oauth": {k: cfg[k] for k in OAUTH_CONFIG_KEYS if cfg.get(k)} if s.auth_mode in AUTH_MODES_OAUTH else None,
+        "stdio_command": cfg.get("stdio_command") if is_stdio else None,
+        "stdio_args": list(cfg.get("stdio_args") or []) if is_stdio else None,
+        "stdio_cwd": cfg.get("stdio_cwd") if is_stdio else None,
+        "stdio_env_keys": sorted(stdio_env.keys()) if is_stdio else [],
+        "stdio_upstreams_enabled": stdio_enabled(),
         "per_user": s.auth_mode in PER_USER_MODES,
         "allow_private": s.allow_private,
         "private_upstreams_enabled": private_upstreams_enabled(),
@@ -229,17 +253,74 @@ def _clean_oauth(server: McpServer, oauth: Optional[OAuthSettings]) -> dict:
     return cfg
 
 
+def _apply_stdio(
+    server: McpServer,
+    *,
+    stdio_command: Optional[str],
+    stdio_args: Optional[list[str]],
+    stdio_cwd: Optional[str],
+    stdio_env: Optional[dict[str, str]],
+    provided_fields: set[str],
+) -> None:
+    prev_cfg = dict(server.auth_config or {})
+    prev_stored = decrypt_secrets(server.secrets_enc) if server.secrets_enc else {}
+    prev_env = prev_stored.get("stdio_env") if isinstance(prev_stored.get("stdio_env"), dict) else {}
+
+    cmd = stdio_command if "stdio_command" in provided_fields else prev_cfg.get("stdio_command")
+    args = stdio_args if "stdio_args" in provided_fields else prev_cfg.get("stdio_args")
+    cwd = stdio_cwd if "stdio_cwd" in provided_fields else prev_cfg.get("stdio_cwd")
+
+    try:
+        clean_cmd, clean_args, clean_cwd = validate_stdio_command(cmd, args, cwd)
+    except StdioUpstreamError as exc:
+        raise HTTPException(status_code=exc.status if exc.status in (400, 403) else 400, detail=str(exc)) from exc
+
+    new_env: dict[str, str] = dict(prev_env)
+    if "stdio_env" in provided_fields:
+        if stdio_env is None:
+            new_env = {}
+        else:
+            try:
+                validated_env = validate_stdio_env(stdio_env)
+            except StdioUpstreamError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            merged: dict[str, str] = {}
+            for k, v in validated_env.items():
+                if is_masked(v) and k in prev_env:
+                    merged[k] = str(prev_env[k])
+                else:
+                    merged[k] = v
+            new_env = merged
+
+    cfg = {k: v for k, v in prev_cfg.items() if k not in STDIO_CONFIG_KEYS}
+    cfg["stdio_command"] = clean_cmd
+    cfg["stdio_args"] = clean_args
+    if clean_cwd:
+        cfg["stdio_cwd"] = clean_cwd
+    server.auth_config = cfg
+
+    stored = {k: v for k, v in prev_stored.items() if k != "stdio_env"}
+    if new_env:
+        stored["stdio_env"] = new_env
+    server.secrets_enc = encrypt_secrets(stored) if stored else None
+
+
 def _apply_auth(server: McpServer, mode: Optional[str], header_name: Optional[str], secret: Optional[str],
                 oauth: Optional[OAuthSettings] = None) -> None:
     prev_mode = server.auth_mode
+    prev_cfg = dict(server.auth_config or {})
+    prev_stored = decrypt_secrets(server.secrets_enc) if server.secrets_enc else {}
+    stdio_cfg = {k: prev_cfg[k] for k in STDIO_CONFIG_KEYS if k in prev_cfg} if server.transport == "stdio" else {}
+    stdio_env = prev_stored.get("stdio_env") if (server.transport == "stdio" and isinstance(prev_stored.get("stdio_env"), dict)) else None
+
     if mode is not None:
         mode = mode.strip().lower()
         if mode not in AUTH_MODES:
             raise HTTPException(status_code=422, detail=f"Unknown auth mode '{mode}'")
         server.auth_mode = mode
     if server.auth_mode == "none":
-        server.auth_config = {}
-        server.secrets_enc = None
+        server.auth_config = dict(stdio_cfg)
+        server.secrets_enc = encrypt_secrets({"stdio_env": stdio_env}) if stdio_env else None
         return
     new_secret = secret is not None and str(secret).strip() and not is_masked(str(secret))
     if server.auth_mode in AUTH_MODES_OAUTH:
@@ -264,6 +345,9 @@ def _apply_auth(server: McpServer, mode: Optional[str], header_name: Optional[st
             raise HTTPException(status_code=422, detail="Set the client ID the upstream registered for the gateway")
         if cfg.get("authorization_endpoint") and not cfg.get("token_endpoint"):
             raise HTTPException(status_code=422, detail="An authorization endpoint override needs a token endpoint")
+        cfg.update(stdio_cfg)
+        if stdio_env:
+            stored["stdio_env"] = stdio_env
         server.auth_config = cfg
         server.secrets_enc = encrypt_secrets(stored)
         return
@@ -271,13 +355,19 @@ def _apply_auth(server: McpServer, mode: Optional[str], header_name: Optional[st
     if prev_mode != "static":
         server.auth_config, server.secrets_enc = {}, None
     try:
-        if header_name is not None or not (server.auth_config or {}).get("header_name"):
-            server.auth_config = {"header_name": validate_header_name(header_name or "Authorization")}
+        new_cfg = dict(server.auth_config or {})
+        if header_name is not None or not new_cfg.get("header_name"):
+            new_cfg["header_name"] = validate_header_name(header_name or "Authorization")
+        new_cfg.update(stdio_cfg)
+        server.auth_config = new_cfg
         if new_secret:
-            server.secrets_enc = encrypt_secrets({"value": validate_header_value(str(secret).strip())})
+            new_stored: dict[str, Any] = {"value": validate_header_value(str(secret).strip())}
+            if stdio_env:
+                new_stored["stdio_env"] = stdio_env
+            server.secrets_enc = encrypt_secrets(new_stored)
     except UpstreamAuthError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not server.secrets_enc:
+    if not server.secrets_enc or not decrypt_secrets(server.secrets_enc).get("value"):
         raise HTTPException(status_code=422, detail="Static auth needs a header value (the credential)")
 
 
@@ -342,11 +432,18 @@ async def create_mcp_server(body: ServerIn, session: AsyncSession = Depends(get_
     check_mcp_server_quota(await registry.count_servers(session))
     if await registry.get_server(session, slug) is not None:
         raise HTTPException(status_code=409, detail=f"MCP server '{slug}' already exists")
+    if body.transport == "stdio":
+        url = (body.url or "").strip() or f"stdio://{slug}"
+    else:
+        if not body.url or not body.url.strip():
+            raise HTTPException(status_code=422, detail=f"url is required for transport '{body.transport}'")
+        url = _check_url(body.url, body.allow_private)
     server = McpServer(
         slug=slug,
         name=(body.name or slug).strip() or slug,
         description=body.description,
-        url=_check_url(body.url, body.allow_private),
+        url=url,
+        transport=body.transport,
         enabled=body.enabled,
         allow_private=body.allow_private,
         default_effect=body.default_effect,
@@ -358,11 +455,21 @@ async def create_mcp_server(body: ServerIn, session: AsyncSession = Depends(get_
         capabilities={},
         created_by=_who(user),
     )
-    _apply_auth(server, body.auth_mode, body.header_name, body.secret, body.oauth)
+    if body.transport == "stdio":
+        _apply_stdio(
+            server,
+            stdio_command=body.stdio_command,
+            stdio_args=body.stdio_args,
+            stdio_cwd=body.stdio_cwd,
+            stdio_env=body.stdio_env,
+            provided_fields=set(body.model_fields_set),
+        )
+    else:
+        _apply_auth(server, body.auth_mode, body.header_name, body.secret, body.oauth)
     session.add(server)
     await session.commit()
     await session.refresh(server)
-    _audit(user, "mcp.server.created", f"mcp:{slug}", url=server.url, auth_mode=server.auth_mode)
+    _audit(user, "mcp.server.created", f"mcp:{slug}", url=server.url, transport=server.transport, auth_mode=server.auth_mode)
     refresh_error = None
     if body.refresh and server.enabled:
         try:
@@ -388,17 +495,45 @@ async def update_mcp_server(slug: str, body: ServerPatch, session: AsyncSession 
                             user=Depends(require_manager)) -> dict:
     server = await _get_or_404(session, slug)
     data = body.model_dump(exclude_unset=True)
+    prev_url, prev_mode, prev_transport = server.url, server.auth_mode, server.transport
+    next_transport = data["transport"] if "transport" in data and data["transport"] is not None else prev_transport
+    next_url = data["url"] if "url" in data and data["url"] else prev_url
+
+    # Validate transport/url transitions before mutating ORM attributes.
+    if next_transport == "stdio":
+        if not next_url or not next_url.startswith("stdio://"):
+            if "url" not in data or not data["url"]:
+                next_url = f"stdio://{server.slug}"
+    else:
+        if prev_transport == "stdio" and (not data.get("url") and next_url.startswith("stdio://")):
+            raise HTTPException(status_code=422, detail=f"url is required when switching to transport '{next_transport}'")
+        next_allow_private = data["allow_private"] if data.get("allow_private") is not None else server.allow_private
+        # Re-vet the URL whenever it or the private flag changed.
+        next_url = _check_url(next_url, next_allow_private)
+
     for field in ("name", "description", "enabled", "default_effect", "timeout_s", "max_response_bytes", "allow_private"):
         if field in data and data[field] is not None:
             setattr(server, field, data[field])
-    prev_url, prev_mode = server.url, server.auth_mode
-    if "url" in data and data["url"]:
-        server.url = data["url"]
-    # Re-vet the URL whenever it or the private flag changed.
-    server.url = _check_url(server.url, server.allow_private)
-    if any(k in data for k in ("auth_mode", "header_name", "secret", "oauth")):
-        _apply_auth(server, data.get("auth_mode"), data.get("header_name"), data.get("secret"), body.oauth)
-    if server.url != prev_url or server.auth_mode != prev_mode:
+    server.transport = next_transport
+    server.url = next_url
+
+    if server.transport == "stdio":
+        if (
+            prev_transport != "stdio"
+            or any(k in data for k in ("stdio_command", "stdio_args", "stdio_cwd", "stdio_env"))
+        ):
+            _apply_stdio(
+                server,
+                stdio_command=data.get("stdio_command"),
+                stdio_args=data.get("stdio_args"),
+                stdio_cwd=data.get("stdio_cwd"),
+                stdio_env=data.get("stdio_env"),
+                provided_fields=set(data.keys()),
+            )
+    else:
+        if any(k in data for k in ("auth_mode", "header_name", "secret", "oauth")):
+            _apply_auth(server, data.get("auth_mode"), data.get("header_name"), data.get("secret"), body.oauth)
+    if server.url != prev_url or server.auth_mode != prev_mode or server.transport != prev_transport:
         # Stored per-user tokens were issued for the old upstream / mode.
         await _drop_upstream_tokens(session, server.id)
     server.updated_at = _utcnow()

@@ -1,6 +1,7 @@
 import { queryOptions } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 
+export type McpTransport = "streamable-http" | "sse" | "stdio";
 export type AuthMode = "none" | "static" | "client_credentials" | "oauth_user" | "token_exchange";
 
 /** Non-secret settings of the OAuth upstream modes (the client secret travels as `secret`). */
@@ -30,7 +31,7 @@ export interface McpServer {
   enabled: boolean;
   /** Enabled and within the license quota (the oldest N after a downgrade). */
   active: boolean | null;
-  transport: string;
+  transport: McpTransport | string;
   auth_mode: AuthMode | string;
   header_name: string | null;
   has_secret: boolean;
@@ -38,6 +39,12 @@ export interface McpServer {
   secret: string | null;
   /** OAuth modes only. */
   oauth?: McpOAuthSettings | null;
+  /** stdio transport only. */
+  stdio_command?: string | null;
+  stdio_args?: string[] | null;
+  stdio_cwd?: string | null;
+  stdio_env_keys?: string[];
+  stdio_upstreams_enabled?: boolean;
   /** oauth_user / token_exchange: the upstream credential belongs to each user. */
   per_user?: boolean;
   allow_private: boolean;
