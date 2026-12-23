@@ -81,9 +81,11 @@ _RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
            "ray.core.worker")),
 )
 
-# Ray Serve CLI pairs: `serve run app:graph` / `serve deploy config.yaml` start Serve under Ray.
+# Ray Serve CLI pairs: `serve run app:graph` / `serve deploy config.yaml` / `serve start` start Serve under Ray.
 # Only the adjacent pair counts, so a bare "serve" argument does not make a process a Ray one.
-_RAY_SERVE_PAIRS = frozenset(("serve run", "serve deploy"))
+_RAY_SERVE_PAIRS = frozenset(("serve run", "serve deploy", "serve start"))
+# Internal Ray control/dashboard/client ports that do not serve /v1/models and should not burn probe budget.
+_RAY_INTERNAL_PORTS = frozenset((6379, 8265, 10001))
 
 # Which engines expose which Prometheus path. Ollama reports per-model memory on /api/ps,
 # everything else runs the usual /metrics.
@@ -129,12 +131,12 @@ PROBE_TIMEOUT_SECONDS = 1.5
 ENGINE_HIT_TTL_SECONDS = 60.0
 ENGINE_MISS_TTL_SECONDS = 15.0
 LISTEN_PORTS_TTL_SECONDS = 10.0
-MAX_WALK_PIDS = 400
+MAX_WALK_PIDS = 2048
 MAX_ENGINES = 64
 MAX_MODELS = 32
 MAX_PIDS = 40
 MAX_PORTS = 16
-MAX_PROBES_PER_REFRESH = 8
+MAX_PROBES_PER_REFRESH = 16
 MAX_PROBE_PIDS = 48
 MAX_ANCESTOR_DEPTH = MAX_PARENT_DEPTH + 4  # gpu child (4 hops) + driver/worker/supervisor hops
 LISTEN_STATUSES = frozenset(("LISTEN", "LISTEN6"))
@@ -864,7 +866,10 @@ class Discovery:
         runtime = group.get("runtime")
         models: list[str] = []
         source: Optional[str] = None
-        for url in [f"http://127.0.0.1:{port}" for port in ports]:
+        for port in ports:
+            if (kind == RAY or runtime == RAY) and port in _RAY_INTERNAL_PORTS:
+                continue
+            url = f"http://127.0.0.1:{port}"
             if not budget.can_probe():
                 break
             budget.spend()

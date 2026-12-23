@@ -1,3 +1,25 @@
+## [2.14.1] - 2026-12-23
+
+Release Notes: Fixes for **blank uPlot charts & CSP errors**, **Port access `egress —` / `0 hits` blind spots** (`sock.getsockname()`, Redis-shared `url_ledger`, `ESTABLISHED` `active_peers` & `TIME_WAIT` short-lived peer tracking, **unattributed GPU load** detection), **Ray Serve / process `ENGINE` labeling** (`VLLM::Worker_*`, `EngineCore`, `StageEngine`), plus the P2 live wiring of `guardrail_external.py` and `kv_events` API/`prefix_aware` routing (`9e10feb`). Gateway, frontend and `llm-gpu-agent` are 2.14.1; no migration.
+
+### 🐛 Fixed
+
+- **Port access `egress_ip_for()` always returning `None` (`src/llm_gateway/services/port_access_service.py`)**: replaced `getattr(sock, "sockname", ("", 0))[0]` with `sock.getsockname()[0]` (keeping `OSError` route fallback).
+- **Keep-alive & short-lived connection blindness (`agent/llm_gpu_agent/portwatch.py`, `port_access_service.py`)**:
+  - Tracked and classified `active_peers` (`ESTABLISHED`, `active_connections`) and `time_wait_peers` (`TIME_WAIT`/`SYN_RECV`, `recent_time_wait`) immediately — including on the first poll and when `hits == 0`.
+  - Unwrapped IPv4-mapped IPv6 addresses (`::ffff:10.7.10.25` → `10.7.10.25`) in `normalize_ip()` / `is_trusted()` and handled `LISTEN6`.
+- **Multi-replica `url_ledger` blind spot (`src/llm_gateway/services/url_ledger.py`)**: mirrored routed URLs non-blockingly into bounded Redis sorted set `gw:url_ledger` (fail-open to in-memory deque) and merged deduplicated entries across replicas.
+- **Unattributed GPU load & unwatched port hints (`port_access_service.py`, `tab-alerts.tsx`)**: added `detect_unattributed_gpu_load()` flagging GPUs at `util_pct >= 80%` with near-zero gateway-side traffic (elevates severity to `unattributed_gpu_load`), and surfaced `port_watch_hint` for unwatched server ports (e.g. `Kokoro159 :8002`).
+- **Process `ENGINE` column & Ray Serve discovery (`agent/llm_gpu_agent/procs.py`, `app.py`, `engines.py`)**: added `engine_hint()` / `resolve_engine()` fallback (when `engines is not None`) so `VLLM::Worker_*`, `EngineCore`, and `StageEngine` display `vllm`; added `"serve start"`, raised `MAX_WALK_PIDS` (`400 → 2048`) and `MAX_PROBES_PER_REFRESH` (`8 → 16`), and skipped HTTP-probing Ray internal ports (`6379`, `8265`, `10001`).
+- **Blank uPlot charts & CSP errors (`frontend/src/components/chart/uplot-chart.tsx`, `charts.tsx`, `model-detail-page.tsx`, `main.tsx`)**:
+  - Added `minHeight: height`, non-zero `ResizeObserver` guard (prevents `0px` canvas collapse), `sanitizeData()`, `try/catch` + `.catch()` error fallback, guarded `barsPath`/`smoothPath`, and `rgbaToken()` replacing `color-mix(in oklab, ...)` canvas fills.
+  - Enabled Zod v4 `z.config({ jitless: true })` before dynamic `import("@/router")` so `script-src 'self'` stays strict without Firefox `Missing 'unsafe-eval'` errors.
+
+### ✨ Added (from `9e10feb`)
+
+- Wired `evaluate_external_guardrail` (`GUARDRAIL_EXTERNAL_URL`) after local `evaluate_guardrail` on all 4 `PRE_CALL` proxy paths (`routers/proxy.py`, `routers/v2_proxy.py`).
+- Added `GET/POST /admin/routing/kv-events` (`routers/kv_events.py`) and integrated `KvEventStore` lookup into `prefix_aware` routing (`routing/prefix_aware.py`).
+
 ## [2.14.0] - 2026-12-22
 
 Release Notes: Selective **password-session revocation on SSO-only** (+ `POST /admin/users/{id}/revoke-sessions`, zero migration), **MCP `/mcp` aggregation** of `prompts/*` and `resources/*` (+ optional `@modelcontextprotocol/inspector` CI job), **103/117** provider presets verified (`3` deprecated, `11` unverified), zero-dep **external ML guardrail sidecar adapter** (`guardrail_external.py`) and **KV-events tracker** (`routing/kv_events.py`), plus `docs/COMPLIANCE_MAPPING.md` and synced `docs/GATEWAY_COMPARISON.md`. Gateway, frontend and `llm-gpu-agent` are 2.14.0; no new migration.

@@ -39,6 +39,8 @@ TRUSTED_IPS_ENV = "GPU_AGENT_TRUSTED_IPS"
 MAX_PEERS_PER_PORT = 50
 MAX_PORTS = 32
 TRUSTED_DEFAULT_NOTE = "set GPU_AGENT_TRUSTED_IPS to the gateway/proxy addresses"
+ACTIVE_STATUSES = frozenset(("ESTABLISHED",))
+TIME_WAIT_STATUSES = frozenset(("TIME_WAIT", "SYN_RECV"))
 
 
 def coerce_port(value) -> Optional[int]:
@@ -137,7 +139,11 @@ def as_networks(nets) -> list:
 
 
 def normalize_ip(addr: Any) -> Optional[str]:
-    """Bare address from a socket address or string, with any ``%eth0`` scope removed."""
+    """Bare address from a socket address or string, with any ``%eth0`` scope removed.
+
+    IPv4-mapped IPv6 addresses (``::ffff:10.7.10.25``) are unwrapped to their IPv4 form
+    so dual-stack Linux sockets match IPv4 entries in ``GPU_AGENT_TRUSTED_IPS``.
+    """
     text = str(addr or "").strip()
     if not text:
         return None
@@ -146,9 +152,12 @@ def normalize_ip(addr: Any) -> Optional[str]:
     elif "%" in text:
         text = text.split("%", 1)[0]
     try:
-        return ipaddress.ip_address(text).compressed
+        parsed = ipaddress.ip_address(text)
     except ValueError:
         return None
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped.compressed
+    return parsed.compressed
 
 
 def is_trusted(ip: Optional[str], nets: list) -> Optional[bool]:
@@ -162,6 +171,8 @@ def is_trusted(ip: Optional[str], nets: list) -> Optional[bool]:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     return any(addr in net for net in nets)
 
 
@@ -242,7 +253,7 @@ def _is_listen_on(conn, port: int) -> bool:
         return False
     if getattr(conn, "raddr", None):
         return False
-    return str(getattr(conn, "status", "") or "").upper() in ("LISTEN", "LISTENING")
+    return str(getattr(conn, "status", "") or "").strip().upper() in ("LISTEN", "LISTENING", "LISTEN6")
 
 
 class Connection:
@@ -295,10 +306,31 @@ class PortWatcher:
         self._hits: dict[int, int] = {}
         self._unapproved: dict[int, int] = {}
         self._listening: dict[int, bool] = {}
+        self._active_peers: dict[int, list[dict]] = {}
+        self._active_connections: dict[int, int] = {}
+        self._time_wait_peers: dict[int, list[dict]] = {}
+        self._recent_time_wait: dict[int, int] = {}
         self._meta: "OrderedDict[int, dict]" = OrderedDict()
         self._observed_at: Optional[str] = None
         self._error: Optional[str] = None
         self.total_hits = 0
+
+    def _group_by_ip(self, idents: set, iso: str) -> list[dict]:
+        """Group distinct socket identities by peer IP, newest/busiest first."""
+        counts: dict[str, int] = {}
+        for ident in idents:
+            rip = ident[0]
+            counts[rip] = counts.get(rip, 0) + 1
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_PEERS_PER_PORT]
+        return [
+            {
+                "ip": rip,
+                "connections": count,
+                "trusted": is_trusted(rip, self.trusted),
+                "last_seen": iso,
+            }
+            for rip, count in ranked
+        ]
 
     # ------------------------------------------------------------------ sampling
     def observe(self, engines=None) -> dict:
@@ -316,12 +348,19 @@ class PortWatcher:
             self._meta = ports
             for port, meta in ports.items():
                 current: set = set()
+                active_idents: set = set()
+                time_wait_idents: set = set()
                 for conn in conns or []:
                     if _is_listen_on(conn, port):
                         self._listening[port] = True
                     ident = connection_identity(conn, port)
                     if ident is not None:
                         current.add(ident)
+                        status = str(getattr(conn, "status", "") or "").strip().upper()
+                        if status in ACTIVE_STATUSES:
+                            active_idents.add(ident)
+                        elif status in TIME_WAIT_STATUSES:
+                            time_wait_idents.add(ident)
                 seen_before = port in self._prev
                 previous = self._prev.get(port, set())
                 if seen_before:
@@ -331,6 +370,10 @@ class PortWatcher:
                     for ident in current:
                         self._touch(port, ident, iso, new=False)
                 self._prev[port] = current
+                self._active_connections[port] = len(active_idents)
+                self._active_peers[port] = self._group_by_ip(active_idents, iso)
+                self._recent_time_wait[port] = len(time_wait_idents)
+                self._time_wait_peers[port] = self._group_by_ip(time_wait_idents, iso)
             return self._snapshot(ports, iso)
 
     def _touch(self, port: int, ident: tuple, iso: str, new: bool) -> None:
@@ -358,7 +401,8 @@ class PortWatcher:
     # ------------------------------------------------------------------ reporting
     def _snapshot(self, ports: "OrderedDict[int, dict]", iso: str) -> dict:
         totals = {"ports_watched": len(ports), "hits_total": 0, "hits_unapproved": 0,
-                  "peers": 0, "approved_configured": bool(self.trusted)}
+                  "peers": 0, "active_connections": 0, "time_wait_total": 0,
+                  "approved_configured": bool(self.trusted)}
         port_rows = []
         for port, meta in ports.items():
             peers = self._peers.get(port, OrderedDict())
@@ -367,6 +411,10 @@ class PortWatcher:
             # evicted from the capped list without its counted hits disappearing.
             hits = self._hits.get(port, 0)
             unapproved = self._unapproved.get(port, 0)
+            active_conns = int(self._active_connections.get(port, 0))
+            active_rows = [dict(r) for r in self._active_peers.get(port, ())]
+            recent_tw = int(self._recent_time_wait.get(port, 0))
+            tw_rows = [dict(r) for r in self._time_wait_peers.get(port, ())]
             for rec in reversed(list(peers.values())):
                 rows.append({"ip": rec["ip"], "hits": rec["hits"],
                              "first_seen": rec["first_seen"], "last_seen": rec["last_seen"],
@@ -375,10 +423,14 @@ class PortWatcher:
             port_rows.append({"port": port, "source": meta["source"], "kind": meta["kind"],
                               "engines": list(meta["engines"]), "models": list(meta["models"]),
                               "listening": bool(self._listening.get(port)),
-                              "hits": hits, "hits_unapproved": unapproved, "peers": rows})
+                              "hits": hits, "hits_unapproved": unapproved, "peers": rows,
+                              "active_connections": active_conns, "active_peers": active_rows,
+                              "recent_time_wait": recent_tw, "time_wait_peers": tw_rows})
             totals["hits_total"] += hits
             totals["hits_unapproved"] += unapproved
             totals["peers"] += len(rows)
+            totals["active_connections"] += active_conns
+            totals["time_wait_total"] += recent_tw
         totals["hits_cumulative"] = self.total_hits
         out: dict = {"observed_at": iso, "ports": port_rows, "totals": totals,
                      "trusted_ips": [str(n) for n in self.trusted]}

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pencil, PlugZap, Plus, Power, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, Pencil, PlugZap, Plus, Power, RefreshCw, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { type Column, DataTable } from "@/components/ui/data-table";
@@ -22,7 +22,14 @@ import {
 } from "./api";
 import { Com0Panel, InboxPanel } from "./com0-admin";
 import { severityHealth, sortIncidents } from "./logic";
-import type { AlertRule, Incident, PortHost, PortReport } from "./types";
+import type {
+  AlertRule,
+  Incident,
+  PortHost,
+  PortPeer,
+  PortReport,
+  UnattributedGpuLoad,
+} from "./types";
 
 const when = (iso: string | null) => (iso ? (parseUtc(iso)?.toLocaleString() ?? "—") : "—");
 
@@ -411,11 +418,134 @@ export function AlertsTab() {
 const PORT_SEVERITY: Record<string, { health: "ok" | "warn" | "down" | "idle"; label: string }> = {
   clean: { health: "ok", label: "all hits explained" },
   unexplained_hits: { health: "down", label: "unexplained hits on model ports" },
+  unattributed_gpu_load: { health: "warn", label: "unattributed GPU load" },
   no_allowlist: { health: "warn", label: "agents without a trusted-IP allowlist" },
   no_agent_data: { health: "warn", label: "no agent reporting port data" },
   empty: { health: "idle", label: "no GPU hosts" },
   disabled: { health: "idle", label: "report disabled" },
 };
+
+const PEER_VERDICT: Record<string, { health: "ok" | "warn" | "down" | "idle"; label: string }> = {
+  gateway: { health: "ok", label: "gateway" },
+  trusted_proxy: { health: "ok", label: "trusted proxy" },
+  trusted_by_agent: { health: "ok", label: "trusted by agent" },
+  local: { health: "idle", label: "local" },
+  unexplained: { health: "down", label: "unexplained" },
+};
+
+function peerVerdictBadge(peer: PortPeer): {
+  health: "ok" | "warn" | "down" | "idle" | "unknown";
+  label: string;
+} {
+  const mapped = peer.verdict ? PEER_VERDICT[peer.verdict] : undefined;
+  if (mapped) {
+    return mapped;
+  }
+  if (peer.verdict) {
+    return {
+      health: peer.explained === false ? "down" : peer.explained ? "ok" : "unknown",
+      label: peer.verdict.replaceAll("_", " "),
+    };
+  }
+  if (peer.explained === false) return { health: "down", label: "unexplained" };
+  if (peer.gateway_routed) return { health: "ok", label: "gateway" };
+  if (peer.trusted) return { health: "ok", label: "trusted" };
+  return { health: "unknown", label: "observed" };
+}
+
+function peerSocketCount(peer: PortPeer): number | null {
+  if (typeof peer.sockets === "number") return peer.sockets;
+  if (typeof peer.count === "number") return peer.count;
+  if (typeof peer.hits === "number") return peer.hits;
+  return null;
+}
+
+function PeerBadgeList({ title, peers }: { title: string; peers: PortPeer[] }) {
+  if (peers.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pl-4 text-caption">
+      <span className="font-medium text-ink-muted">{title}:</span>
+      {peers.map((peer) => {
+        const count = peerSocketCount(peer);
+        const verdict = peerVerdictBadge(peer);
+        const key = `${peer.ip}-${peer.state ?? ""}-${peer.verdict ?? ""}-${count ?? ""}`;
+        return (
+          <span
+            key={key}
+            className="inline-flex flex-wrap items-center gap-1.5 rounded-control border border-hairline bg-inset/40 px-2 py-0.5"
+          >
+            <span className="readout text-ink">{peer.ip}</span>
+            {count != null && (
+              <span className="readout text-ink-muted">
+                {count} {count === 1 ? "sock" : "socks"}
+              </span>
+            )}
+            <StatusBadge health={verdict.health} label={verdict.label} />
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function UnattributedGpuLoadPanel({ items }: { items: UnattributedGpuLoad[] }) {
+  return (
+    <Panel className="border-warn/50">
+      <PanelHeader
+        title={
+          <span className="inline-flex items-center gap-2 text-warn">
+            <AlertTriangle className="size-4 shrink-0" aria-hidden />
+            Unattributed GPU load
+          </span>
+        }
+        description="Active GPU utilization or power draw was detected without matching gateway traffic in the current window."
+      />
+      <div className="divide-y divide-hairline">
+        {items.map((item) => {
+          const models = item.models?.length ? item.models : item.model ? [item.model] : [];
+          const key = `${item.host}-${item.server ?? ""}-${models.join(",")}-${(item.gpu_indices ?? []).join(",")}-${(item.pids ?? []).join(",")}`;
+          return (
+            <div key={key} className="space-y-2 px-4 py-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-ink">{item.host}</span>
+                {item.server && <span className="readout text-ink-muted">{item.server}</span>}
+                {models.length > 0 && (
+                  <span className="readout text-caption text-ink-muted">{models.join(", ")}</span>
+                )}
+                {item.gpu_indices && item.gpu_indices.length > 0 && (
+                  <StatusBadge
+                    health="warn"
+                    label={item.gpu_indices.map((i) => `GPU${i}`).join(", ")}
+                  />
+                )}
+                {item.util_pct != null && (
+                  <span className="readout text-caption font-semibold text-warn">
+                    {Math.round(item.util_pct)}% util
+                  </span>
+                )}
+                {item.power_w != null && (
+                  <span className="readout text-caption text-ink-muted">
+                    {Math.round(item.power_w)} W
+                  </span>
+                )}
+              </div>
+              <p className="text-caption text-ink-muted">
+                PIDs: {item.pids && item.pids.length > 0 ? item.pids.join(", ") : "—"}
+                {" · "}Gateway in-flight: {item.gateway_inflight ?? "—"}
+                {" · "}Gateway tok/s:{" "}
+                {item.gateway_tok_s != null ? item.gateway_tok_s.toFixed(1) : "—"}
+                {item.reason ? ` · ${item.reason}` : ""}
+              </p>
+              {item.active_peers && item.active_peers.length > 0 && (
+                <PeerBadgeList title="Active (ESTABLISHED)" peers={item.active_peers} />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </Panel>
+  );
+}
 
 export function PortAccessTab() {
   const q = useQuery(portAccessQuery);
@@ -460,6 +590,9 @@ export function PortAccessTab() {
           <Stat label="Unexplained hits" value={report.totals.hits_unexplained} />
           <Stat label="Gateway-routed" value={report.totals.routed_requests} />
         </dl>
+      )}
+      {report && (report.unattributed_gpu_load?.length ?? 0) > 0 && (
+        <UnattributedGpuLoadPanel items={report.unattributed_gpu_load ?? []} />
       )}
       {report && (report.deployed_servers?.length ?? 0) > 0 && (
         <DeployedServersPortPanel servers={report.deployed_servers ?? []} />
@@ -594,6 +727,9 @@ function DeployedServersPortPanel({
                 {s.port_watched &&
                   ` · Agent watch: ${s.port_listening ? "listening" : "closed"} (${s.port_hits} hits)`}
               </p>
+              {!s.port_watched && s.port_watch_hint && (
+                <p className="text-caption text-warn">{s.port_watch_hint}</p>
+              )}
             </div>
           </div>
         ))}
@@ -628,24 +764,46 @@ function PortHostCard({ host: h }: { host: PortHost }) {
         )}
         {h.reporting && h.error && <p className="text-caption text-warn">{h.error}</p>}
         {h.note && <p className="text-caption text-ink-muted">{h.note}</p>}
-        {(h.ports ?? []).map((p) => (
-          <div key={p.port} className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="readout font-semibold">:{p.port}</span>
-            <StatusBadge
-              health={p.listening ? "ok" : "warn"}
-              label={p.listening ? "listening" : "not listening"}
-            />
-            <StatusBadge
-              health={p.gateway_routed ? "ok" : "idle"}
-              label={p.gateway_routed ? "gateway routed here" : "no gateway traffic in window"}
-            />
-            <span className="text-caption text-ink-muted">
-              {[p.kind, (p.engines ?? []).join("/"), (p.models ?? []).join("/")]
-                .filter(Boolean)
-                .join(" · ") || "—"}
-            </span>
-          </div>
-        ))}
+        {(h.ports ?? []).map((p) => {
+          const activePeers = p.active_peers ?? [];
+          const timeWaitPeers = p.time_wait_peers ?? [];
+          const hasActive = (p.active_connections ?? 0) > 0 || activePeers.length > 0;
+          const hasTimeWait = (p.recent_time_wait ?? 0) > 0 || timeWaitPeers.length > 0;
+          return (
+            <div key={p.port} className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="readout font-semibold">:{p.port}</span>
+                <StatusBadge
+                  health={p.listening ? "ok" : "warn"}
+                  label={p.listening ? "listening" : "not listening"}
+                />
+                <StatusBadge
+                  health={p.gateway_routed ? "ok" : "idle"}
+                  label={p.gateway_routed ? "gateway routed here" : "no gateway traffic in window"}
+                />
+                {hasActive && (
+                  <StatusBadge
+                    health="ok"
+                    label={`${p.active_connections ?? activePeers.length} ESTABLISHED`}
+                  />
+                )}
+                {hasTimeWait && (
+                  <StatusBadge
+                    health="idle"
+                    label={`${p.recent_time_wait ?? timeWaitPeers.length} TIME_WAIT`}
+                  />
+                )}
+                <span className="text-caption text-ink-muted">
+                  {[p.kind, (p.engines ?? []).join("/"), (p.models ?? []).join("/")]
+                    .filter(Boolean)
+                    .join(" · ") || "—"}
+                </span>
+              </div>
+              <PeerBadgeList title="Active (ESTABLISHED)" peers={activePeers} />
+              <PeerBadgeList title="Short-lived (TIME_WAIT)" peers={timeWaitPeers} />
+            </div>
+          );
+        })}
       </div>
     </Panel>
   );

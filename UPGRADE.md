@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to 2.14.1: Chart/CSP Fixes, Port Access Active Peers, Unattributed GPU Alerts & P2 Wiring
+
+No database migration required. Pull/rebuild **`gateway`, `frontend`, and `llm-gpu-agent`** and restart all three; gateway, frontend and `llm-gpu-agent` move to 2.14.1.
+
+- **GPU agent watch ports**: if a model server port (such as Ray Serve `:8002`) is flagged as unwatched in **Data sources › Port access**, add it to `GPU_AGENT_WATCH_PORTS` (e.g. `GPU_AGENT_WATCH_PORTS=13313,8002`) on that host's agent.
+- **Multi-replica `url_ledger`**: automatically shares routed-URL correlation across replicas when `REDIS_URL` is configured.
+- **Strict CSP**: `script-src 'self'` stays strict with Zod `jitless: true` enabled at app boot.
+
 ## Upgrading to 2.14.0: SSO Session Revocation, MCP Aggregation, Verified Presets & Extension Hooks
 
 No new database migration required. Pull/rebuild `gateway` and `frontend` and restart both; gateway, frontend and `llm-gpu-agent` move to 2.14.0.

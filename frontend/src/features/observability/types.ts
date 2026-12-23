@@ -319,6 +319,37 @@ export interface AlertSummary {
   rules_enabled: number;
 }
 
+export interface PortPeer {
+  ip: string;
+  hits?: number;
+  sockets?: number;
+  count?: number;
+  trusted?: boolean;
+  gateway_routed?: boolean;
+  explained?: boolean;
+  verdict?: string;
+  reasons?: string[];
+  last_seen?: string | null;
+  recent?: string | null;
+  state?: string;
+  tokens?: string[];
+}
+
+export interface PortRow {
+  port: number;
+  listening: boolean;
+  gateway_routed: boolean;
+  kind?: string | null;
+  engines?: string[];
+  models?: string[];
+  hits?: number;
+  hits_unapproved?: number;
+  active_connections?: number;
+  active_peers?: PortPeer[];
+  recent_time_wait?: number;
+  time_wait_peers?: PortPeer[];
+}
+
 export interface PortHost {
   host: string;
   url?: string | null;
@@ -331,14 +362,22 @@ export interface PortHost {
   hits: number;
   hits_unexplained: number;
   gateway_hits: number;
-  ports?: {
-    port: number;
-    listening: boolean;
-    gateway_routed: boolean;
-    kind?: string | null;
-    engines?: string[];
-    models?: string[];
-  }[];
+  ports?: PortRow[];
+}
+
+export interface UnattributedGpuLoad {
+  host: string;
+  server?: string | null;
+  model?: string | null;
+  models?: string[];
+  gpu_indices?: number[];
+  util_pct?: number | null;
+  power_w?: number | null;
+  pids?: number[];
+  gateway_inflight?: number | null;
+  gateway_tok_s?: number | null;
+  active_peers?: PortPeer[];
+  reason?: string | null;
 }
 
 export interface DeployedServerPort {
@@ -369,6 +408,7 @@ export interface DeployedServerPort {
   port_watched: boolean;
   port_listening: boolean;
   port_hits: number;
+  port_watch_hint?: string | null;
   cross_check_status: "matched" | "proxy_fronted" | "unverified" | (string & {});
 }
 
@@ -384,6 +424,7 @@ export interface PortReport {
   };
   hosts: PortHost[];
   deployed_servers?: DeployedServerPort[];
+  unattributed_gpu_load?: UnattributedGpuLoad[];
 }
 
 /** A live model row, including the fields the page reads beyond the fleet type. */

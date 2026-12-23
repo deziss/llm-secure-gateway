@@ -1,6 +1,13 @@
 import { useMemo } from "react";
 import type { AlignedData } from "uplot";
-import { axis, barsPath, smoothPath, token, UPlotChart } from "@/components/chart/uplot-chart";
+import {
+  axis,
+  barsPath,
+  rgbaToken,
+  smoothPath,
+  token,
+  UPlotChart,
+} from "@/components/chart/uplot-chart";
 import { parseUtc } from "@/lib/format";
 import type { LiveTrafficPoint, Spend, Traffic } from "./api";
 
@@ -119,7 +126,7 @@ export function LiveTrafficChart({
             label: "Requests / min",
             stroke: token("chart-1"),
             width: 2,
-            fill: `color-mix(in oklab, ${token("chart-1")} 18%, transparent)`,
+            fill: rgbaToken("chart-1", 0.18),
             paths: smoothPath,
             points: { show: false },
           },

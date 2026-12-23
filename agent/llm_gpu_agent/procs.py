@@ -15,7 +15,37 @@ from typing import Callable, Optional
 import psutil
 
 _CONTAINER_RE = re.compile(r"[0-9a-f]{64}")
+_GGUF_RE = re.compile(r"^(.+?)\.gguf$", re.IGNORECASE)
 MAX_PARENT_DEPTH = 4  # vLLM v1 keeps VRAM in an EngineCore child; the API pid is one or two levels up
+
+# Standalone engine recognition for GPU processes (including setproctitle rewrites such as
+# VLLM::Worker_TP0, VLLM::EngineCore, VLLM::StageEngineCore). Kept here without importing
+# engines.py so there is no circular dependency.
+_ENGINE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("lmdeploy", ("lmdeploy", "lmdeploy.serve.openai.api_server")),
+    ("xinference", ("xinference", "xinference-local", "xinference-supervisor", "xinference-worker")),
+    ("localai", ("local-ai", "localai")),
+    ("triton", ("tritonserver",)),
+    ("vllm", ("vllm", "vllm.entrypoints", "vllm.scripts",
+              "vllm.entrypoints.openai.api_server", "vllm.worker.worker",
+              "vllm.worker.model_worker", "vllm.engine.async_llm_engine")),
+    ("trtllm", ("trtllm-serve", "trtllm-llm-api-server", "trtllm.serve", "trtllm",
+                "trtllm-build", "trtllm-server")),
+    ("sglang", ("sglang", "sglang.launch_server", "sglang.srt.entrypoints.http_server",
+                "sglang_router", "sglang.srt.server")),
+    ("tgi", ("text-generation-launcher", "text-generation-inference", "text-generation-router",
+             "tgi", "tgi-launcher", "tgi-launcher.rs")),
+    ("ollama", ("ollama", "ollama runner", "ollama_llama_server")),
+    ("llamacpp", ("llama-server", "llama-serve", "llama-cli", "llama-completion",
+                  "llama-bench", "llama-quantize", "llama-server-bin", "mtmd-server")),
+    ("ray", ("ray", "raylet", "ray-agent", "default_worker.py", "ray.util", "ray.serve",
+             "ray.core.worker")),
+)
+_ENGINE_RAY_PAIRS = frozenset(("ray start", "serve run", "serve deploy", "serve start"))
+_ENGINE_EMBEDDED_RAY: tuple[tuple[str, str], ...] = (
+    ("vllm", "vllm"), ("sglang", "sglang"), ("trtllm", "trtllm"), ("tensorrtllm", "trtllm"),
+    ("ollama", "ollama"), ("textgeneration", "tgi"), ("llamaserver", "llamacpp"),
+)
 
 ENRICH_TTL_SECONDS = 10.0  # how long per-process info may be reused across polls
 ENRICH_CACHE_MAX = 2048  # a GPU host has a few dozen GPU pids; this only caps abuse
@@ -159,6 +189,89 @@ def proc_name(pid: int, lookup: Callable = psutil.Process) -> Optional[str]:
         return lookup(pid).name()
     except (psutil.Error, OSError):
         return None
+
+
+def engine_hint(name: Optional[str] = None, argv: Optional[list[str]] = None) -> Optional[str]:
+    """Best-effort engine label from a process name and/or command line.
+
+    Recognises ``VLLM::Worker_*``, ``VLLM::EngineCore``, ``VLLM::StageEngineCore``,
+    ``sglang``, ``ollama``, ``ray``, ``llamacpp``, ``triton``, ``tgi``, ``trtllm``,
+    ``lmdeploy``, ``xinference``, and ``localai``.
+    """
+    entries: list[str] = []
+    if name:
+        entries.append(str(name))
+    for item in argv or []:
+        if item:
+            entries.append(str(item))
+    if not entries:
+        return None
+    parts = [e.strip().lower() for e in entries if e and e.strip()]
+    tokens: set[str] = set()
+    for part in parts:
+        tokens.add(part)
+        if "/" in part:
+            tokens.add(part.rsplit("/", 1)[-1])
+        if "::" in part:
+            tokens.update(p for p in part.split("::") if p)
+    argv_parts = [a.strip().lower() for a in (argv or []) if a and a.strip()]
+    tokens.update(f"{a} {b}" for a, b in zip(argv_parts, argv_parts[1:]))
+
+    is_ray = bool(_ENGINE_RAY_PAIRS & tokens) or any(
+        p.startswith("ray::") or p.startswith("ray://") or p.endswith(":default_worker")
+        or p == "default_worker.py" or p.endswith("/default_worker.py")
+        for p in parts
+    )
+    for kind, needles in _ENGINE_RULES:
+        exact = set(needles)
+        if tokens & exact:
+            if kind == "ray":
+                is_ray = True
+                continue
+            return kind
+        for token in tokens:
+            for needle in exact:
+                if "." in needle and token.startswith(needle + "."):
+                    if kind == "ray":
+                        is_ray = True
+                        break
+                    return kind
+    if is_ray:
+        for token in tokens:
+            flat = re.sub(r"[^0-9a-z]", "", token)
+            for needle, kind in _ENGINE_EMBEDDED_RAY:
+                if needle in flat:
+                    return kind
+        return "ray"
+    for entry in entries:
+        base = os.path.basename(entry.split("=", 1)[-1].strip())
+        if _GGUF_RE.match(base):
+            return "llamacpp"
+    return None
+
+
+def resolve_engine(pid: int, lookup: Callable = psutil.Process,
+                   max_depth: int = MAX_PARENT_DEPTH) -> Optional[str]:
+    """Engine label for a GPU process, walking up parents when the process itself has none."""
+    cur = pid
+    ray_seen = False
+    for _ in range(max_depth):
+        try:
+            proc = lookup(cur)
+            name = proc.name()
+            argv = proc.cmdline()
+            ppid = proc.ppid()
+        except (psutil.Error, OSError):
+            break
+        hint = engine_hint(name, argv)
+        if hint and hint != "ray":
+            return hint
+        if hint == "ray":
+            ray_seen = True
+        if ppid <= 1 or ppid == cur:
+            break
+        cur = ppid
+    return "ray" if ray_seen else None
 
 
 def container_id(pid: int, proc_root: str = "/proc") -> Optional[str]:

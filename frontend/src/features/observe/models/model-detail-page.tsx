@@ -3,7 +3,14 @@ import { getRouteApi, Link } from "@tanstack/react-router";
 import { ArrowLeft } from "lucide-react";
 import { useMemo } from "react";
 import type { AlignedData } from "uplot";
-import { axis, barsPath, smoothPath, token, UPlotChart } from "@/components/chart/uplot-chart";
+import {
+  axis,
+  barsPath,
+  rgbaToken,
+  smoothPath,
+  token,
+  UPlotChart,
+} from "@/components/chart/uplot-chart";
 import { Flap } from "@/components/ui/flap";
 import { Badge, EmptyState, Page, PageHeader, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
@@ -333,7 +340,7 @@ export function ModelDetailPage() {
                       {
                         label: "KV cache %",
                         stroke: token("chart-1"),
-                        fill: `color-mix(in oklab, ${token("chart-1")} 16%, transparent)`,
+                        fill: rgbaToken("chart-1", 0.16),
                         width: 2,
                         paths: smoothPath,
                         points: { show: false },

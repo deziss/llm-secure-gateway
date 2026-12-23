@@ -21,7 +21,10 @@ Authorization header itself.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import json
+import logging
 import os
 import threading
 import time
@@ -30,12 +33,200 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
+logger = logging.getLogger(__name__)
+
 # How many recent outbound requests one process remembers. Requests carry only
 # a handful of scalars, so a few thousand entries is a few hundred KB.
 MAX_ENTRIES = int(os.getenv("URL_LEDGER_MAX_ENTRIES", "4000"))
 
 # Window used when deciding "was this port hit by the gateway recently?".
 DEFAULT_WINDOW_SECONDS = 900.0
+
+# Redis sorted set used to share recent ledger entries across replicas when REDIS_URL is set.
+REDIS_KEY = "gw:url_ledger"
+
+_async_redis: Any = None
+_async_redis_url: Optional[str] = None
+_pending_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _redis_url() -> str:
+    return (os.getenv("REDIS_URL") or "").strip()
+
+
+def _redis_key() -> str:
+    return (os.getenv("URL_LEDGER_REDIS_KEY") or REDIS_KEY).strip() or REDIS_KEY
+
+
+def redis_enabled() -> bool:
+    """True when REDIS_URL is configured for cross-replica ledger sharing."""
+    return bool(_redis_url())
+
+
+def _get_async_redis() -> Any:
+    """Lazily initialize async Redis client matching poller/cache_service conventions."""
+    global _async_redis, _async_redis_url
+    url = _redis_url()
+    if not url:
+        return None
+    if _async_redis is None or _async_redis_url != url:
+        try:
+            import redis.asyncio as aioredis  # type: ignore[import-untyped]
+        except ImportError:
+            logger.debug("url_ledger: REDIS_URL set but redis package not installed")
+            return None
+        _async_redis = aioredis.from_url(
+            url,
+            decode_responses=True,
+            socket_timeout=0.5,
+            socket_connect_timeout=0.5,
+        )
+        _async_redis_url = url
+    return _async_redis
+
+
+def reset_redis_client() -> None:
+    """Drop the cached async Redis client (used by tests)."""
+    global _async_redis, _async_redis_url
+    _async_redis = None
+    _async_redis_url = None
+
+
+async def _publish_entry_async(
+    entry: dict[str, Any],
+    *,
+    max_entries: int = MAX_ENTRIES,
+    window_seconds: float = DEFAULT_WINDOW_SECONDS,
+) -> None:
+    """Best-effort mirror of one ledger entry into Redis sorted set. Never raises."""
+    client = _get_async_redis()
+    if client is None:
+        return
+    try:
+        key = _redis_key()
+        now = float(entry.get("ts") or time.time())
+        ttl = max(1.0, float(window_seconds))
+        cutoff = now - ttl
+        member = json.dumps(entry, separators=(",", ":"), sort_keys=True, default=str)
+        pipe = client.pipeline(transaction=False)
+        pipe.zadd(key, {member: now})
+        pipe.zremrangebyscore(key, "-inf", cutoff)
+        if max_entries > 0:
+            pipe.zremrangebyrank(key, 0, -(int(max_entries) + 1))
+        pipe.expire(key, max(60, int(ttl) + 60))
+        await asyncio.wait_for(pipe.execute(), timeout=0.5)
+    except Exception:  # pragma: no cover - observability must never break traffic
+        logger.debug("url_ledger: redis publish failed", exc_info=True)
+
+
+def _schedule_redis_publish(
+    entry: dict[str, Any],
+    *,
+    max_entries: int = MAX_ENTRIES,
+    window_seconds: float = DEFAULT_WINDOW_SECONDS,
+) -> None:
+    """Non-blocking publish when called inside an active event loop; fail-open otherwise."""
+    if not _redis_url():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Outside an async event loop: do not block the caller or spawn unbounded threads.
+        return
+    try:
+        task = loop.create_task(
+            _publish_entry_async(
+                entry,
+                max_entries=max_entries,
+                window_seconds=window_seconds,
+            )
+        )
+        _pending_tasks.add(task)
+        task.add_done_callback(_pending_tasks.discard)
+    except Exception:  # pragma: no cover - observability must never break traffic
+        logger.debug("url_ledger: failed to schedule redis publish", exc_info=True)
+
+
+def _entry_dedupe_key(entry: dict[str, Any]) -> tuple:
+    ts = entry.get("ts")
+    ts_key = round(float(ts), 6) if isinstance(ts, (int, float)) else str(ts or "")
+    return (
+        ts_key,
+        str(entry.get("host_port") or ""),
+        str(entry.get("url") or ""),
+        str(entry.get("api_key_hash") or ""),
+        str(entry.get("owner_id") or ""),
+        str(entry.get("model") or ""),
+        str(entry.get("client_ip") or ""),
+        str(entry.get("path") or ""),
+        str(entry.get("method") or ""),
+    )
+
+
+def merge_entries(
+    local_entries: Iterable[dict[str, Any]],
+    remote_entries: Iterable[dict[str, Any]],
+    *,
+    window_seconds: float = DEFAULT_WINDOW_SECONDS,
+    max_entries: int = MAX_ENTRIES,
+) -> list[dict[str, Any]]:
+    """Merge local and Redis ledger entries, deduplicated and sorted newest first."""
+    cutoff = time.time() - max(1.0, float(window_seconds))
+    seen: set[tuple] = set()
+    merged: list[dict[str, Any]] = []
+    for source in (local_entries, remote_entries):
+        for row in source or ():
+            if not isinstance(row, dict):
+                continue
+            ts = row.get("ts")
+            if not isinstance(ts, (int, float)) or ts < cutoff:
+                continue
+            key = _entry_dedupe_key(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(dict(row))
+    merged.sort(key=lambda r: float(r.get("ts") or 0.0), reverse=True)
+    if max_entries > 0 and len(merged) > max_entries:
+        merged = merged[:max_entries]
+    return merged
+
+
+async def fetch_redis_entries(
+    *,
+    window_seconds: float = DEFAULT_WINDOW_SECONDS,
+    max_entries: int = MAX_ENTRIES,
+) -> list[dict[str, Any]]:
+    """Read recent ledger entries from Redis sorted set. Always fails open to []."""
+    client = _get_async_redis()
+    if client is None:
+        return []
+    cutoff = time.time() - max(1.0, float(window_seconds))
+    try:
+        raw_items = await asyncio.wait_for(
+            client.zrevrangebyscore(
+                _redis_key(),
+                "+inf",
+                cutoff,
+                start=0,
+                num=max(1, int(max_entries)),
+            ),
+            timeout=0.5,
+        )
+    except Exception:  # pragma: no cover - observability must never break traffic
+        logger.debug("url_ledger: redis read failed", exc_info=True)
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_items or []:
+        try:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", "replace")
+            item = json.loads(raw)
+            if isinstance(item, dict):
+                out.append(item)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def _env_flag(name: str, default: str = "true") -> bool:
@@ -46,7 +237,8 @@ class UrlLedger:
     """Bounded, thread-safe record of gateway-routed upstream requests."""
 
     def __init__(self, max_entries: int = MAX_ENTRIES) -> None:
-        self._entries: deque[dict] = deque(maxlen=max(16, max_entries))
+        self._max_entries = max(16, max_entries)
+        self._entries: deque[dict] = deque(maxlen=self._max_entries)
         self._lock = threading.Lock()
 
     def record(
@@ -83,6 +275,11 @@ class UrlLedger:
             }
             with self._lock:
                 self._entries.append(entry)
+            _schedule_redis_publish(
+                entry,
+                max_entries=self._max_entries,
+                window_seconds=DEFAULT_WINDOW_SECONDS,
+            )
         except Exception:  # pragma: no cover - observability must never break traffic
             pass
 
@@ -107,6 +304,32 @@ class UrlLedger:
         for row in self.snapshot(window_seconds=window_seconds):
             grouped.setdefault(row["host_port"], []).append(row)
         return grouped
+
+    async def merged_by_host_port(
+        self, *, window_seconds: float = DEFAULT_WINDOW_SECONDS
+    ) -> tuple[dict[str, list[dict]], str]:
+        """Merge in-memory and Redis ledger entries, grouped by `host:port`.
+
+        Returns ``(grouped, source)`` where ``source`` is ``"redis+memory"`` when
+        Redis supplied entries and ``"memory"`` otherwise. Always fails open.
+        """
+        local = self.snapshot(window_seconds=window_seconds)
+        remote = await fetch_redis_entries(
+            window_seconds=window_seconds,
+            max_entries=self._max_entries,
+        )
+        merged = merge_entries(
+            local,
+            remote,
+            window_seconds=window_seconds,
+            max_entries=self._max_entries,
+        )
+        grouped: dict[str, list[dict]] = {}
+        for row in merged:
+            hp = str(row.get("host_port") or "")
+            if hp:
+                grouped.setdefault(hp, []).append(row)
+        return grouped, ("redis+memory" if remote else "memory")
 
     def clear(self) -> None:
         with self._lock:

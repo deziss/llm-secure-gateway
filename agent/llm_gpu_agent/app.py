@@ -33,7 +33,7 @@ from . import containers
 from . import portwatch
 from . import workload
 from .engines import VLLM, Discovery, budget_from_env, interval_from_env
-from .procs import Memo, ancestor_pids, enrich, model_hints, process_identity
+from .procs import Memo, ancestor_pids, engine_hint, enrich, model_hints, process_identity
 from .push import (
     DEFAULT_PUSH_BATCH_MAX,
     DEFAULT_PUSH_INTERVAL,
@@ -151,6 +151,7 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
             if pid not in cache:
                 cache[pid] = enrich(pid, **enrich_kw)
             info = cache[pid]
+            argv = _argv_for(pid, lookup, proc_root)
             procs.append({
                 "pid": pid,
                 "name": info["name"],
@@ -158,8 +159,8 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
                 "model_hint": info["model_hint"],
                 "container_id": info["container_id"],
                 # additive: which engine owns this pid, and every model its argv advertises
-                "engine": by_pid.get(pid),
-                "model_hints": model_hints(_argv_for(pid, lookup, proc_root)),
+                "engine": by_pid.get(pid) or (engine_hint(info["name"], argv) if engines is not None else None),
+                "model_hints": model_hints(argv),
                 # additive: the Docker container whose init is this pid or an ancestor, if any
                 "container": _container_of(pid, container_index, lookup),
             })

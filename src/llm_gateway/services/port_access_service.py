@@ -245,7 +245,7 @@ def egress_ip_for(host_ip: str, port: Any) -> str | None:
     ip: str | None = None
     try:
         with socket.create_connection((host_ip, int(port)), timeout=EGRESS_PROBE_TIMEOUT_S) as sock:
-            ip = normalize_ip(getattr(sock, "sockname", ("", 0))[0]) or None
+            ip = normalize_ip(sock.getsockname()[0]) or None
     except OSError:
         ip = _local_source_for(host_ip)
     except (TypeError, ValueError):
@@ -630,6 +630,23 @@ def build_deployed_servers_map(
         else:
             cross_check_status = "unverified"
 
+        port_watch_hint: str | None = None
+        if not watch_info:
+            hint_ports: list[int] = []
+            if docker_match and docker_match.get("ports"):
+                hint_ports = [int(p) for p in docker_match["ports"] if isinstance(p, int) or str(p).isdigit()]
+            elif port is not None:
+                hint_ports = [int(port)]
+            if hint_ports:
+                target_host = (
+                    (docker_match or {}).get("host")
+                    or srv.get("gpu_host")
+                    or host
+                    or "the GPU host"
+                )
+                ports_str = ",".join(str(p) for p in hint_ports)
+                port_watch_hint = f"set GPU_AGENT_WATCH_PORTS={ports_str} on {target_host}'s agent"
+
         mapped.append({
             "server": name,
             "server_type": srv.get("server_type"),
@@ -646,9 +663,518 @@ def build_deployed_servers_map(
             "port_watched": bool(watch_info),
             "port_listening": bool(watch_info and watch_info.get("listening")),
             "port_hits": _as_int(watch_info.get("hits")) if watch_info else 0,
+            "port_watch_hint": port_watch_hint,
             "cross_check_status": cross_check_status,
         })
     return mapped
+
+
+GPU_PEGGED_UTIL_PCT = 80.0
+GPU_LOW_GATEWAY_TOK_S = 5.0
+
+
+def _as_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if val != val else val
+
+
+def _enrich_socket_peers(
+    raw_peers: Any,
+    *,
+    egress: str | None,
+    agent_trusted: set[str],
+    routed_ips: set[str],
+    routed_here: list[dict[str, Any]],
+    port_routed: bool,
+    allowlist: dict[str, Any],
+    local_ips: set[str],
+    state: str,
+) -> list[dict[str, Any]]:
+    """Enrich live socket peers (ESTABLISHED / TIME_WAIT) with classify_peer verdicts."""
+    if not isinstance(raw_peers, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_peers[:MAX_PEERS_PER_PORT]:
+        if isinstance(raw, str):
+            row: dict[str, Any] = {"ip": raw, "connections": 1, "state": state}
+        elif isinstance(raw, dict):
+            row = dict(raw)
+        else:
+            continue
+        ip = normalize_ip(str(row.get("ip") or ""))
+        row["ip"] = ip or str(row.get("ip") or "")
+        if not row.get("state"):
+            row["state"] = state
+        raw_trusted = row.get("trusted")
+        if raw_trusted is not None:
+            peer_trusted = bool(raw_trusted)
+        else:
+            peer_trusted = bool(ip) and bool(agent_trusted) and in_cidrs(ip, list(agent_trusted))
+        peer_routed = bool(ip) and ip in routed_ips
+        verdict = classify_peer(
+            ip,
+            egress_ip=egress,
+            agent_trusted=peer_trusted,
+            gateway_routed=peer_routed,
+            port_routed=port_routed,
+            allowlist=allowlist,
+            local_ips=local_ips,
+        )
+        row["trusted"] = peer_trusted
+        row["gateway_routed"] = peer_routed
+        row["verdict"] = verdict["verdict"]
+        row["reasons"] = verdict["reasons"]
+        row["explained"] = verdict["explained"]
+        if verdict.get("matched_env"):
+            row["matched_env"] = verdict["matched_env"]
+        out.append(row)
+    attach_tokens(out, routed_here)
+    out.sort(
+        key=lambda p: (
+            -_as_int(p.get("connections") if p.get("connections") is not None else p.get("count")),
+            -_as_int(p.get("hits")),
+            str(p.get("ip")),
+        )
+    )
+    return out
+
+
+def _proc_model(proc: dict[str, Any]) -> str | None:
+    for key in ("model", "model_hint"):
+        val = proc.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    hints = proc.get("model_hints")
+    if isinstance(hints, list):
+        for h in hints:
+            if isinstance(h, str) and h.strip():
+                return h.strip()
+    return None
+
+
+def _match_server_for_gpu(
+    host_name: str,
+    host_ip: str | None,
+    gpu_index: int | None,
+    proc_server: str | None,
+    proc_model: str | None,
+    servers: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Best-effort server record matching a GPU process or device."""
+    from urllib.parse import urlsplit
+
+    if proc_server:
+        for srv in servers:
+            if str(srv.get("name") or "").strip().lower() == proc_server.strip().lower():
+                return srv
+    model_norm = proc_model.strip().lower() if proc_model else ""
+    for srv in servers:
+        srv_host = str(srv.get("gpu_host") or "").strip()
+        srv_ip = _host_ip(str(srv.get("url") or ""))
+        same_host = (
+            (srv_host and host_name and srv_host.lower() == host_name.lower())
+            or (srv_ip and host_ip and srv_ip == host_ip)
+        )
+        if not same_host:
+            continue
+        srv_indices = srv.get("gpu_indices")
+        idx_ok = True
+        if gpu_index is not None and isinstance(srv_indices, list) and srv_indices:
+            idx_ok = gpu_index in [
+                _as_int(i) for i in srv_indices if isinstance(i, int) or str(i).isdigit()
+            ]
+        srv_models = {m.lower() for m in _server_models(srv)}
+        if idx_ok and model_norm and model_norm in srv_models:
+            return srv
+    for srv in servers:
+        srv_host = str(srv.get("gpu_host") or "").strip()
+        srv_ip = _host_ip(str(srv.get("url") or ""))
+        same_host = (
+            (srv_host and host_name and srv_host.lower() == host_name.lower())
+            or (srv_ip and host_ip and srv_ip == host_ip)
+        )
+        if not same_host:
+            continue
+        srv_indices = srv.get("gpu_indices")
+        if gpu_index is not None and isinstance(srv_indices, list) and srv_indices:
+            if gpu_index in [_as_int(i) for i in srv_indices if isinstance(i, int) or str(i).isdigit()]:
+                return srv
+        if not model_norm:
+            return srv
+    if model_norm:
+        for srv in servers:
+            if model_norm in {m.lower() for m in _server_models(srv)}:
+                return srv
+    # Match hostname against server url host as a final fallback
+    for srv in servers:
+        parts = urlsplit(str(srv.get("url") or ""))
+        if host_name and (parts.hostname or "").lower() == host_name.lower():
+            return srv
+    return None
+
+
+def _normalize_live_stats_rows(live_stats: Any) -> list[dict[str, Any]]:
+    if not live_stats:
+        return []
+    if isinstance(live_stats, list):
+        return [r for r in live_stats if isinstance(r, dict)]
+    if isinstance(live_stats, dict):
+        rows: list[dict[str, Any]] = []
+        for k, v in live_stats.items():
+            if not isinstance(v, dict):
+                continue
+            row = dict(v)
+            if isinstance(k, tuple) and len(k) >= 2:
+                row.setdefault("server", str(k[0]))
+                row.setdefault("model", str(k[-1]))
+            elif isinstance(k, str):
+                row.setdefault("model", k)
+            rows.append(row)
+        return rows
+    return []
+
+
+def _gateway_traffic_for(
+    *,
+    server_name: str | None,
+    model_name: str | None,
+    servers: list[dict[str, Any]],
+    live_rows: list[dict[str, Any]],
+) -> tuple[int, float]:
+    """Return (gateway_in_flight, gateway_tok_s) for a server/model pair.
+
+    Only uses gateway-side metrics (``live_stats`` and explicit gateway fields),
+    never engine-scraped ``out_tok_s`` / ``gen_tok_s`` which include direct bypass
+    traffic.
+    """
+    srv_norm = (server_name or "").strip().lower()
+    mod_norm = (model_name or "").strip().lower()
+
+    in_flight = 0
+    tok_s_window = 0.0
+    tok_s_live = 0.0
+    matched_live = False
+
+    for row in live_rows:
+        r_srv = str(row.get("server") or "").strip().lower()
+        r_mod = str(row.get("model") or "").strip().lower()
+        srv_ok = (not srv_norm) or (r_srv == srv_norm) or (not r_srv)
+        mod_ok = (not mod_norm) or (r_mod == mod_norm) or (not r_mod)
+        if not (srv_ok and mod_ok):
+            continue
+        if not r_srv and not r_mod:
+            continue
+        matched_live = True
+        row_in_flight = _as_int(row.get("in_flight"))
+        wait_gen = _as_int(row.get("waiting")) + _as_int(row.get("generating"))
+        in_flight += max(row_in_flight, wait_gen)
+        tok_s_window += _as_float(row.get("tok_s_throughput")) or 0.0
+        tok_s_live += _as_float(row.get("tok_s_throughput_live")) or 0.0
+
+    # Also honor gateway-side fields attached directly to server / model_stats rows.
+    for srv in servers:
+        s_name = str(srv.get("name") or "").strip().lower()
+        if srv_norm and s_name != srv_norm:
+            continue
+        if not srv_norm and mod_norm:
+            s_models = {m.lower() for m in _server_models(srv)}
+            mstats = srv.get("model_stats") if isinstance(srv.get("model_stats"), dict) else {}
+            if mod_norm not in s_models and mod_norm not in {str(k).lower() for k in mstats}:
+                continue
+        mstats = srv.get("model_stats") if isinstance(srv.get("model_stats"), dict) else {}
+        if mod_norm and mstats:
+            for mk, mv in mstats.items():
+                if str(mk).strip().lower() == mod_norm and isinstance(mv, dict):
+                    if not matched_live:
+                        in_flight += _as_int(mv.get("in_flight"))
+                        tok_s_window += _as_float(mv.get("tok_s_throughput")) or 0.0
+                        tok_s_live += _as_float(mv.get("tok_s_throughput_live")) or 0.0
+        elif not matched_live:
+            in_flight += _as_int(srv.get("in_flight"))
+            tok_s_window += _as_float(srv.get("tok_s_throughput")) or 0.0
+            tok_s_live += _as_float(srv.get("tok_s_throughput_live")) or 0.0
+
+    return in_flight, round(max(tok_s_window, tok_s_live), 2)
+
+
+def _routed_count_for(
+    *,
+    host_ip: str | None,
+    srv_url: str | None,
+    model_name: str | None,
+    ledger: dict[str, list[dict[str, Any]]],
+    window: float,
+) -> int:
+    """Count URL ledger hits inside ``window`` attributable to this host/server/model."""
+    from urllib.parse import urlsplit
+
+    target_keys: set[str] = set()
+    srv_ip: str | None = None
+    srv_port: int | None = None
+    if srv_url:
+        parts = urlsplit(srv_url)
+        srv_ip = normalize_ip(parts.hostname or "")
+        scheme = (parts.scheme or "http").lower()
+        srv_port = parts.port if parts.port is not None else (443 if scheme == "https" else 80 if scheme == "http" else None)
+        exact = key_for(srv_ip, srv_port)
+        if exact:
+            target_keys.add(exact)
+
+    mod_norm = (model_name or "").strip().lower()
+    seen_ids: set[tuple] = set()
+    count = 0
+    for key, entries in ledger.items():
+        key_host = key.rsplit(":", 1)[0].strip("[]")
+        host_match = (
+            (key in target_keys)
+            or (bool(srv_ip) and key_host == srv_ip)
+            or (bool(host_ip) and key_host == host_ip)
+        )
+        if not host_match:
+            continue
+        for entry in entries:
+            if not _inside_window(entry, window):
+                continue
+            e_mod = str(entry.get("model") or "").strip().lower()
+            if mod_norm:
+                # Avoid letting traffic for a co-located model mask another pegged model.
+                if e_mod and e_mod != mod_norm:
+                    continue
+                if not e_mod and key not in target_keys:
+                    continue
+            elif target_keys and key not in target_keys:
+                continue
+            dedupe = (
+                entry.get("ts"),
+                key,
+                entry.get("api_key_hash"),
+                entry.get("client_ip"),
+                entry.get("model"),
+            )
+            if dedupe in seen_ids:
+                continue
+            seen_ids.add(dedupe)
+            count += 1
+    return count
+
+
+def _active_peers_for_host_model(
+    host_row: dict[str, Any] | None,
+    *,
+    srv_port: int | None,
+    model_name: str | None,
+) -> list[dict[str, Any]]:
+    if not host_row:
+        return []
+    ports = host_row.get("ports") or []
+    mod_norm = (model_name or "").strip().lower()
+    matched_ports: list[dict[str, Any]] = []
+    for pr in ports:
+        if srv_port is not None and _as_int(pr.get("port")) == srv_port:
+            matched_ports.append(pr)
+        elif mod_norm and mod_norm in {str(m).strip().lower() for m in (pr.get("models") or [])}:
+            matched_ports.append(pr)
+    if not matched_ports:
+        matched_ports = list(ports)
+
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for pr in matched_ports:
+        pnum = _as_int(pr.get("port"))
+        for peer in pr.get("active_peers") or []:
+            ip = str(peer.get("ip") or "")
+            if not ip:
+                continue
+            by_key[(ip, pnum)] = {
+                "ip": ip,
+                "port": pnum,
+                "connections": _as_int(
+                    peer.get("connections") if peer.get("connections") is not None else peer.get("count", 1)
+                ),
+                "verdict": peer.get("verdict"),
+                "explained": peer.get("explained"),
+                "state": peer.get("state") or "ESTABLISHED",
+            }
+    return sorted(
+        by_key.values(),
+        key=lambda p: (bool(p.get("explained", True)), -_as_int(p.get("connections")), str(p.get("ip"))),
+    )
+
+
+def detect_unattributed_gpu_load(
+    snapshot: dict[str, Any] | None,
+    *,
+    host_rows: list[dict[str, Any]] | None = None,
+    ledger: dict[str, list[dict[str, Any]]] | None = None,
+    window: float | None = None,
+    live_stats: Any = None,
+    util_threshold: float = GPU_PEGGED_UTIL_PCT,
+    tok_s_threshold: float = GPU_LOW_GATEWAY_TOK_S,
+) -> list[dict[str, Any]]:
+    """Detect GPUs pegged >= 80% while gateway traffic to that server/model is absent."""
+    from urllib.parse import urlsplit
+
+    if not snapshot:
+        return []
+    gpu_hosts = list(snapshot.get("gpu_hosts") or [])
+    servers = list(snapshot.get("servers") or [])
+    ledger = ledger if ledger is not None else {}
+    window = window_seconds() if window is None else window
+    live_rows = _normalize_live_stats_rows(
+        live_stats if live_stats is not None else snapshot.get("live_stats")
+    )
+    host_row_by_name = {str(h.get("host") or ""): h for h in (host_rows or [])}
+
+    findings: list[dict[str, Any]] = []
+    for gh in gpu_hosts:
+        if not isinstance(gh, dict):
+            continue
+        host_name = str(gh.get("name") or "")
+        host_ip = _host_ip(str(gh.get("url") or ""))
+        gpus = [g for g in (gh.get("gpus") or []) if isinstance(g, dict)]
+        if not gpus:
+            continue
+
+        # Collect processes from both gpu["processes"] (agent native) and host["procs"] (flat).
+        procs_by_gpu: dict[int, list[dict[str, Any]]] = {}
+        seen_gpu_pid: set[tuple[int, int]] = set()
+        for g in gpus:
+            g_idx = _as_int(g.get("index"))
+            for p in g.get("processes") or []:
+                if not isinstance(p, dict):
+                    continue
+                pid = _as_int(p.get("pid"))
+                if pid and (g_idx, pid) in seen_gpu_pid:
+                    continue
+                if pid:
+                    seen_gpu_pid.add((g_idx, pid))
+                procs_by_gpu.setdefault(g_idx, []).append(p)
+        for p in gh.get("procs") or []:
+            if not isinstance(p, dict):
+                continue
+            g_idx_raw = p.get("gpu_index")
+            g_idx = _as_int(g_idx_raw) if g_idx_raw is not None else -1
+            pid = _as_int(p.get("pid"))
+            if pid and (g_idx, pid) in seen_gpu_pid:
+                continue
+            if pid:
+                seen_gpu_pid.add((g_idx, pid))
+            procs_by_gpu.setdefault(g_idx, []).append(p)
+
+        # Group pegged GPUs by (server_name, model_name).
+        groups: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+        for g in gpus:
+            util = _as_float(g.get("util_pct"))
+            if util is None or util < util_threshold:
+                continue
+            g_idx = _as_int(g.get("index"))
+            power = _as_float(g.get("power_w"))
+            g_procs = list(procs_by_gpu.get(g_idx) or [])
+            if not g_procs and -1 in procs_by_gpu:
+                g_procs = list(procs_by_gpu[-1])
+
+            if not g_procs:
+                srv = _match_server_for_gpu(host_name, host_ip, g_idx, None, None, servers)
+                s_name = str(srv.get("name")) if srv and srv.get("name") else None
+                m_list = _server_models(srv) if srv else []
+                m_name = m_list[0] if len(m_list) == 1 else None
+                bucket_key = (s_name, m_name)
+                bucket = groups.setdefault(
+                    bucket_key,
+                    {"server_obj": srv, "gpu_indices": set(), "utils": [], "powers": [], "pids": set()},
+                )
+                bucket["gpu_indices"].add(g_idx)
+                bucket["utils"].append(util)
+                if power is not None:
+                    bucket["powers"].append(power)
+                continue
+
+            for p in g_procs:
+                proc_server = str(p.get("server") or "").strip() or None
+                proc_model = _proc_model(p)
+                srv = _match_server_for_gpu(host_name, host_ip, g_idx, proc_server, proc_model, servers)
+                s_name = proc_server or (str(srv.get("name")) if srv and srv.get("name") else None)
+                m_name = proc_model
+                if not m_name and srv:
+                    m_list = _server_models(srv)
+                    if len(m_list) == 1:
+                        m_name = m_list[0]
+                bucket_key = (s_name, m_name)
+                bucket = groups.setdefault(
+                    bucket_key,
+                    {"server_obj": srv, "gpu_indices": set(), "utils": [], "powers": [], "pids": set()},
+                )
+                if bucket["server_obj"] is None and srv is not None:
+                    bucket["server_obj"] = srv
+                bucket["gpu_indices"].add(g_idx)
+                bucket["utils"].append(util)
+                if power is not None:
+                    bucket["powers"].append(power)
+                pid = _as_int(p.get("pid"))
+                if pid > 0:
+                    bucket["pids"].add(pid)
+
+        host_row = host_row_by_name.get(host_name)
+        for (s_name, m_name), bucket in sorted(
+            groups.items(), key=lambda kv: (str(kv[0][0] or ""), str(kv[0][1] or ""))
+        ):
+            srv = bucket["server_obj"]
+            srv_url = str(srv.get("url") or "") if isinstance(srv, dict) else None
+            srv_port: int | None = None
+            if srv_url:
+                parts = urlsplit(srv_url)
+                scheme = (parts.scheme or "http").lower()
+                srv_port = parts.port if parts.port is not None else (
+                    443 if scheme == "https" else 80 if scheme == "http" else None
+                )
+            gw_in_flight, gw_tok_s = _gateway_traffic_for(
+                server_name=s_name,
+                model_name=m_name,
+                servers=servers,
+                live_rows=live_rows,
+            )
+            routed_requests = _routed_count_for(
+                host_ip=host_ip,
+                srv_url=srv_url,
+                model_name=m_name,
+                ledger=ledger,
+                window=window,
+            )
+            if gw_in_flight > 0 or gw_tok_s >= tok_s_threshold or routed_requests > 0:
+                continue
+            max_util = round(max(bucket["utils"]), 1)
+            avg_power = (
+                round(sum(bucket["powers"]) / len(bucket["powers"]), 1)
+                if bucket["powers"]
+                else None
+            )
+            active_peers = _active_peers_for_host_model(
+                host_row, srv_port=srv_port, model_name=m_name
+            )
+            label = m_name or s_name or "GPU workload"
+            findings.append({
+                "host": host_name,
+                "server": s_name,
+                "model": m_name,
+                "gpu_indices": sorted(bucket["gpu_indices"]),
+                "max_util_pct": max_util,
+                "avg_power_w": avg_power,
+                "pids": sorted(bucket["pids"]),
+                "gateway_in_flight": gw_in_flight,
+                "gateway_tok_s": gw_tok_s,
+                "routed_requests": routed_requests,
+                "active_peers": active_peers,
+                "reason": (
+                    f"{label} pegged at {max_util:g}% GPU util on {host_name} "
+                    f"with 0 in-flight gateway requests, {gw_tok_s:g} gateway tok/s, "
+                    f"and 0 routed URL ledger hits in window"
+                ),
+            })
+    return findings
 
 
 NO_PORT_DATA_HINT = (
@@ -664,6 +1190,7 @@ def build_report(
     window: float | None = None,
     allowlist: dict[str, Any] | None = None,
     ledger: dict[str, list[dict[str, Any]]] | None = None,
+    live_stats: Any = None,
 ) -> dict[str, Any]:
     """Join agent port data, allowlists and the URL ledger into one report."""
     hosts = list((snapshot or {}).get("gpu_hosts") or [])
@@ -779,6 +1306,39 @@ def build_report(
                 peers.append(row)
             attach_tokens(peers, routed_here)
 
+            active_peers = _enrich_socket_peers(
+                port_row.get("active_peers"),
+                egress=egress,
+                agent_trusted=agent_trusted,
+                routed_ips=routed_ips,
+                routed_here=routed_here,
+                port_routed=port_routed,
+                allowlist=allowlist,
+                local_ips=local_ips,
+                state="ESTABLISHED",
+            )
+            time_wait_peers = _enrich_socket_peers(
+                port_row.get("time_wait_peers"),
+                egress=egress,
+                agent_trusted=agent_trusted,
+                routed_ips=routed_ips,
+                routed_here=routed_here,
+                port_routed=port_routed,
+                allowlist=allowlist,
+                local_ips=local_ips,
+                state="TIME_WAIT",
+            )
+            raw_active_conns = port_row.get("active_connections")
+            if raw_active_conns is not None:
+                active_connections = _as_int(raw_active_conns)
+            else:
+                active_connections = sum(
+                    _as_int(
+                        p.get("connections") if p.get("connections") is not None else p.get("count", 1)
+                    )
+                    for p in active_peers
+                )
+
             host_hits += port_hits
             host_unapproved += port_hits_unapproved
             host_routed += len(routed)
@@ -793,6 +1353,9 @@ def build_report(
                 "hits": port_hits,
                 "hits_unapproved": port_hits_unapproved,
                 "gateway_routed": port_routed,
+                "active_connections": active_connections,
+                "active_peers": active_peers,
+                "time_wait_peers": time_wait_peers,
                 "peers": sorted(peers, key=lambda p: (-_as_int(p.get("hits")), str(p.get("ip")))),
                 "routed": summarize(routed),
             })
@@ -831,11 +1394,33 @@ def build_report(
 
     unexplained_total = totals["hits_unexplained"]
     sorted_hosts = sorted(host_rows, key=lambda h: (-h["hits_unexplained"], str(h["host"])))
+    unattributed = detect_unattributed_gpu_load(
+        snapshot,
+        host_rows=sorted_hosts,
+        ledger=ledger,
+        window=window,
+        live_stats=live_stats,
+    )
+    totals["unattributed_gpu_load"] = len(unattributed)
+    explanation = (
+        "Hits are connections the GPU agent observed on ports that serve models. "
+        "A hit is 'explained' when the agent's own allowlist approved the address, "
+        "when it matches TRUSTED_PROXY_CIDRS, when it is this gateway's own egress "
+        "address, or when the gateway recently routed to that port. Everything else "
+        "reached the model without going through this gateway."
+    )
+    if unattributed:
+        explanation += (
+            f" {len(unattributed)} GPU workload(s) show high utilization (>=80%) "
+            "with little or no matching gateway traffic (in_flight=0, tok/s<5, "
+            "and no routed URL ledger hits in window)."
+        )
     return {
         "hosts": sorted_hosts,
         "deployed_servers": build_deployed_servers_map(
             snapshot, allowlist=allowlist, host_rows=sorted_hosts
         ),
+        "unattributed_gpu_load": unattributed,
         "totals": {
             **totals,
             "by_verdict": verdict_counts,
@@ -860,14 +1445,8 @@ def build_report(
                 "cannot see requests that never went through the gateway."
             ),
         },
-        "severity": _severity(totals, host_rows),
-        "explanation": (
-            "Hits are connections the GPU agent observed on ports that serve models. "
-            "A hit is 'explained' when the agent's own allowlist approved the address, "
-            "when it matches TRUSTED_PROXY_CIDRS, when it is this gateway's own egress "
-            "address, or when the gateway recently routed to that port. Everything else "
-            "reached the model without going through this gateway."
-        ),
+        "severity": _severity(totals, host_rows, unattributed),
+        "explanation": explanation,
     }
 
 
@@ -878,14 +1457,22 @@ def _egress(cache: dict, host_ip: str, port: Any) -> str | None:
     return cache[port]
 
 
-def _severity(totals: dict, hosts: list[dict]) -> str:
+def _severity(
+    totals: dict,
+    hosts: list[dict],
+    unattributed_gpu_load: list[dict] | None = None,
+) -> str:
     """Alert only on hits nobody can account for; never label an agent a liar."""
     if totals.get("hosts", 0) == 0:
         return "empty"
     if totals.get("hosts_reporting", 0) == 0:
+        if unattributed_gpu_load:
+            return "unattributed_gpu_load"
         return "no_agent_data"
     if totals.get("hits_unexplained", 0) > 0:
         return "unexplained_hits"
+    if unattributed_gpu_load:
+        return "unattributed_gpu_load"
     if any(not h.get("approved_configured", True) for h in hosts if h.get("reporting")):
         return "no_allowlist"
     return "clean"
@@ -1081,7 +1668,34 @@ async def get_report(*, use_cache: bool = True, window: float | None = None) -> 
         logger.debug("port_access: poller snapshot unavailable", exc_info=True)
     snapshot = {"gpu_hosts": hosts, "servers": servers, "clusters": clusters}
 
-    report = build_report(snapshot, window=window)
+    eff_window = window_seconds() if window is None else window
+    ledger_map: dict[str, list[dict[str, Any]]] | None = None
+    ledger_source = "memory"
+    try:
+        ledger_map, ledger_source = await get_url_ledger().merged_by_host_port(
+            window_seconds=eff_window
+        )
+    except Exception:  # pragma: no cover - fail open to in-memory snapshot
+        logger.debug("port_access: redis ledger merge failed", exc_info=True)
+
+    live_stats: list[dict[str, Any]] = []
+    try:
+        from ..observability.store import get_live_stats
+
+        live_stats = get_live_stats().snapshot()
+    except Exception:  # pragma: no cover - live stats optional
+        logger.debug("port_access: live_stats unavailable", exc_info=True)
+
+    report = build_report(snapshot, window=window, ledger=ledger_map, live_stats=live_stats)
+    if isinstance(report.get("ledger"), dict):
+        report["ledger"]["source"] = ledger_source
+        report["ledger"]["shared"] = ledger_source == "redis+memory"
+        if ledger_source == "redis+memory":
+            report["ledger"]["note"] = (
+                "URL ledger is merged across replicas via Redis (gw:url_ledger) "
+                "and in-memory state; it cannot see requests that never went "
+                "through the gateway."
+            )
     try:
         report = await enrich_identities(report)
     except Exception:  # pragma: no cover
