@@ -257,7 +257,22 @@ def select_prefix_aware(
     by_name = {getattr(b, "name", ""): b for b in candidates}
     target = None
     result = "hash"
-    if learned:
+    # Prefer exact serving-layer KV-cache block overlap when pushed via kv_events.
+    if keys.checkpoints:
+        try:
+            from .kv_events import get_kv_event_store
+
+            prefix_hashes = [keys.checkpoints[c] for c in sorted(keys.checkpoints)]
+            kv_backend, kv_ratio = get_kv_event_store().best_backend_for_hashes(
+                [getattr(b, "name", "") for b in candidates],
+                prefix_hashes,
+            )
+            if kv_backend and kv_ratio > 0.0 and kv_backend in by_name:
+                target = by_name[kv_backend]
+                result = "kv_event"
+        except Exception:
+            pass
+    if target is None and learned:
         lkey, lname = learned
         if lname in by_name:
             target = by_name[lname]

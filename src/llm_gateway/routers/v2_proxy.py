@@ -155,6 +155,18 @@ async def direct_proxy(
             if not decision.is_allowed:
                 logger.warning("Guardrail blocked /direct request: %s", decision.matches)
                 raise HTTPException(status_code=400, detail=f"Guardrail violation: {decision.reason}")
+            from ..services.guardrail_external import evaluate_external_guardrail, is_external_guardrail_enabled
+            if is_external_guardrail_enabled():
+                from ..services.guardrails_service import _extract_messages_text
+                ext_dec = await evaluate_external_guardrail(
+                    GuardrailPhase.PRE_CALL,
+                    _extract_messages_text(body["messages"]),
+                    model=model or "",
+                    owner_id=owner_id,
+                )
+                if not ext_dec.is_allowed:
+                    logger.warning("External guardrail blocked /direct request: %s", ext_dec.matches)
+                    raise HTTPException(status_code=400, detail=f"Guardrail violation: {ext_dec.reason}")
 
     backend = await config_service.get_backend(session, backend_name)
     if not backend:
@@ -566,6 +578,18 @@ async def dynamic_proxy(
             if not decision.is_allowed:
                 logger.warning("Guardrail blocked request: %s", decision.matches)
                 raise HTTPException(status_code=400, detail=f"Guardrail violation: {decision.reason}")
+            from ..services.guardrail_external import evaluate_external_guardrail, is_external_guardrail_enabled
+            if is_external_guardrail_enabled():
+                from ..services.guardrails_service import _extract_messages_text
+                ext_dec = await evaluate_external_guardrail(
+                    GuardrailPhase.PRE_CALL,
+                    _extract_messages_text(body["messages"]),
+                    model=model or "",
+                    owner_id=owner_id,
+                )
+                if not ext_dec.is_allowed:
+                    logger.warning("External guardrail blocked request: %s", ext_dec.matches)
+                    raise HTTPException(status_code=400, detail=f"Guardrail violation: {ext_dec.reason}")
 
         enable_pii = await config_service.get_setting(session, "ENABLE_PII_MASKING", "false")
         if str(enable_pii).lower() == "true":

@@ -167,6 +167,11 @@ def _parse_sidecar_response(data: Any, threshold: float) -> GuardrailDecision:
     )
 
 
+def is_external_guardrail_enabled() -> bool:
+    """Fast check so proxy hot paths skip text extraction when unconfigured."""
+    return bool(os.getenv("GUARDRAIL_EXTERNAL_URL", "").strip())
+
+
 async def evaluate_external_guardrail(
     phase: GuardrailPhase | str,
     text: str,

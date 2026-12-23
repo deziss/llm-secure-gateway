@@ -405,6 +405,8 @@ from .routers.context import router as context_router
 app.include_router(context_router)
 from .routers.throttle import router as throttle_router
 app.include_router(throttle_router)
+from .routers.kv_events import router as kv_events_router
+app.include_router(kv_events_router)
 app.include_router(bots_router)
 app.include_router(aliases_router)
 app.include_router(spend_router)
