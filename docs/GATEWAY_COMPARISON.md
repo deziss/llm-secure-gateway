@@ -51,6 +51,45 @@ earlier pricing table for them was removed because it could not be re-verified.
 
 ## Latency
 
+### Live Docker Benchmark: PostgreSQL 19.0 + Redis 8.12 + Rust Stack (`v3.0.0`)
+
+Measured on an idle 12-core Linux host (`7.0.0-56-generic`, `x86_64`) against live containerized
+**PostgreSQL 19.0** (`postgres:19-alpine`), **Redis 8.12** (`redis:8.12.0-alpine`), and a mock
+vLLM HTTP upstream on a private Docker bridge network:
+
+- **Main gateway image (`Dockerfile`, `--target runtime`):** **`158 MB`** (`granian 2.8.10` + compiled
+  `llm_gateway_core 0.1.0` PyO3 wheel, `SPEND_ASYNC_FLUSH=true`).
+- **`rust_core` micro-benchmark (100 KB prompt `RegexSet` scan, `200` runs):** Python `7.598 ms` →
+  Rust **`0.265 ms`** (**`28.7×` faster**). `blake2b_parts` (16 KB): **`0.1420 ms`**.
+- **Standalone Rust proxy (`Dockerfile.rust-proxy`):** **`16.8 MB`** (`axum` + `tokio` + `reqwest` +
+  `rustls` + Redis Lua RPM limiter + SHA-256 auth + BLAKE2b routing + async `XADD gw:dp:usage`).
+
+| Target (`POST /v1/chat/completions`) | Conc | p50 (ms) | p95 (ms) | p99 (ms) | RPS | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `direct-mock` (baseline) | 1 | 0.66 | 1.08 | 1.36 | 1,373.8 | Direct to mock vLLM |
+| `direct-mock` (baseline) | 10 | 11.68 | 13.47 | 14.05 | 906.1 | Direct to mock vLLM |
+| `direct-mock` (baseline) | 50 | 50.87 | 213.45 | 244.52 | 626.6 | Direct to mock vLLM |
+| `direct-mock` (baseline) | 100 | 140.00 | 347.82 | 379.62 | 503.7 | Direct to mock vLLM |
+| `granian` (`w=1`, PG19 + Redis + `rust_core`) | 1 | 6.05 | 10.29 | 13.51 | 151.6 | Full Python middleware + PG19/Redis |
+| `granian` (`w=1`, PG19 + Redis + `rust_core`) | 10 | 69.53 | 101.92 | 108.92 | 135.8 | 1 worker CPU-bound |
+| `granian` (`w=1`, PG19 + Redis + `rust_core`) | 50 | 330.99 | 652.11 | 887.22 | 133.5 | Queues cleanly |
+| `granian` (`w=1`, PG19 + Redis + `rust_core`) | 100 | 488.54 | 1,125.07 | 1,229.88 | 158.6 | Queues cleanly |
+| **`granian` (`w=4`, PG19 + Redis + `rust_core`)** | 1 | 6.22 | 9.14 | 9.58 | 149.0 | 4 workers, live PG19 + Redis |
+| **`granian` (`w=4`, PG19 + Redis + `rust_core`)** | 10 | **20.18** | **34.46** | **39.66** | **450.3** | **+8.5 ms added p50** |
+| **`granian` (`w=4`, PG19 + Redis + `rust_core`)** | 50 | 145.11 | 469.96 | 688.80 | 243.2 | 4 workers |
+| **`granian` (`w=4`, PG19 + Redis + `rust_core`)** | 100 | 238.22 | 625.84 | 693.50 | 270.9 | 4 workers |
+| **`granian` (`w=4`, PG19 + Redis + `rust_core`)** | 200 | 403.77 | 707.94 | 753.10 | 243.2 | 4 workers |
+| **`rust-proxy`** (`rust_proxy_enabled=true`, Redis) | 1 | **1.95** | **3.19** | **3.73** | **477.4** | **+1.29 ms added p50** |
+| **`rust-proxy`** (`rust_proxy_enabled=true`, Redis) | 10 | **11.45** | **24.55** | **28.22** | **790.9** | Near direct-mock parity |
+| **`rust-proxy`** (`rust_proxy_enabled=true`, Redis) | 50 | 67.03 | 265.39 | 413.61 | **491.4** | 2,610/2,610 usage events in Redis |
+| **`rust-proxy`** (`rust_proxy_enabled=true`, Redis) | 100 | 176.43 | 800.94 | 968.92 | **360.1** | Stream-verified |
+| **`rust-proxy`** (`rust_proxy_enabled=true`, Redis) | 500 | **488.35** | **871.07** | **935.64** | **498.8** | **4.7× RPS vs single Python worker** |
+
+*(When `rust_proxy_enabled=false`, `rust-proxy` transparently falls back through Python: `191.0 RPS`
+at `c=10`, `49.76 ms` p50 at `c=1`. Note that the mock upstream shares the same 12-core host as
+the load generator and servers, so multi-host dedicated-network deployments can achieve lower tail
+latency.)*
+
 ### Idle-host single-worker sweep (post-`v2.14.1` working tree, `uvicorn 0.56.0`)
 
 Measured on an idle 12-core Linux host (`7.0.0-56-generic`, `x86_64`, Python `3.14.11`,

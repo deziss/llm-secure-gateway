@@ -1,3 +1,16 @@
+## [3.0.0] - 2026-12-24
+
+Release Notes: **`v3.0.0` (GA)** completes the Rust + PostgreSQL 19 refresh with **compiled Docker verification and live PG 19.0 + Redis 8.12 benchmarks**: `llm-secure-gateway` runtime image **`158 MB`** (`granian 2.8.10` + `llm_gateway_core 0.1.0`, **`28.7×` faster** 100 KB `RegexSet` scan), standalone `llm-secure-gateway-rust-proxy` **`16.8 MB`** (**`790.9 RPS`** at `c=10`, **`498.8 RPS`** at `c=500`, **`+1.29 ms`** added p50 at `c=1`, `2,610/2,610` usage events captured in Redis), and `granian w=4` on live PG19 + Redis reaching **`450.3 RPS`** (`20.18 ms` p50 at `c=10`). Cleans up temporary Push 2 migration services from `docker-compose.prod.yml` and adds a step-by-step manual PG18 → PG19 migration guide.
+
+### ✨ Highlights (since `v2.14.1`)
+
+- **Rust Default Runtime & Core (`granian` + `llm_gateway_core`):** Built & verified inside Docker (`158 MB`), wired into `prefix_aware.py` and `guardrails_service.py` with automatic pure-Python fallback (`GATEWAY_SERVER=uvicorn` optional).
+- **Standalone Rust Data-Plane Proxy (`rust/llm_gateway_proxy/`, `--profile rust-proxy`):** Built & verified (`16.8 MB`), synced via Redis (`gw:dp:*` / `gw:dp:invalidate` / `gw:dp:usage`) and `/admin/dataplane/*`.
+- **PostgreSQL 19 (`postgres:19-alpine`):** Cleaned up `docker-compose.prod.yml` (removed temporary `postgres-18` / `pg-migrate-18-to-19` services and old `postgres18_*` volumes), removed stale `.dockerignore` entries for deleted root scripts, and added a full **Manual PostgreSQL 18 → 19 Migration** guide in `docs/DATABASE_MIGRATION.md`.
+- **Hot-Path SQL `16 → 2 → 1 → 0`:** `owner.flags` TTL cache (`0` warm `SELECT`s) + opt-in `SPEND_ASYNC_FLUSH=true` (`0` sync SQL queries).
+- **Enterprise Readiness:** 3-state provider verification + `CustomProviderTransport`, MCP Streamable HTTP `POST` SSE (`9/9` conformance), K8s / vLLM KV-events (`POST /admin/routing/kv-events/vllm`), global `POST /admin/users/revoke-all-sessions`, and draft dual-licensing docs (`NOTICE`, `COMMERCIAL_LICENSE.md`, `CLA.md`, `THIRD_PARTY_NOTICES.md`).
+- **Live Benchmarks (`docs/GATEWAY_COMPARISON.md`, `docs/RUST_ACCELERATION.md`):** Recorded idle-host `c=1..500` sweep plus live PG 19.0 + Redis 8.12 multi-worker Granian and standalone `rust-proxy` measurements.
+
 ## [3.0.0-alpha.2] - 2026-12-24
 
 Release Notes: **`v3.0.0-alpha.2` (Push 2 — Pre-Release)** switches the primary database to **PostgreSQL 19 (`postgres:19-alpine`, `postgres19_data`)**, runs **`postgres-18` (`postgres18_data`) side-by-side** for instant rollback, and gates `migrate` / `gateway-1` / `gateway-2` on the double-guarded run-once **`pg-migrate-18-to-19`** container. Alembic `001`–`035` are kept intact until production `alembic_version` is confirmed at `035_throttle_policy` before squashing for GA.

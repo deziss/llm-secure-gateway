@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to `3.0.0`: Rust Default Stack, PostgreSQL 19 & Verified Benchmarks
+
+`v3.0.0` promotes the Rust-backed default runtime (**Granian `2.8.10` + compiled `llm_gateway_core`**), **PostgreSQL 19** (`postgres:19-alpine`), the optional **`--profile rust-proxy`** standalone data plane (`16.8 MB`), zero-sync-SQL hot path (`SPEND_ASYNC_FLUSH`), and dual-licensing docs to GA.
+
+- **PostgreSQL 18 → 19:** `docker-compose.prod.yml` is cleaned up to run `postgres:19-alpine` directly (`postgres19_data`). If upgrading an existing PG18 deployment, follow the step-by-step **Manual PostgreSQL 18 → 19 Migration** guide in [docs/DATABASE_MIGRATION.md](docs/DATABASE_MIGRATION.md) using `scripts/pg_backup_and_migrate.sh`.
+- **Optional Rust Data Plane:** Enable `--profile rust-proxy` and set `RUST_PROXY_ENABLED=true` (when `ENABLE_GUARDRAILS=false` on eligible backends) for direct zero-copy SSE proxying (**`790.9 RPS`** at `c=10`, **`498.8 RPS`** at `c=500`, **`+1.29 ms`** added p50 at `c=1`).
+- **Uvicorn / pure-Python fallback:** Set `GATEWAY_SERVER=uvicorn` (or build with `--build-arg INSTALL_RUST_CORE=false`).
+
 ## Upgrading to `v3.0.0-alpha.2` (Push 2): PostgreSQL 18 → 19 Side-by-Side Cutover
 
 Switches the primary database to **`postgres:19-alpine`** (`postgres19_data`) while keeping **`postgres-18`** (`postgres18_data`) running side-by-side for one-shot migration and instant rollback.

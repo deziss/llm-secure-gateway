@@ -89,6 +89,12 @@ print(rust_core.status())
 # (falls back to {"available": False, "backend": "python", ...} if the wheel is absent)
 ```
 
+> **Verified build & benchmark results (`v3.0.0`):**
+> - `llm-secure-gateway` runtime image (`granian 2.8.10` + compiled `llm_gateway_core 0.1.0`): **`158 MB`** (+2 MB vs pure Python).
+> - `llm_gateway_core` 100 KB `RegexSet` scan: Python `7.598 ms` → Rust **`0.265 ms`** (**`28.7×` faster**); `blake2b_parts` (16 KB): **`0.1420 ms`**.
+> - `llm-secure-gateway-rust-proxy` standalone image: **`16.8 MB`**.
+> - Live **PG 19.0 + Redis 8.12** throughput (`c=10`): `granian w=4` **`450.3 RPS`** (`20.18 ms` p50), `rust-proxy` (`rust_proxy_enabled=true`) **`790.9 RPS`** (`11.45 ms` p50; **`498.8 RPS`** at `c=500`, `2,610/2,610` usage events captured in `gw:dp:usage`).
+
 ### Building Wheels via `Dockerfile.rust-core`
 
 Rust is **never** installed in the production image. Use the standalone

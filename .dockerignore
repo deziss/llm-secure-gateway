@@ -68,5 +68,3 @@ _legacy_ui/
 .impeccable/
 
 # Operator-only scripts
-dump_db.sh
-import_db.sh

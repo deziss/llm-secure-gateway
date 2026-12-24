@@ -79,6 +79,104 @@ from `docker-compose.prod.yml` and archive `pg_backups` off-host.
 
 ---
 
+## Manual PostgreSQL 18 → 19 Migration (Step-by-Step)
+
+Use this procedure if you want to migrate manually without the `pg-migrate-18-to-19`
+Compose helper (or when migrating across separate hosts).
+
+> **Always run `pg_dump` and `pg_restore` from `postgres:19-alpine` (never with
+> `docker exec -t`)** so dumps match PostgreSQL 19's forced
+> `standard_conforming_strings = on` and avoid pseudo-TTY CRLF corruption.
+
+### 1. Freeze writes and take a verified PG19-format dump from PG18
+
+```bash
+# Stop gateways so no new writes land during the dump
+docker compose -f docker-compose.prod.yml stop gateway-1 gateway-2
+
+# Dump from running postgres-18 (replace network/host if running cross-host)
+docker run --rm --network llm_secure_gateway_prod_default_net \
+  -v "$PWD/pg18_backup:/backups" \
+  -e PGPASSWORD="${POSTGRES_PASSWORD}" \
+  postgres:19-alpine \
+  pg_dump -Fc -Z 6 --no-owner --no-acl \
+    -h llm-gateway-postgres -p 5432 -U gateway -d gateway_db \
+    -f /backups/pg18_manual.dump
+
+# Check checksum and archive readability
+sha256sum pg18_backup/pg18_manual.dump > pg18_backup/pg18_manual.dump.sha256
+docker run --rm -v "$PWD/pg18_backup:/backups:ro" postgres:19-alpine \
+  pg_restore --list /backups/pg18_manual.dump > /dev/null
+```
+
+### 2. Record row counts on PG18
+
+```bash
+docker exec llm-gateway-postgres psql -At -U gateway -d gateway_db -c "
+  SELECT tablename || '=' || (xpath('/row/cnt/text()',
+    query_to_xml(format('SELECT count(*) AS cnt FROM %I.%I', schemaname, tablename), false, true, '')
+  ))[1]::text
+  FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+" > pg18_backup/counts_pg18.txt
+```
+
+### 3. Start PostgreSQL 19 on a fresh volume (`postgres19_data`)
+
+```bash
+# Rename/stop the PG18 container (keeps postgres18_data untouched for rollback)
+docker compose -f docker-compose.prod.yml stop postgres
+docker compose -f docker-compose.prod.yml up -d postgres-18 postgres
+```
+
+*(If running on a standalone host, start `postgres:19-alpine` with a fresh
+volume mounted at `/var/lib/postgresql` so `PGDATA=/var/lib/postgresql/19/docker`.)*
+
+### 4. Restore into PG19, run `ANALYZE`, and verify row counts
+
+```bash
+docker run --rm --network llm_secure_gateway_prod_default_net \
+  -v "$PWD/pg18_backup:/backups:ro" \
+  -e PGPASSWORD="${POSTGRES_PASSWORD}" \
+  postgres:19-alpine \
+  pg_restore --single-transaction --exit-on-error --no-owner --no-acl \
+    -h postgres -p 5432 -U gateway -d gateway_db \
+    /backups/pg18_manual.dump
+
+docker exec llm-gateway-postgres psql -U gateway -d gateway_db -c "ANALYZE;"
+
+docker exec llm-gateway-postgres psql -At -U gateway -d gateway_db -c "
+  SELECT tablename || '=' || (xpath('/row/cnt/text()',
+    query_to_xml(format('SELECT count(*) AS cnt FROM %I.%I', schemaname, tablename), false, true, '')
+  ))[1]::text
+  FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+" > pg18_backup/counts_pg19.txt
+
+diff -u pg18_backup/counts_pg18.txt pg18_backup/counts_pg19.txt
+```
+
+Zero diff output means every public table matches exactly.
+
+### 5. Run Alembic check and start gateways
+
+```bash
+docker compose -f docker-compose.prod.yml run --rm migrate
+docker compose -f docker-compose.prod.yml up -d gateway-1 gateway-2 frontend
+```
+
+If you use `--profile replica`, start `postgres-replica` after `postgres` is
+healthy (`deploy/postgres/replica-entrypoint.sh` clones PG19 via `pg_basebackup`
+into `postgres19_replica_data`).
+
+### 6. Rollback (if needed)
+
+```bash
+docker compose -f docker-compose.prod.yml stop gateway-1 gateway-2
+# Point DATABASE_URL in .env at postgres-18:5432 (postgres18_data is intact)
+docker compose -f docker-compose.prod.yml up -d gateway-1 gateway-2
+```
+
+---
+
 ## Manual Backup & Restore
 
 ```bash
