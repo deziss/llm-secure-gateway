@@ -345,6 +345,21 @@ def _run_gateway_server(
 
     app.router.lifespan_context = _bench_lifespan
 
+    # Benchmark-only SQL query counter (never registered in production app code).
+    from sqlalchemy import event as _sa_event
+    from llm_gateway.database import engine as _bench_engine
+
+    _sql_counter = [0]
+
+    def _count_sql(conn, cursor, statement, parameters, context, executemany):
+        _sql_counter[0] += 1
+
+    _sa_event.listen(_bench_engine.sync_engine, "before_cursor_execute", _count_sql)
+
+    @app.get("/__bench_sql_count", include_in_schema=False)
+    async def _get_bench_sql_count():
+        return {"sql_count": _sql_counter[0]}
+
     uvicorn.run(
         app,
         host="127.0.0.1",
@@ -445,8 +460,17 @@ async def _benchmark_pass(
     warmup_count: int,
     concurrencies: list[int],
     label: str,
+    gw_pid: int | None = None,
 ) -> list[dict[str, Any]]:
     import httpx
+
+    ps_proc = None
+    if gw_pid is not None:
+        try:
+            import psutil
+            ps_proc = psutil.Process(gw_pid)
+        except Exception:
+            ps_proc = None
 
     limits = httpx.Limits(
         max_keepalive_connections=max(20, max(concurrencies) * 2),
@@ -456,18 +480,20 @@ async def _benchmark_pass(
     direct_headers = {"content-type": "application/json"}
 
     results: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(limits=limits, timeout=30.0) as client:
+    async with httpx.AsyncClient(limits=limits, timeout=60.0) as client:
         for conc in concurrencies:
+            n_req = max(requests_count, conc)
+            n_warm = max(warmup_count, min(conc, 50))
             # 1. GET /health (gateway direct)
             await _run_load(
                 client, "GET", f"{gateway_url}/health",
                 headers=None, json_body=None,
-                requests_count=warmup_count, concurrency=conc,
+                requests_count=n_warm, concurrency=conc,
             )
             health_stats = await _run_load(
                 client, "GET", f"{gateway_url}/health",
                 headers=None, json_body=None,
-                requests_count=requests_count, concurrency=conc,
+                requests_count=n_req, concurrency=conc,
             )
             results.append({"suite": label, "route": "GET /health", "concurrency": conc, **health_stats})
 
@@ -475,12 +501,12 @@ async def _benchmark_pass(
             await _run_load(
                 client, "GET", f"{gateway_url}/v1/models",
                 headers=gw_headers, json_body=None,
-                requests_count=warmup_count, concurrency=conc,
+                requests_count=n_warm, concurrency=conc,
             )
             models_stats = await _run_load(
                 client, "GET", f"{gateway_url}/v1/models",
                 headers=gw_headers, json_body=None,
-                requests_count=requests_count, concurrency=conc,
+                requests_count=n_req, concurrency=conc,
             )
             results.append({"suite": label, "route": "GET /v1/models", "concurrency": conc, **models_stats})
 
@@ -488,12 +514,12 @@ async def _benchmark_pass(
             await _run_load(
                 client, "POST", f"{mock_url}/v1/chat/completions",
                 headers=direct_headers, json_body=CHAT_PAYLOAD,
-                requests_count=warmup_count, concurrency=conc,
+                requests_count=n_warm, concurrency=conc,
             )
             direct_chat = await _run_load(
                 client, "POST", f"{mock_url}/v1/chat/completions",
                 headers=direct_headers, json_body=CHAT_PAYLOAD,
-                requests_count=requests_count, concurrency=conc,
+                requests_count=n_req, concurrency=conc,
             )
             results.append(
                 {
@@ -508,25 +534,70 @@ async def _benchmark_pass(
             await _run_load(
                 client, "POST", f"{gateway_url}/v1/chat/completions",
                 headers=gw_headers, json_body=CHAT_PAYLOAD,
-                requests_count=warmup_count, concurrency=conc,
+                requests_count=n_warm, concurrency=conc,
             )
+            await asyncio.sleep(0.05)
+            sql_before = None
+            try:
+                sr = await client.get(f"{gateway_url}/__bench_sql_count")
+                if sr.status_code == 200:
+                    sql_before = sr.json().get("sql_count")
+            except Exception:
+                sql_before = None
+            cpu_before = None
+            t_cpu0 = time.perf_counter()
+            if ps_proc is not None:
+                try:
+                    ct = ps_proc.cpu_times()
+                    cpu_before = ct.user + ct.system
+                except Exception:
+                    cpu_before = None
+
             gw_chat = await _run_load(
                 client, "POST", f"{gateway_url}/v1/chat/completions",
                 headers=gw_headers, json_body=CHAT_PAYLOAD,
-                requests_count=requests_count, concurrency=conc,
+                requests_count=n_req, concurrency=conc,
             )
+
+            cpu_pct = None
+            rss_mb = None
+            if ps_proc is not None and cpu_before is not None:
+                try:
+                    ct = ps_proc.cpu_times()
+                    dt = max(time.perf_counter() - t_cpu0, 1e-6)
+                    cpu_pct = round(((ct.user + ct.system) - cpu_before) / dt * 100.0, 1)
+                    rss_mb = round(ps_proc.memory_info().rss / (1024 * 1024), 1)
+                except Exception:
+                    pass
+            sql_per_req = None
+            if sql_before is not None:
+                try:
+                    await asyncio.sleep(0.05)
+                    sr2 = await client.get(f"{gateway_url}/__bench_sql_count")
+                    if sr2.status_code == 200:
+                        sql_after = sr2.json().get("sql_count")
+                        if sql_after is not None:
+                            sql_per_req = round((sql_after - sql_before) / max(n_req, 1), 2)
+                except Exception:
+                    pass
+
             added_p50 = round(gw_chat["p50_ms"] - direct_chat["p50_ms"], 3)
             added_p95 = round(gw_chat["p95_ms"] - direct_chat["p95_ms"], 3)
-            results.append(
-                {
-                    "suite": label,
-                    "route": "POST /v1/chat/completions (gateway)",
-                    "concurrency": conc,
-                    **gw_chat,
-                    "gateway_added_p50_ms": added_p50,
-                    "gateway_added_p95_ms": added_p95,
-                }
-            )
+            row = {
+                "suite": label,
+                "route": "POST /v1/chat/completions (gateway)",
+                "concurrency": conc,
+                **gw_chat,
+                "gateway_added_p50_ms": added_p50,
+                "gateway_added_p95_ms": added_p95,
+            }
+            if sql_per_req is not None:
+                row["sql_per_req"] = sql_per_req
+            if cpu_pct is not None:
+                row["cpu_pct"] = cpu_pct
+            if rss_mb is not None:
+                row["rss_mb"] = rss_mb
+            results.append(row)
 
     return results
 
@@ -609,6 +680,7 @@ async def _run_suite(args: argparse.Namespace) -> dict[str, Any]:
                         warmup_count=args.warmup,
                         concurrencies=concurrencies,
                         label=label,
+                        gw_pid=gw_proc.pid,
                     )
                     all_results.extend(pass_results)
                 finally:
@@ -668,16 +740,19 @@ def _render_markdown(report: dict[str, Any]) -> str:
         "",
         "## Results",
         "",
-        "| Suite | Route | Concurrency | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) | RPS | Added p50 (ms) | Added p95 (ms) |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Suite | Route | Concurrency | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) | RPS | Added p50 (ms) | Added p95 (ms) | SQL/req | CPU % | RSS (MB) |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in report["results"]:
         added_p50 = f"{r['gateway_added_p50_ms']:.3f}" if "gateway_added_p50_ms" in r else "—"
         added_p95 = f"{r['gateway_added_p95_ms']:.3f}" if "gateway_added_p95_ms" in r else "—"
+        sql_pr = f"{r['sql_per_req']:.2f}" if "sql_per_req" in r else "—"
+        cpu_p = f"{r['cpu_pct']:.1f}" if "cpu_pct" in r else "—"
+        rss = f"{r['rss_mb']:.1f}" if "rss_mb" in r else "—"
         lines.append(
             f"| {r['suite']} | `{r['route']}` | {r['concurrency']} | "
             f"{r['p50_ms']:.3f} | {r['p95_ms']:.3f} | {r['p99_ms']:.3f} | "
-            f"{r['mean_ms']:.3f} | {r['rps']:.1f} | {added_p50} | {added_p95} |"
+            f"{r['mean_ms']:.3f} | {r['rps']:.1f} | {added_p50} | {added_p95} | {sql_pr} | {cpu_p} | {rss} |"
         )
 
     lines.extend(

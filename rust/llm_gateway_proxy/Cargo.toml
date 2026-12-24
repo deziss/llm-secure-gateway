@@ -1,0 +1,29 @@
+[package]
+name = "llm_gateway_proxy"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Optional standalone Axum data-plane proxy for LLM Secure Gateway (Phase 3)."
+
+[[bin]]
+name = "llm_gateway_proxy"
+path = "src/main.rs"
+
+[dependencies]
+# Permissive crates only (MIT / Apache-2.0 / BSD-3-Clause), compatible with AGPL-3.0-or-later.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+blake2 = "0.10"
+bytes = "1"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+http = "1"
+tower = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -41,6 +41,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .. import rust_core
 from .gpu_aware import _match_server_stat
 
 CHECKPOINTS = (1, 2, 4, 8, 16, 32, 64)
@@ -50,6 +51,8 @@ PREFIX_ENGINES = ("vllm", "sglang")
 
 
 def _h(*parts: bytes) -> bytes:
+    if rust_core.RUST_CORE_AVAILABLE:
+        return bytes.fromhex(rust_core.blake2b_parts(parts))
     h = hashlib.blake2b(digest_size=16)
     for p in parts:
         h.update(len(p).to_bytes(4, "big"))
@@ -190,9 +193,13 @@ def _weight(b) -> float:
 def rendezvous_rank(backends: list, key: str) -> list:
     """Weighted rendezvous (HRW) order, best first: score = -w / ln(u)."""
     def score(b) -> float:
-        d = hashlib.blake2b(f"{key}|{getattr(b, 'name', '')}".encode(), digest_size=8).digest()
+        name = getattr(b, "name", "")
+        w = _weight(b)
+        if rust_core.RUST_CORE_AVAILABLE:
+            return rust_core.rendezvous_rank(key, name, w)
+        d = hashlib.blake2b(f"{key}|{name}".encode(), digest_size=8).digest()
         u = (int.from_bytes(d, "big") + 1) / (2 ** 64 + 1)
-        return -_weight(b) / math.log(u)
+        return -w / math.log(u)
     return sorted(backends, key=lambda b: (-score(b), getattr(b, "name", "")))
 
 
@@ -253,8 +260,12 @@ def select_prefix_aware(
     if not any(has_prefix_cache(b, snapshot) for b in candidates):
         return PrefixChoice(gpu_fallback(candidates), "fallback", "no_prefix_cache")
 
-    ranked = rendezvous_rank(candidates, keys.h1)
-    by_name = {getattr(b, "name", ""): b for b in candidates}
+    # Skip unhealthy backends during pod draining/crashes while preserving fallback if all report unhealthy.
+    healthy = [b for b in candidates if is_healthy(b, snapshot)]
+    pool = healthy if healthy else candidates
+
+    ranked = rendezvous_rank(pool, keys.h1)
+    by_name = {getattr(b, "name", ""): b for b in pool}
     target = None
     result = "hash"
     # Prefer exact serving-layer KV-cache block overlap when pushed via kv_events.

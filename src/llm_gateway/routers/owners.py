@@ -326,6 +326,8 @@ async def create_owner(
         )
         await session.commit()
         await session.refresh(new_owner)
+        from ..services.owner_service import invalidate_owner_flags
+        invalidate_owner_flags(new_owner.id)
 
         from ..services.email_service import get_email_service
         try:
@@ -383,6 +385,9 @@ async def update_owner(
     if "monthly_budget_usd" in updates:
         from ..services.spend_service import invalidate_owner_budget
         invalidate_owner_budget(owner_id)
+    if "block_endpoints" in updates:
+        from ..services.owner_service import invalidate_owner_flags
+        invalidate_owner_flags(owner_id)
     return owner
 
 @router.post("/owners/{owner_id}/keys", response_model=ProviderKey)
@@ -435,6 +440,8 @@ async def delete_owner(
             raise HTTPException(status_code=403, detail="Not authorized to delete.")
     await service.delete_owner(session, owner_id)
     await session.commit()
+    from ..services.owner_service import invalidate_owner_flags
+    invalidate_owner_flags(owner_id)
     return {"status": "deleted"}
 
 class OwnerPermissionCreate(BaseModel):

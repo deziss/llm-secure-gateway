@@ -9,6 +9,7 @@ import re
 import json
 from typing import Optional, Any
 
+from .. import rust_core
 from .guardrail_packs import (
     evaluate_guardrail_packs,
     list_guardrail_packs,
@@ -46,6 +47,10 @@ _COMPILED_PATTERNS = [
     {**p, "regex": re.compile(p["pattern"], re.IGNORECASE)}
     for p in INJECTION_PATTERNS
 ]
+_INJECTION_SCANNER = rust_core.RegexSetScanner(
+    [p["pattern"] for p in INJECTION_PATTERNS],
+    ignore_case=True,
+)
 
 SENSITIVITY_THRESHOLDS = {
     "low": {"high"},               # Only block high severity
@@ -70,14 +75,25 @@ def check_prompt_injection(
         content = msg.get("content", "")
         if not isinstance(content, str):
             continue
-        for p in _COMPILED_PATTERNS:
-            if p["regex"].search(content):
+        role = msg.get("role", "unknown")
+        if rust_core.RUST_CORE_AVAILABLE:
+            for idx in _INJECTION_SCANNER.match_indices(content):
+                p = INJECTION_PATTERNS[idx]
                 matched.append({
                     "severity": p["severity"],
                     "category": p["category"],
                     "pattern": p["pattern"],
-                    "role": msg.get("role", "unknown"),
+                    "role": role,
                 })
+        else:
+            for p in _COMPILED_PATTERNS:
+                if p["regex"].search(content):
+                    matched.append({
+                        "severity": p["severity"],
+                        "category": p["category"],
+                        "pattern": p["pattern"],
+                        "role": role,
+                    })
 
     if not matched:
         return True, 1.0, []
@@ -126,11 +142,39 @@ DANGEROUS_TOOL_PATTERNS = [
     re.compile(r"(;\s*(rm|cat\s+/etc/shadow|nc\s+-e|curl\s+.*\|\s*sh))", re.IGNORECASE),
 ]
 
+def _pattern_with_flags(rx: re.Pattern[str]) -> str:
+    """Preserve per-pattern ``re.IGNORECASE`` flag for ``RegexSetScanner``."""
+    return f"(?i){rx.pattern}" if rx.flags & re.IGNORECASE else rx.pattern
+
+
 # Patterns for sensitive leakages in post_call outputs
 SENSITIVE_OUTPUT_PATTERNS = [
     re.compile(r"-----BEGIN\s+[A-Z0-9\s_-]+KEY-----", re.IGNORECASE),
     re.compile(r"\b(sk-[a-zA-Z0-9]{32,}|ghp_[a-zA-Z0-9]{36}|AKIA[0-9A-Z]{16})\b"),
 ]
+
+_DANGEROUS_TOOL_SCANNER = rust_core.RegexSetScanner(
+    [_pattern_with_flags(p) for p in DANGEROUS_TOOL_PATTERNS],
+    ignore_case=False,
+)
+_SENSITIVE_OUTPUT_SCANNER = rust_core.RegexSetScanner(
+    [_pattern_with_flags(p) for p in SENSITIVE_OUTPUT_PATTERNS],
+    ignore_case=False,
+)
+
+
+def scan_dangerous_tool_args(text: str) -> bool:
+    """Return True if ``text`` matches any dangerous tool-argument pattern."""
+    if rust_core.RUST_CORE_AVAILABLE:
+        return _DANGEROUS_TOOL_SCANNER.is_match(text)
+    return any(pat.search(text) for pat in DANGEROUS_TOOL_PATTERNS)
+
+
+def scan_sensitive_output(text: str) -> bool:
+    """Return True if ``text`` matches any sensitive output pattern."""
+    if rust_core.RUST_CORE_AVAILABLE:
+        return _SENSITIVE_OUTPUT_SCANNER.is_match(text)
+    return any(pat.search(text) for pat in SENSITIVE_OUTPUT_PATTERNS)
 
 
 class GuardrailDecision:
@@ -315,10 +359,13 @@ def evaluate_guardrail(
         elif phase == GuardrailPhase.TOOL_ARGS:
             # Payload is arguments dict
             args_str = json.dumps(payload) if isinstance(payload, (dict, list)) else str(payload)
-            matched = []
-            for pat in DANGEROUS_TOOL_PATTERNS:
-                if pat.search(args_str):
-                    matched.append(pat.pattern)
+            if rust_core.RUST_CORE_AVAILABLE:
+                matched = [
+                    DANGEROUS_TOOL_PATTERNS[idx].pattern
+                    for idx in _DANGEROUS_TOOL_SCANNER.match_indices(args_str)
+                ]
+            else:
+                matched = [pat.pattern for pat in DANGEROUS_TOOL_PATTERNS if pat.search(args_str)]
             pack_matches = (
                 evaluate_guardrail_packs(phase, args_str, enabled_packs)
                 if enabled_packs
@@ -336,10 +383,13 @@ def evaluate_guardrail(
 
         elif phase == GuardrailPhase.POST_CALL or phase == GuardrailPhase.TOOL_OUTPUT:
             text = payload if isinstance(payload, str) else json.dumps(payload)
-            matched = []
-            for pat in SENSITIVE_OUTPUT_PATTERNS:
-                if pat.search(text):
-                    matched.append(pat.pattern)
+            if rust_core.RUST_CORE_AVAILABLE:
+                matched = [
+                    SENSITIVE_OUTPUT_PATTERNS[idx].pattern
+                    for idx in _SENSITIVE_OUTPUT_SCANNER.match_indices(text)
+                ]
+            else:
+                matched = [pat.pattern for pat in SENSITIVE_OUTPUT_PATTERNS if pat.search(text)]
             pack_matches = (
                 evaluate_guardrail_packs(phase, text, enabled_packs)
                 if enabled_packs

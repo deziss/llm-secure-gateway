@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # SystemSetting keys for selective session revocation (zero Alembic migration)
 SSO_ONLY_ACTIVATED_AT_KEY = "SSO_ONLY_ACTIVATED_AT"
 USER_SESSION_REVOKED_AT_KEY = "USER_SESSION_REVOKED_AT_JSON"
+GLOBAL_SESSION_REVOKED_AT_KEY = "GLOBAL_SESSION_REVOKED_AT"
 
 # Transports
 bearer_transport = BearerTransport(tokenUrl="auth/jwt/login")
@@ -72,7 +73,13 @@ async def _is_token_revoked(data: dict, user: User, user_manager) -> bool:
             if not is_exempt:
                 return True
 
-    # 2. Per-user session revocation (applies to all tokens: password, sso, break-glass).
+    # 2. Global session revocation (signs everyone out without rotating AUTH_SECRET).
+    global_raw = await cfg.get_setting(session, GLOBAL_SESSION_REVOKED_AT_KEY, "0")
+    global_revoked_at = _parse_int(global_raw, 0)
+    if global_revoked_at > 0 and iat < global_revoked_at:
+        return True
+
+    # 3. Per-user session revocation (applies to all tokens: password, sso, break-glass).
     raw_map = await cfg.get_setting(session, USER_SESSION_REVOKED_AT_KEY, "{}")
     if raw_map:
         try:

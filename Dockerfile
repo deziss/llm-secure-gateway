@@ -19,14 +19,18 @@
 #   * `.dockerignore` keeps `.git`, `.env*`, `tests/` and local tool state out of
 #     the build context, so nothing sensitive can be COPYed by accident.
 #   * No pip, setuptools, wheel or build tooling survives in the final image.
-#   * Size: Alpine (musl) base; every locked package ships musllinux wheels for
-#     amd64 and arm64, so nothing is compiled. The venv is pruned (bundled tests,
-#     type stubs, C sources) and its extension modules stripped. Dependencies are
-#     not precompiled to .pyc; only the app's own code is.
+#   * Size: Alpine (musl) base; every locked Python package ships musllinux
+#     wheels for amd64 and arm64. The optional-to-skip `llm_gateway_core` PyO3
+#     crate is compiled in `rust-core-builder` and copied as a wheel only; zero
+#     Rust compiler ever enters `runtime` or `ci`. The venv is pruned (bundled
+#     tests, type stubs, C sources) and its extension modules stripped.
+#     Dependencies are not precompiled to .pyc; only the app's own code is.
 
 ARG PYTHON_IMAGE=python:3.14.11-alpine
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.14
 ARG NODE_IMAGE=node:24-alpine
+ARG RUST_ALPINE_IMAGE=rust:1-alpine
+ARG MATURIN_VERSION=1.8.3
 
 # ─────────────────────────────────────────────────────────────────────────────
 # uv binary (pinned, so builds don't depend on whatever pip resolves today)
@@ -47,6 +51,32 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
 COPY frontend ./
 # vite.config.ts writes to ../src/llm_gateway/static/app, i.e. /build/src/...
 RUN pnpm build
+
+# ─────────────────────────────────────────────────────────────────────────────
+# rust-core-builder — build the `llm_gateway_core` PyO3 wheel (musllinux abi3)
+# No Rust toolchain ever reaches `runtime` or `ci`: only `/wheels` is copied.
+# Set `--build-arg INSTALL_RUST_CORE=false` to skip compilation (empty /wheels).
+# ─────────────────────────────────────────────────────────────────────────────
+FROM ${RUST_ALPINE_IMAGE} AS rust-core-builder
+ARG INSTALL_RUST_CORE=true
+ARG MATURIN_VERSION
+WORKDIR /build/rust/llm_gateway_core
+COPY rust/llm_gateway_core/Cargo.toml rust/llm_gateway_core/pyproject.toml ./
+COPY rust/llm_gateway_core/src ./src
+# Forward-compat flag matches Dockerfile.rust-core for Python 3.14 + PyO3 0.23.
+ENV PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/rust/llm_gateway_core/target \
+    mkdir -p /wheels \
+ && if [ "$INSTALL_RUST_CORE" = "true" ]; then \
+        apk add --no-cache musl-dev patchelf python3 py3-pip \
+        && pip3 install --no-cache-dir --break-system-packages "maturin==${MATURIN_VERSION}" \
+        && maturin build \
+            --release \
+            --compatibility musllinux_1_2 \
+            --interpreter python3 \
+            --out /wheels; \
+    fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 # base — shared runtime configuration
@@ -93,6 +123,27 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         -exec rm -rf {} + \
  && find /opt/venv -name '*.so' -type f -exec strip --strip-unneeded {} +
 
+# Rust ASGI server (Granian) — installed and selected by default. Pass
+# `--build-arg INSTALL_GRANIAN=false` to opt out (runtime fallback:
+# `GATEWAY_SERVER=uvicorn`).
+ARG INSTALL_GRANIAN=true
+RUN --mount=type=cache,target=/root/.cache/uv \
+    if [ "$INSTALL_GRANIAN" = "true" ]; then \
+        uv pip install --python /opt/venv/bin/python --no-deps --only-binary :all: "granian>=2.8.10" \
+        && find /opt/venv/lib -path '*/site-packages/granian*' -name '*.so' -type f -exec strip --strip-unneeded {} +; \
+    fi
+
+# Rust PyO3 acceleration crate (`llm_gateway_core`) — built and installed by
+# default. Pass `--build-arg INSTALL_RUST_CORE=false` to skip it (runtime falls
+# back to pure Python automatically).
+ARG INSTALL_RUST_CORE=true
+COPY --from=rust-core-builder /wheels /tmp/rust-wheels
+RUN if [ "$INSTALL_RUST_CORE" = "true" ] && ls /tmp/rust-wheels/*.whl >/dev/null 2>&1; then \
+        uv pip install --python /opt/venv/bin/python --no-deps /tmp/rust-wheels/*.whl \
+        && find /opt/venv/lib -path '*/site-packages/llm_gateway_core*' -name '*.so' -type f -exec strip --strip-unneeded {} +; \
+    fi \
+ && rm -rf /tmp/rust-wheels
+
 # ─────────────────────────────────────────────────────────────────────────────
 # test-builder — builder + the `[test]` extra (CI only, never published)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -126,7 +177,7 @@ COPY --chown=gateway:gateway alembic.ini ./alembic.ini
 COPY --chown=gateway:gateway alembic ./alembic
 COPY --chown=gateway:gateway scripts ./scripts
 # Precompile the app's own code (dependencies stay .py, see `base`).
-RUN python -m compileall -q -j 0 src alembic scripts && chown -R gateway:gateway src alembic scripts
+RUN python -m compileall -q -j 0 src alembic scripts && chmod +x scripts/entrypoint.sh && chown -R gateway:gateway src alembic scripts
 
 USER gateway
 EXPOSE 8000
@@ -137,12 +188,11 @@ EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"]
 
-# Deliberately free of `--loop` / `--workers`: uvicorn's CLI honours
-# UVICORN_LOOP / UVICORN_WORKERS (click auto_envvar_prefix=UVICORN), and an
-# explicit flag here would silently override deployment-level settings.
-# uvloop is still used by default — uvicorn's loop="auto" picks it up because
-# uvicorn[standard] installs it.
-CMD ["uvicorn", "llm_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Select ASGI server via GATEWAY_SERVER (default: granian; optional fallback:
+# uvicorn). When GATEWAY_SERVER=uvicorn, the entrypoint omits `--loop` and
+# omits `--workers` unless GATEWAY_WORKERS is explicitly set, preserving
+# UVICORN_LOOP / UVICORN_WORKERS / UVICORN_TIMEOUT_KEEP_ALIVE behaviour.
+CMD ["/app/scripts/entrypoint.sh"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ci — runtime layout plus test deps, tests/ and the SDK used by the suite

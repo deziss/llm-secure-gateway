@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
 
 from llm_gateway import cache_bus
 from llm_gateway.context import settings as ctx_settings
@@ -29,11 +29,21 @@ from llm_gateway.models import (
     Owner,
     OwnerPermission,
     OwnerType,
+    SpendRecord,
     SystemSetting,
 )
 from llm_gateway.proxy_helpers import invalidate_owner_permissions
 from llm_gateway.routers.throttle import _build_status_targets, admit_or_fallback
-from llm_gateway.services import fallback_service, limits_service, spend_service, throttle_service
+from llm_gateway.services import (
+    fallback_service,
+    limits_service,
+    spend_service,
+    throttle_service,
+)
+from llm_gateway.services.owner_service import (
+    get_owner_block_endpoints,
+    invalidate_owner_flags,
+)
 from llm_gateway.services.auth_service import AuthService
 
 
@@ -66,7 +76,7 @@ async def _mock_upstream(scope, receive, send):
 def test_hot_path_caches_registered_on_cache_bus():
     from llm_gateway.services import policy_profiles
 
-    _ = (limits_service, policy_profiles)  # ensure modules are imported for cache_bus registration
+    _ = (limits_service, get_owner_block_endpoints, policy_profiles)  # ensure modules are imported for cache_bus registration
     expected = {
         "config.settings",
         "config.backends",
@@ -74,6 +84,7 @@ def test_hot_path_caches_registered_on_cache_bus():
         "spend.pricing",
         "spend.owner_budget",
         "spend.key_budget",
+        "owner.flags",
         "owner.permissions",
         "owner.provider_keys",
         "context.project_override",
@@ -88,18 +99,22 @@ def test_hot_path_caches_registered_on_cache_bus():
 
 
 @pytest.mark.asyncio
-async def test_warm_chat_completions_sql_budget():
+async def test_warm_chat_completions_sql_budget(monkeypatch):
     from llm_gateway.main import app
 
+    monkeypatch.setenv("SPEND_ASYNC_FLUSH", "false")
+    spend_service.spend_writer.clear()
     fallback_service.invalidate_alias()
     spend_service.invalidate_pricing()
     spend_service.invalidate_owner_budget()
     spend_service.invalidate_key_budget()
+    invalidate_owner_flags()
     invalidate_owner_permissions()
     ctx_settings.invalidate_project_override()
     ctx_settings.invalidate_key_override()
     throttle_service.invalidate_project_override()
     cache_bus.bus._caches["owner.provider_keys"].clear()
+    cache_bus.bus._caches["config.backends"].clear()
 
     await init_db()
     async with get_session_context() as session:
@@ -197,12 +212,178 @@ async def test_warm_chat_completions_sql_budget():
             recording = False
 
         selects = [q for q in queries if q.upper().startswith("SELECT")]
-        assert len(selects) <= 2, f"Too many warm SELECT queries ({len(selects)}): {selects}"
-        assert len(queries) <= 3, f"Too many warm SQL queries ({len(queries)}): {queries}"
+        assert len(selects) == 0, f"Expected 0 warm SELECT queries ({len(selects)}): {selects}"
+        assert len(queries) <= 1, f"Too many warm SQL queries ({len(queries)}): {queries}"
     finally:
         recording = False
         httpx.AsyncClient.__init__ = orig_init
         event.remove(engine.sync_engine, "before_cursor_execute", _on_before)
+
+
+@pytest.mark.asyncio
+async def test_warm_chat_completions_zero_sync_sql_with_async_spend(monkeypatch):
+    from llm_gateway.main import app
+
+    monkeypatch.setenv("SPEND_ASYNC_FLUSH", "true")
+    spend_service.spend_writer.clear()
+    fallback_service.invalidate_alias()
+    spend_service.invalidate_pricing()
+    spend_service.invalidate_owner_budget()
+    spend_service.invalidate_key_budget()
+    invalidate_owner_flags()
+    invalidate_owner_permissions()
+    ctx_settings.invalidate_project_override()
+    ctx_settings.invalidate_key_override()
+    throttle_service.invalidate_project_override()
+    cache_bus.bus._caches["owner.provider_keys"].clear()
+    cache_bus.bus._caches["config.backends"].clear()
+
+    await init_db()
+    owner_id = "proj-sql-zero"
+    model_name = "zero-sql-model"
+    async with get_session_context() as session:
+        session.add(
+            Owner(
+                id=owner_id,
+                type=OwnerType.PROJECT,
+                name="Zero SQL Project",
+                is_active=True,
+                max_keys=10,
+                rate_limit_rpm=1_000_000,
+                rate_limit_tpm=0,
+                max_concurrency=0,
+            )
+        )
+        session.add(
+            ModelServer(
+                name="mock-sql-zero",
+                base_url="http://mock-sql-zero",
+                backend_type=BackendType.VLLM,
+                models=[model_name],
+                allowed_endpoints=["*"],
+                weight=100,
+            )
+        )
+        session.add(
+            OwnerPermission(
+                owner_id=owner_id,
+                backend_name="mock-sql-zero",
+                allowed_models=["*"],
+                allowed_endpoints=["*"],
+            )
+        )
+        raw_key, _ = await AuthService().create_api_key(
+            session,
+            APIKeyCreate(
+                owner=owner_id,
+                scopes=["llm:*"],
+                rate_limit_rpm=1_000_000,
+                rate_limit_tpm=0,
+                max_concurrency=0,
+            ),
+        )
+        await session.commit()
+
+    orig_init = httpx.AsyncClient.__init__
+    mock_transport = httpx.ASGITransport(app=_mock_upstream)
+
+    def patched_init(self, *args, **kwargs):
+        if "transport" not in kwargs:
+            kwargs["transport"] = mock_transport
+        return orig_init(self, *args, **kwargs)
+
+    queries: list[str] = []
+    recording = False
+
+    def _on_before(conn, cursor, statement, parameters, context, executemany):
+        if recording:
+            queries.append(" ".join(statement.split()))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _on_before)
+    try:
+        httpx.AsyncClient.__init__ = patched_init
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw") as client:
+            headers = {"x-api-key": raw_key}
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8,
+                "stream": False,
+            }
+            for _ in range(3):
+                r = await client.post("/v1/chat/completions", headers=headers, json=payload)
+                assert r.status_code == 200, r.text
+            await asyncio.sleep(0.05)
+
+            # Drain warmup spend rows before measuring the steady-state request.
+            await spend_service.flush_spend_queue()
+
+            queries.clear()
+            recording = True
+            r = await client.post("/v1/chat/completions", headers=headers, json=payload)
+            assert r.status_code == 200, r.text
+            await asyncio.sleep(0.05)
+            recording = False
+
+        assert len(queries) == 0, f"Expected 0 warm SQL queries with SPEND_ASYNC_FLUSH=true ({len(queries)}): {queries}"
+        assert len(spend_service.spend_writer) == 1
+
+        flushed = await spend_service.flush_spend_queue()
+        assert flushed == 1
+        assert len(spend_service.spend_writer) == 0
+
+        async with get_session_context() as session:
+            res = await session.execute(
+                select(SpendRecord).where(
+                    SpendRecord.owner_id == owner_id,
+                    SpendRecord.model == model_name,
+                )
+            )
+            rows = list(res.scalars().all())
+        assert len(rows) == 4  # 3 warmup + 1 measured request
+    finally:
+        recording = False
+        spend_service.spend_writer.clear()
+        httpx.AsyncClient.__init__ = orig_init
+        event.remove(engine.sync_engine, "before_cursor_execute", _on_before)
+
+
+@pytest.mark.asyncio
+async def test_owner_flags_invalidation_on_update():
+    await init_db()
+    owner_id = "proj-flags-cache-test"
+    invalidate_owner_flags()
+
+    async with get_session_context() as session:
+        assert await get_owner_block_endpoints(session, "does-not-exist-flags") is False
+        session.add(
+            Owner(
+                id=owner_id,
+                type=OwnerType.PROJECT,
+                name="Flags Cache Project",
+                is_active=True,
+                block_endpoints=True,
+            )
+        )
+        await session.commit()
+
+    async with get_session_context() as session:
+        assert await get_owner_block_endpoints(session, owner_id) is True
+
+    # Update DB directly; cache should still return True until invalidated.
+    async with get_session_context() as session:
+        owner = await session.get(Owner, owner_id)
+        owner.block_endpoints = False
+        session.add(owner)
+        await session.commit()
+
+    async with get_session_context() as session:
+        assert await get_owner_block_endpoints(session, owner_id) is True
+
+    invalidate_owner_flags(owner_id)
+    async with get_session_context() as session:
+        assert await get_owner_block_endpoints(session, owner_id) is False
 
 
 def test_status_targets_reads_queue_by_backend():

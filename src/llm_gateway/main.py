@@ -260,14 +260,36 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).warning("throttle baseline loop unavailable: %s", exc)
 
+    # Async batched spend queue flush loop (drains when SPEND_ASYNC_FLUSH=true)
+    spend_task = None
+    try:
+        from .services.spend_service import spend_flush_loop
+        spend_task = asyncio.create_task(spend_flush_loop())
+    except Exception as exc:
+        logging.getLogger(__name__).warning("spend flush loop unavailable: %s", exc)
+
+    # Control-plane -> Rust data-plane Redis snapshot sync & usage stream consumer
+    dp_task = None
+    try:
+        from .services.dataplane_sync import dataplane_sync_loop
+        dp_task = asyncio.create_task(dataplane_sync_loop())
+    except Exception as exc:
+        logging.getLogger(__name__).warning("dataplane sync loop unavailable: %s", exc)
+
     try:
         yield
     finally:
         fed_task.cancel()
-        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, ctx_task, throttle_task, cache_bus_task):
+        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, ctx_task, throttle_task, spend_task, dp_task, cache_bus_task):
             if t is not None:
                 t.cancel()
         await flush_all_buffers()
+        # Batched spend writer: persist any queued billing rows before exit.
+        try:
+            from .services.spend_service import flush_spend_queue
+            await asyncio.wait_for(flush_spend_queue(), timeout=5)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("spend shutdown flush skipped: %s", exc)
         # Batched audit writer: persist what is still queued before exit.
         try:
             from .audit import get_audit_logger
@@ -407,6 +429,10 @@ from .routers.throttle import router as throttle_router
 app.include_router(throttle_router)
 from .routers.kv_events import router as kv_events_router
 app.include_router(kv_events_router)
+from .routers.provider_verify import router as provider_verify_router
+app.include_router(provider_verify_router)
+from .routers.dataplane import router as dataplane_router
+app.include_router(dataplane_router)
 app.include_router(bots_router)
 app.include_router(aliases_router)
 app.include_router(spend_router)

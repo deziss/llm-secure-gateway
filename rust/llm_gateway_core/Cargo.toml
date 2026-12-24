@@ -1,0 +1,22 @@
+[package]
+name = "llm_gateway_core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Optional PyO3 Rust acceleration kernels for LLM Secure Gateway."
+
+[lib]
+name = "llm_gateway_core"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# Enabled by maturin during wheel builds; kept out of `default` so `cargo test`
+# can link against libpython without missing-symbol errors.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+# MIT OR Apache-2.0 crates only (compatible with AGPL-3.0-or-later).
+pyo3 = { version = "0.23", features = ["abi3-py310"] }
+blake2 = "0.10"
+regex = "1.11"

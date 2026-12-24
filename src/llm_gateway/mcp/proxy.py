@@ -751,16 +751,47 @@ def _instructions(slug: Optional[str]) -> Optional[str]:
     return None
 
 
+def _prefers_sse_only(request: Request) -> bool:
+    """True when a POST caller explicitly asks for SSE without accepting JSON."""
+    accept = (request.headers.get("accept") or "").lower()
+    return "text/event-stream" in accept and "application/json" not in accept
+
+
+def _maybe_streamable_sse(request: Request, resp: Response) -> Response:
+    """Wrap a single JSON-RPC response as a Streamable HTTP SSE message when requested."""
+    if not _prefers_sse_only(request) or resp.status_code == 204 or not isinstance(resp, JSONResponse):
+        return resp
+    raw = resp.body.decode("utf-8", "replace")
+    headers = {
+        k: v for k, v in resp.headers.items()
+        if k.lower() not in ("content-type", "content-length")
+    }
+    headers["Cache-Control"] = "no-cache"
+    headers["X-Accel-Buffering"] = "no"
+
+    async def _gen():
+        yield f"event: message\ndata: {raw}\n\n".encode("utf-8")
+
+    return StreamingResponse(
+        _gen(),
+        status_code=resp.status_code,
+        media_type="text/event-stream",
+        headers=headers,
+    )
+
+
 @router.post("/mcp", include_in_schema=False)
 async def mcp_aggregated(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
-    return await _handle(request, session, None)
+    return _maybe_streamable_sse(request, await _handle(request, session, None))
 
 
 @router.post("/mcp/{slug}", include_in_schema=False)
 async def mcp_single(slug: str, request: Request, session: AsyncSession = Depends(get_session)) -> Response:
     if not registry.valid_slug(slug):
-        return _json(p.error(None, p.INVALID_REQUEST, f"Unknown MCP server: {slug}"), status=404)
-    return await _handle(request, session, slug)
+        return _maybe_streamable_sse(
+            request, _json(p.error(None, p.INVALID_REQUEST, f"Unknown MCP server: {slug}"), status=404)
+        )
+    return _maybe_streamable_sse(request, await _handle(request, session, slug))
 
 
 def _wants_sse(request: Request) -> bool:

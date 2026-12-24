@@ -17,11 +17,49 @@ logger = logging.getLogger(__name__)
 _provider_key_cache = TTLCache(ttl_seconds=30.0, max_size=2048)
 cache_bus.register("owner.provider_keys", _provider_key_cache)
 
+# Cache Owner hot-path flags (block_endpoints) so warm proxy requests avoid
+# querying the owner table on every call while cache_bus keeps replicas coherent.
+_owner_flags_cache = TTLCache(ttl_seconds=30.0, max_size=2048)
+cache_bus.register("owner.flags", _owner_flags_cache)
+
 
 def invalidate_provider_key(owner_id: str, provider: str) -> None:
     cache_key = f"{owner_id}:{provider}"
     _provider_key_cache.invalidate(cache_key)
     cache_bus.publish_invalidation("owner.provider_keys", cache_key)
+
+
+def invalidate_owner_flags(owner_id: Optional[str] = None) -> None:
+    """Invalidate cached owner flags for one owner (or all when None)."""
+    if owner_id is None:
+        _owner_flags_cache.clear()
+    else:
+        _owner_flags_cache.invalidate(owner_id)
+    cache_bus.publish_invalidation("owner.flags", owner_id)
+
+
+async def get_owner_block_endpoints(session: AsyncSession, owner_id: str) -> bool:
+    """Return Owner.block_endpoints through the shared TTL cache.
+
+    Returns False when the owner does not exist (matching
+    ``if owner_obj and getattr(owner_obj, "block_endpoints", True):``).
+    """
+    if not owner_id or owner_id == "anonymous":
+        return False
+    hit, block = _owner_flags_cache.get(owner_id)
+    if hit:
+        return bool(block)
+    result = await session.execute(
+        select(Owner.block_endpoints).where(Owner.id == owner_id)
+    )
+    row = result.first()
+    if row is None:
+        block = False
+    else:
+        val = row[0]
+        block = True if val is None else bool(val)
+    _owner_flags_cache.set(owner_id, block)
+    return block
 
 
 _NULLABLE_OWNER_FIELDS = frozenset({

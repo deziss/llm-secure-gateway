@@ -438,12 +438,220 @@ class VertexTransport(ProviderTransport):
         return {"status": "healthy", "checked_path": "token", "models": self.models or self.model_hints}
 
 
+def _extract_path(obj: Any, path: str) -> Any:
+    """Read a dotted/indexed path like ``data.choices[0].text`` from decoded JSON."""
+    cur = obj
+    for part in path.split("."):
+        if not part:
+            continue
+        m = re.fullmatch(r"([^\[]+)\[(\d+)\]", part)
+        if m:
+            key, idx = m.group(1), int(m.group(2))
+            if not isinstance(cur, dict) or key not in cur:
+                return None
+            cur = cur[key]
+            if not isinstance(cur, list) or idx >= len(cur):
+                return None
+            cur = cur[idx]
+        elif isinstance(cur, dict):
+            if part not in cur:
+                return None
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit():
+            idx = int(part)
+            if idx >= len(cur):
+                return None
+            cur = cur[idx]
+        else:
+            return None
+    return cur
+
+
+class CustomProviderTransport(ProviderTransport):
+    """Declarative HTTP adapter for non-OpenAI upstream APIs (e.g. ``POST /api/generate``).
+
+    Configured via ``backend.provider_config``:
+      - ``adapter_protocol``: ``"custom_http"`` (activates this adapter)
+      - ``request_path``: e.g. ``"/api/generate"`` (default ``"/api/generate"``)
+      - ``prompt_field``: JSON field receiving flattened messages (default ``"prompt"``)
+      - ``model_field``: JSON field receiving model id (default ``"model"``; empty omits it)
+      - ``response_text_path``: dotted path to reply text (default ``"response"``)
+      - ``models_path``: optional GET path for model listing (default ``""`` = synthetic)
+      - ``models_list_path``: dotted path to list in models response (default ``"models"``)
+      - ``models_id_field``: item key for model id (default ``"name"``)
+      - ``extra_body``: optional dict merged into outbound JSON payload
+    """
+
+    def _cfg_str(self, key: str, default: str) -> str:
+        val = self.config.get(key)
+        return str(val).strip() if val is not None and str(val).strip() != "" else default
+
+    def _messages_to_prompt(self, messages: Any) -> str:
+        if not isinstance(messages, list):
+            return str(messages or "")
+        parts: List[str] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "user").capitalize()
+            content = msg.get("content")
+            if isinstance(content, list):
+                text = "".join(
+                    str(b.get("text") or "") for b in content if isinstance(b, dict)
+                )
+            else:
+                text = str(content or "")
+            if text:
+                parts.append(f"{role}: {text}")
+        return "\n\n".join(parts)
+
+    async def list_models(self) -> List[str]:
+        mpath = self._cfg_str("models_path", "")
+        if not mpath:
+            return list(self.models or self.model_hints)
+        url = f"{self.base_url}/{mpath.lstrip('/')}"
+        headers: Dict[str, str] = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        resp = await self.client.get(url, headers=headers)
+        if resp.status_code != 200:
+            raise RuntimeError(f"GET {url} -> HTTP {resp.status_code}")
+        data = resp.json()
+        list_path = self._cfg_str("models_list_path", "models")
+        items = data if isinstance(data, list) else (_extract_path(data, list_path) or [])
+        id_field = self._cfg_str("models_id_field", "name")
+        out: List[str] = []
+        for item in items:
+            if isinstance(item, str) and item:
+                out.append(item)
+            elif isinstance(item, dict):
+                mid = item.get(id_field) or item.get("id") or item.get("name")
+                if mid:
+                    out.append(str(mid))
+        return out
+
+    async def dispatch(self, request: httpx.Request, op: str, body: bytes) -> httpx.Response:
+        if op == "models":
+            try:
+                ids = await self.list_models()
+                return _json_response(
+                    200,
+                    {"object": "list", "data": [{"id": m, "object": "model"} for m in ids]},
+                    request,
+                )
+            except Exception as exc:
+                return _json_response(502, cv.openai_error(502, str(exc), "upstream_error"), request)
+
+        if op != "chat/completions":
+            return _json_response(
+                400,
+                cv.openai_error(400, f"Operation '{op}' is not supported by custom_http adapter", "invalid_request_error"),
+                request,
+            )
+
+        try:
+            payload = json.loads(body or b"{}")
+        except ValueError as exc:
+            return _json_response(400, cv.openai_error(400, f"Invalid JSON: {exc}", "invalid_request_error"), request)
+
+        req_path = self._cfg_str("request_path", "/api/generate")
+        prompt_field = self._cfg_str("prompt_field", "prompt")
+        model_field = self.config.get("model_field", "model")
+        resp_path = self._cfg_str("response_text_path", "response")
+
+        out_body: Dict[str, Any] = {}
+        extra = self.config.get("extra_body")
+        if isinstance(extra, dict):
+            out_body.update(extra)
+        model_name = str(payload.get("model") or (self.models[0] if self.models else ""))
+        if model_field:
+            out_body[str(model_field)] = model_name
+        out_body[prompt_field] = self._messages_to_prompt(payload.get("messages"))
+        if payload.get("max_tokens") is not None:
+            out_body.setdefault("max_tokens", payload["max_tokens"])
+        if payload.get("temperature") is not None:
+            out_body.setdefault("temperature", payload["temperature"])
+
+        url = f"{self.base_url}/{req_path.lstrip('/')}"
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        up = await self.client.post(url, json=out_body, headers=headers)
+        if up.status_code >= 400:
+            return _json_response(
+                up.status_code,
+                cv.openai_error(up.status_code, up.text[:500] or f"HTTP {up.status_code}", "upstream_error"),
+                request,
+            )
+        try:
+            up_data = up.json()
+        except ValueError as exc:
+            return _json_response(502, cv.openai_error(502, f"Non-JSON upstream reply: {exc}", "upstream_error"), request)
+
+        extracted = _extract_path(up_data, resp_path)
+        text = "" if extracted is None else str(extracted)
+        resp_id = f"chatcmpl-custom-{self.name}"
+
+        if payload.get("stream"):
+            async def _sse() -> AsyncIterator[bytes]:
+                chunk = {
+                    "id": resp_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+                }
+                end = {
+                    "id": resp_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+                yield f"data: {json.dumps(end)}\n\n".encode("utf-8")
+                yield b"data: [DONE]\n\n"
+
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream; charset=utf-8"},
+                stream=_Stream(_sse()),
+                request=request,
+            )
+
+        completion = {
+            "id": resp_id,
+            "object": "chat.completion",
+            "model": model_name,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
+        return _json_response(200, completion, request)
+
+    async def health(self) -> Dict[str, Any]:
+        ids = await self.list_models()
+        return {"status": "healthy", "checked_path": self._cfg_str("models_path", "synthetic"), "models": ids}
+
+
 # --------------------------------------------------------------------------- factory
-_ADAPTERS = {"azure-openai": AzureOpenAITransport, "bedrock": BedrockTransport, "vertex": VertexTransport}
+_ADAPTERS = {
+    "azure-openai": AzureOpenAITransport,
+    "bedrock": BedrockTransport,
+    "vertex": VertexTransport,
+    "custom_http": CustomProviderTransport,
+}
 
 
 def adapter_kind(backend: Any) -> Optional[str]:
     """Which transport ``backend`` needs, or None for a plain pooled client."""
+    cfg = provider_config(backend)
+    if str(cfg.get("adapter_protocol") or "").strip().lower() == "custom_http":
+        return "custom_http"
     spec = backend_spec(backend)
     proto = spec.protocol if spec else backend_type_value(backend)
     if proto in _ADAPTERS:

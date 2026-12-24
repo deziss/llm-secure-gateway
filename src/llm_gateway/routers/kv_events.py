@@ -1,11 +1,14 @@
 """Admin API for serving-layer KV-cache block event ingestion and inspection."""
 from __future__ import annotations
 
+import hmac
+import os
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from ..routing.k8s_kv_sync import build_pod_backend_index, normalize_vllm_kv_events
 from ..routing.kv_events import KvBlockEvent, get_kv_event_store
 from .admin import require_admin, require_manager
 
@@ -49,3 +52,35 @@ async def ingest_kv_events(
     ]
     applied = store.ingest_batch(events)
     return {"applied": applied, "received": len(events)}
+
+
+def _verify_kv_ingest_token(request: Request) -> None:
+    expected = os.getenv("KV_EVENTS_INGEST_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(status_code=403, detail="KV_EVENTS_INGEST_TOKEN is not configured")
+    auth = (request.headers.get("authorization") or "").strip()
+    scheme, _, token = auth.partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing KV events ingest token")
+
+
+@router.post("/vllm")
+async def ingest_vllm_k8s_kv_events(
+    request: Request,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Ingest vLLM / llm-d KV-Events (BlockStored/BlockRemoved/AllBlocksCleared) from K8s pods.
+
+    Protected by ``Authorization: Bearer $KV_EVENTS_INGEST_TOKEN`` (no admin cookie needed).
+    """
+    _verify_kv_ingest_token(request)
+    try:
+        from ..observability.collect.poller import get_snapshot
+
+        snapshot = get_snapshot() or {}
+    except Exception:
+        snapshot = {}
+    pod_index = build_pod_backend_index(snapshot)
+    events = normalize_vllm_kv_events(payload, pod_index=pod_index)
+    applied = get_kv_event_store().ingest_batch(events)
+    return {"applied": applied, "normalized": len(events)}

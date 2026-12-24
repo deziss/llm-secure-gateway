@@ -4,8 +4,13 @@ Tracks per-request costs using a configurable model pricing table,
 enforces monthly budget caps per Owner and per API key.
 """
 
+import asyncio
 import json
 import logging
+import os
+import threading
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -248,6 +253,205 @@ def calculate_cost(
     return round(cost, 8)
 
 
+def _evict_spend_authority_cache(owner_id: Optional[str], api_key_hash: Optional[str]) -> None:
+    # The spend authority caches committed monthly totals for ~1s; a new row changes them.
+    try:
+        from .spend_authority import evict_committed
+        if owner_id:
+            evict_committed(f"owner:{owner_id}")
+        if api_key_hash:
+            evict_committed(f"key:{api_key_hash[:16]}")
+    except Exception:  # noqa: BLE001 - invoice correctness never depends on the cache
+        pass
+
+
+def is_async_spend_flush_enabled() -> bool:
+    """Return True when SPEND_ASYNC_FLUSH enables buffered async spend writes."""
+    return os.getenv("SPEND_ASYNC_FLUSH", "false").strip().lower() in ("1", "true", "yes")
+
+
+def _spend_queue_max_size() -> int:
+    try:
+        return max(1, int(os.getenv("SPEND_QUEUE_MAX_SIZE", "10000")))
+    except ValueError:
+        return 10000
+
+
+def _spend_flush_interval_s() -> float:
+    try:
+        return max(0.05, float(os.getenv("SPEND_FLUSH_INTERVAL_S", "1.0")))
+    except ValueError:
+        return 1.0
+
+
+def _spend_flush_batch_size() -> int:
+    try:
+        return max(1, int(os.getenv("SPEND_FLUSH_BATCH_SIZE", "500")))
+    except ValueError:
+        return 500
+
+
+@dataclass(frozen=True, slots=True)
+class _SpendEvent:
+    owner_id: str
+    api_key_hash: Optional[str]
+    model: str
+    provider: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    created_at: datetime
+
+
+class AsyncSpendWriter:
+    """Bounded in-memory batch buffer for SpendRecord inserts.
+
+    At-least-once flush semantics: popped events are put back at the front if
+    the DB transaction fails so a transient outage does not drop billing data.
+    When the queue is full, ``enqueue`` returns False so the caller falls back
+    to a synchronous DB insert rather than silently losing spend records.
+    """
+
+    def __init__(self) -> None:
+        self._queue: deque[_SpendEvent] = deque()
+        self._lock = threading.Lock()
+        self.overflow_fallbacks: int = 0
+        self.flush_failures: int = 0
+        self.flushed_count: int = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._queue)
+
+    def enqueue(self, event: _SpendEvent) -> bool:
+        max_size = _spend_queue_max_size()
+        with self._lock:
+            if len(self._queue) >= max_size:
+                self.overflow_fallbacks += 1
+                logger.warning(
+                    "Spend queue full (%d/%d); falling back to synchronous spend write",
+                    len(self._queue),
+                    max_size,
+                )
+                return False
+            self._queue.append(event)
+        _evict_spend_authority_cache(event.owner_id, event.api_key_hash)
+        return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._queue.clear()
+
+    async def flush(self, max_batch: Optional[int] = None) -> int:
+        limit = max_batch if max_batch is not None else _spend_flush_batch_size()
+        batch: list[_SpendEvent] = []
+        with self._lock:
+            while self._queue and len(batch) < limit:
+                batch.append(self._queue.popleft())
+        if not batch:
+            return 0
+
+        from ..database import get_session_context
+
+        records = [
+            SpendRecord(
+                owner_id=ev.owner_id,
+                api_key_hash=ev.api_key_hash,
+                model=ev.model,
+                provider=ev.provider,
+                input_tokens=ev.input_tokens,
+                output_tokens=ev.output_tokens,
+                cost_usd=ev.cost_usd,
+                created_at=ev.created_at,
+            )
+            for ev in batch
+        ]
+        try:
+            async with get_session_context() as session:
+                session.add_all(records)
+                await session.commit()
+        except Exception:
+            with self._lock:
+                self.flush_failures += 1
+                for ev in reversed(batch):
+                    self._queue.appendleft(ev)
+            raise
+
+        with self._lock:
+            self.flushed_count += len(batch)
+        return len(batch)
+
+
+spend_writer = AsyncSpendWriter()
+
+
+async def enqueue_spend(
+    session: Optional[AsyncSession],
+    owner_id: str,
+    api_key_hash: Optional[str],
+    model: str,
+    provider: str,
+    input_tokens: int,
+    output_tokens: int,
+    cached_tokens: int = 0,
+) -> bool:
+    """Compute cost and enqueue a SpendRecord for batched async flush.
+
+    Returns True when queued; False when SPEND_ASYNC_FLUSH is disabled or the
+    bounded queue is full so the caller can fall back to ``record_spend``.
+    """
+    if not is_async_spend_flush_enabled():
+        return False
+    hit, pricing = _pricing_cache.get(_PRICING_CACHE_KEY)
+    if not hit:
+        if session is None:
+            from ..database import get_session_context
+            async with get_session_context() as db_sess:
+                pricing = await _load_pricing(db_sess)
+        else:
+            pricing = await _load_pricing(session)
+    cost = calculate_cost(
+        pricing, model, provider, input_tokens, output_tokens, cached_tokens=cached_tokens
+    )
+    event = _SpendEvent(
+        owner_id=owner_id,
+        api_key_hash=api_key_hash,
+        model=model,
+        provider=provider,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cost_usd=cost,
+        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    return spend_writer.enqueue(event)
+
+
+async def flush_spend_queue(max_batch: Optional[int] = None) -> int:
+    """Flush all currently queued spend events in bounded batches."""
+    total = 0
+    limit = max_batch if max_batch is not None else _spend_flush_batch_size()
+    while True:
+        flushed = await spend_writer.flush(max_batch=limit)
+        total += flushed
+        if flushed < limit:
+            break
+    return total
+
+
+async def spend_flush_loop() -> None:
+    """Periodically drain buffered spend events to the database."""
+    while True:
+        await asyncio.sleep(_spend_flush_interval_s())
+        if not spend_writer:
+            continue
+        try:
+            await flush_spend_queue()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Async spend flush failed (will retry): %s", exc)
+
+
 async def record_spend(
     session: AsyncSession,
     owner_id: str,
@@ -274,17 +478,8 @@ async def record_spend(
         cost_usd=cost,
     )
     session.add(record)
-    # The spend authority caches committed monthly totals for ~1s; this row changes them.
     # (Don't commit here — let the caller manage the transaction.)
-    try:
-        from .spend_authority import evict_committed
-        if owner_id:
-            evict_committed(f"owner:{owner_id}")
-        if api_key_hash:
-            evict_committed(f"key:{api_key_hash[:16]}")
-    except Exception:  # noqa: BLE001 - invoice correctness never depends on the cache
-        pass
-
+    _evict_spend_authority_cache(owner_id, api_key_hash)
 
     return record
 

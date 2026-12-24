@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to `v3.0.0-alpha` (Push 1): PG18 → PG19 Pre-Migration Backup & Rust Default
+
+No breaking schema change in Push 1. `postgres` remains on `postgres:18-alpine` (`postgres18_data`).
+
+- **One-shot PG18 backup (`pg-prebackup`)**: deploying `docker-compose.prod.yml` automatically runs `pg-prebackup` (`postgres:19-alpine` binaries, custom binary format `pg_dump -Fc -Z 6`) once into the `pg_backups` volume (override with `PG_BACKUP_DIR=/host/path`) and records `alembic_version`, SHA-256, and per-table row counts in `/backups/pg18_manifest.json`.
+- **Legacy scripts removed**: `dump_db.sh`, `import_db.sh`, `upgrade_pg_15_to_17.sh`, and `upgrade_pg_15_to_18.sh` are replaced by `scripts/pg_backup_and_migrate.sh`.
+- **Next step (Push 2)**: see [docs/DATABASE_MIGRATION.md](docs/DATABASE_MIGRATION.md) for the side-by-side PG18 + PG19 cutover, run-once migration, instant rollback, and Alembic `001–035 → 001_baseline_v300` squash.
+
 ## Upgrading to 2.14.1: Chart/CSP Fixes, Port Access Active Peers, Unattributed GPU Alerts & P2 Wiring
 
 No database migration required. Pull/rebuild **`gateway`, `frontend`, and `llm-gpu-agent`** and restart all three; gateway, frontend and `llm-gpu-agent` move to 2.14.1.

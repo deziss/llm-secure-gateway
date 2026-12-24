@@ -1,0 +1,28 @@
+LLM Secure Gateway
+Copyright (c) 2026 DEZISS / Anshu Kushawaha and contributors.
+
+This software is offered under a dual-licensing model:
+
+1. Open-Source / Community Edition:
+   Licensed under the GNU Affero General Public License v3.0 or later
+   (SPDX-License-Identifier: AGPL-3.0-or-later). See the LICENSE file for the
+   full license text.
+
+   Under the AGPL-3.0-or-later, if you modify this software and make the
+   modified version available for network interaction, you generally have
+   obligations to offer the corresponding source code of your modified version
+   under the same license.
+
+2. Commercial License (Pro / Enterprise / Custom Agreements):
+   Organizations that cannot comply with AGPL-3.0-or-later obligations, or
+   that require Pro/Enterprise capabilities, commercial support, or custom
+   terms, may obtain a separate written commercial license. See
+   COMMERCIAL_LICENSE.md for details.
+
+Third-party components retain their respective licenses; see
+THIRD_PARTY_NOTICES.md and the CycloneDX SBOM attestations described in
+docs/SUPPLY_CHAIN.md.
+
+NOTE: This notice is informational and does not constitute legal advice. Have
+qualified software-licensing counsel review your distribution, license text,
+and commercial agreements before relying on them.

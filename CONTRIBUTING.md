@@ -61,3 +61,16 @@ docker run --rm \
    - `test(...)`: Adding or updating test cases
 3. **Documentation**: If adding or altering an API route or backend feature, update [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) and [`README.md`](README.md).
 4. **Security**: Ensure no sensitive keys, credentials, or personal tokens are committed.
+
+---
+
+## Contributor Licensing (Dual-License Compatibility)
+
+LLM Secure Gateway is dual-licensed under **AGPL-3.0-or-later** (Community) and
+separate commercial agreements (Pro / Enterprise / custom terms — see
+[COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
+
+To keep both editions legally distributable, external contributors are asked to
+review and accept the Contributor License Agreement in [CLA.md](CLA.md) *(draft
+pending final legal review and automation setup)* and clearly disclose any
+third-party code and its license in their pull request.

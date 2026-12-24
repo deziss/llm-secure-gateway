@@ -322,11 +322,15 @@ async def direct_proxy(
                 _record_cache_usage_from_chunks(chunks, is_streaming)
                 if str(enable_spend).lower() == "true":
                     try:
-                        from ..database import get_session_context
-                        from ..services.spend_service import record_spend
-                        async with get_session_context() as db_sess:
-                            await record_spend(
-                                db_sess,
+                        from ..services.spend_service import (
+                            enqueue_spend,
+                            is_async_spend_flush_enabled,
+                            record_spend,
+                        )
+                        queued = False
+                        if is_async_spend_flush_enabled():
+                            queued = await enqueue_spend(
+                                None,
                                 owner_id=owner_id,
                                 api_key_hash=api_key_hash,
                                 model=model or "unknown",
@@ -334,7 +338,19 @@ async def direct_proxy(
                                 input_tokens=in_tokens,
                                 output_tokens=out_tokens,
                             )
-                            await db_sess.commit()
+                        if not queued:
+                            from ..database import get_session_context
+                            async with get_session_context() as db_sess:
+                                await record_spend(
+                                    db_sess,
+                                    owner_id=owner_id,
+                                    api_key_hash=api_key_hash,
+                                    model=model or "unknown",
+                                    provider=provider or "unknown",
+                                    input_tokens=in_tokens,
+                                    output_tokens=out_tokens,
+                                )
+                                await db_sess.commit()
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 
@@ -892,11 +908,15 @@ async def dynamic_proxy(
                 _record_cache_usage_from_chunks(chunks, is_streaming)
                 if str(enable_spend).lower() == "true":
                     try:
-                        from ..database import get_session_context
-                        from ..services.spend_service import record_spend
-                        async with get_session_context() as db_sess:
-                            await record_spend(
-                                db_sess,
+                        from ..services.spend_service import (
+                            enqueue_spend,
+                            is_async_spend_flush_enabled,
+                            record_spend,
+                        )
+                        queued = False
+                        if is_async_spend_flush_enabled():
+                            queued = await enqueue_spend(
+                                None,
                                 owner_id=owner_id,
                                 api_key_hash=api_key_hash,
                                 model=model or "unknown",
@@ -904,7 +924,19 @@ async def dynamic_proxy(
                                 input_tokens=in_tokens,
                                 output_tokens=out_tokens,
                             )
-                            await db_sess.commit()
+                        if not queued:
+                            from ..database import get_session_context
+                            async with get_session_context() as db_sess:
+                                await record_spend(
+                                    db_sess,
+                                    owner_id=owner_id,
+                                    api_key_hash=api_key_hash,
+                                    model=model or "unknown",
+                                    provider=provider or "unknown",
+                                    input_tokens=in_tokens,
+                                    output_tokens=out_tokens,
+                                )
+                                await db_sess.commit()
                     except Exception as e:
                         logger.warning("Failed to record spend: %s", e)
 

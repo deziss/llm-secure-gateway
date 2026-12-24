@@ -507,4 +507,24 @@ Full gate matrix, resolution rules, lease semantics and seat quotas: **[docs/LIC
 
 ## License
 
-This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See the [LICENSE](LICENSE) file for complete details.
+LLM Secure Gateway is **dual-licensed**:
+
+- **Community Edition (`AGPL-3.0-or-later`)** — Open source under the GNU Affero
+  General Public License v3.0 or later. See [LICENSE](LICENSE). Under the AGPL,
+  organizations that modify the software and make the modified version available
+  for network interaction generally have corresponding source-code disclosure
+  obligations.
+- **Commercial License (Pro / Enterprise / Custom Agreements)** — Organizations
+  that need different licensing terms (including closed-source modifications),
+  commercial support, or Pro/Enterprise capabilities may obtain a separate
+  written commercial license. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)
+  and [NOTICE](NOTICE).
+
+Third-party dependency licensing is summarized in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (exact per-image inventory in
+the SBOM attestations described in [docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md)).
+External contributors should review [CLA.md](CLA.md).
+
+> *This section is informational and not legal advice; have qualified
+> software-licensing counsel review your actual distribution and licensing model
+> before relying on commercial terms.*

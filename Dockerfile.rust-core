@@ -1,0 +1,102 @@
+# syntax=docker/dockerfile:1
+#
+# Standalone multi-stage builder for the optional `llm_gateway_core` PyO3 wheel.
+#
+# Rust is intentionally NEVER added to the main `Dockerfile` or
+# `requirements.base.txt` so production images remain small, reproducible, and
+# free of compiler toolchains.
+#
+# Build wheels locally (outputs only `.whl` files via `FROM scratch` targets):
+#
+#   # Debian/glibc hosts (manylinux abi3 wheel, Python >=3.10):
+#   docker buildx build -f Dockerfile.rust-core \
+#     --target wheels-manylinux \
+#     --output type=local,dest=./dist/wheels .
+#
+#   # Alpine/musl hosts (matches the main Dockerfile's python:3.14-alpine runtime):
+#   docker buildx build -f Dockerfile.rust-core \
+#     --target wheels-musllinux \
+#     --output type=local,dest=./dist/wheels .
+#
+# Multi-arch (amd64 + arm64):
+#   Add `--platform linux/amd64,linux/arm64` with a BuildKit builder that supports
+#   both targets (outputs per-platform subdirectories under ./dist/wheels).
+#
+# Note on Python 3.14:
+#   The crate uses `abi3-py310`, so a wheel built against Python 3.12 runs on
+#   CPython 3.10–3.14. If you override the builder to Python 3.14 with PyO3 0.23,
+#   set `PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1`.
+
+ARG RUST_SLIM_IMAGE=rust:1-slim
+ARG RUST_ALPINE_IMAGE=rust:1-alpine
+ARG MATURIN_VERSION=1.8.3
+
+# ─────────────────────────────────────────────────────────────────────────────
+# manylinux-builder — Debian/glibc abi3 wheel (manylinux)
+# ─────────────────────────────────────────────────────────────────────────────
+FROM ${RUST_SLIM_IMAGE} AS manylinux-builder
+ARG MATURIN_VERSION
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential \
+      patchelf \
+      python3 \
+      python3-pip \
+      python3-venv \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/maturin \
+ && /opt/maturin/bin/pip install --no-cache-dir "maturin==${MATURIN_VERSION}"
+
+WORKDIR /build/rust/llm_gateway_core
+COPY rust/llm_gateway_core/Cargo.toml rust/llm_gateway_core/pyproject.toml ./
+COPY rust/llm_gateway_core/src ./src
+
+# Build with cached Cargo registry; produces an abi3-py310 wheel in /wheels.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/rust/llm_gateway_core/target \
+    /opt/maturin/bin/maturin build \
+      --release \
+      --compatibility manylinux_2_17 \
+      --interpreter python3 \
+      --out /wheels
+
+# ─────────────────────────────────────────────────────────────────────────────
+# musllinux-builder — Alpine/musl abi3 wheel (matches main Dockerfile runtime)
+# ─────────────────────────────────────────────────────────────────────────────
+FROM ${RUST_ALPINE_IMAGE} AS musllinux-builder
+ARG MATURIN_VERSION
+
+RUN apk add --no-cache \
+      musl-dev \
+      patchelf \
+      python3 \
+      py3-pip
+
+RUN python3 -m venv /opt/maturin \
+ && /opt/maturin/bin/pip install --no-cache-dir "maturin==${MATURIN_VERSION}"
+
+WORKDIR /build/rust/llm_gateway_core
+COPY rust/llm_gateway_core/Cargo.toml rust/llm_gateway_core/pyproject.toml ./
+COPY rust/llm_gateway_core/src ./src
+
+# Set forward-compat flag in case Alpine ships Python 3.14 alongside PyO3 0.23.
+ENV PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/rust/llm_gateway_core/target \
+    /opt/maturin/bin/maturin build \
+      --release \
+      --compatibility musllinux_1_2 \
+      --interpreter python3 \
+      --out /wheels
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Export stages — contain ONLY the compiled wheel artifacts (no Rust toolchain)
+# ─────────────────────────────────────────────────────────────────────────────
+FROM scratch AS wheels-manylinux
+COPY --from=manylinux-builder /wheels/ /
+
+FROM scratch AS wheels-musllinux
+COPY --from=musllinux-builder /wheels/ /

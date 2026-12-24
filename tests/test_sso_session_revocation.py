@@ -249,3 +249,40 @@ async def test_admin_revoke_sessions_endpoint(db: AsyncSession):
     assert (await strategy.read_token(fresh_sso, mgr)).id == target.id
     # Other users are unaffected.
     assert (await strategy.read_token(admin_tok, mgr)).id == admin.id
+
+
+@pytest.mark.asyncio
+async def test_revoke_all_sessions_globally(db: AsyncSession):
+    from llm_gateway.auth.users import GLOBAL_SESSION_REVOKED_AT_KEY
+
+    admin = await _make_user(db, "gadmin@acme.test", role=Role.ADMIN, superuser=True)
+    member = await _make_user(db, "gmember@acme.test", role=Role.VIEWER)
+
+    app = FastAPI()
+    app.include_router(users_router)
+    app.dependency_overrides[get_session] = lambda: db
+    app.dependency_overrides[require_admin] = lambda: admin
+
+    now = int(time.time())
+    old_admin = _forge_token(admin.id, iat=now - 30, auth_method="password")
+    old_member_sso = _forge_token(member.id, iat=now - 30, auth_method="sso")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/admin/users/revoke-all-sessions")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "all_sessions_revoked"
+        assert body["revoked_at"] >= now
+
+    row = (
+        await db.execute(select(SystemSetting).where(SystemSetting.key == GLOBAL_SESSION_REVOKED_AT_KEY))
+    ).scalar_one()
+    assert row.value == str(body["revoked_at"])
+
+    strategy = get_jwt_strategy()
+    mgr = _manager(db)
+    assert await strategy.read_token(old_admin, mgr) is None
+    assert await strategy.read_token(old_member_sso, mgr) is None
+
+    fresh = await get_jwt_strategy().write_token(admin)
+    assert (await strategy.read_token(fresh, mgr)).id == admin.id

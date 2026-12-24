@@ -166,6 +166,13 @@ services:
     - CONTEXT_EMBEDDING_MODEL=${CONTEXT_EMBEDDING_MODEL:-}
     - CONTEXT_TOKENIZE_ENABLED=${CONTEXT_TOKENIZE_ENABLED:-false}
     - LOG_LEVEL=${LOG_LEVEL:-info}
+    # ASGI server toggle: `granian` (default Rust server) or `uvicorn` (optional
+    # Python fallback). Set GATEWAY_SERVER=uvicorn to revert to uvicorn.
+    # Note: leaving GATEWAY_WORKERS empty preserves UVICORN_WORKERS when set.
+    - GATEWAY_SERVER=${GATEWAY_SERVER:-granian}
+    - GATEWAY_WORKERS=${GATEWAY_WORKERS:-}
+    # Optional Phase 3 data-plane sync (set DATAPLANE_SYNC_ENABLED=true when
+    # running the `--profile rust-proxy` service with Redis enabled).
     # Loop left unset on purpose: uvicorn's default "auto" selects uvloop
     # (installed via uvicorn[standard]). Setting UVICORN_LOOP here would now really
     # take effect, and UPGRADE.md's high-throughput path assumes uvloop.
@@ -275,6 +282,32 @@ services:
     restart: unless-stopped
 
   # ==========================================================================
+  # Push 1 (v3.0.0-alpha.1): one-shot PG18 pre-migration backup using PG19
+  # binaries (postgres:19-alpine). Writes pg18_pre_v19.dump + SHA-256 +
+  # manifest + sentinel into pg_backups so it runs exactly once.
+  # Override PG_BACKUP_DIR=/path/on/host in .env to bind-mount off-volume.
+  # ==========================================================================
+  pg-prebackup:
+    image: postgres:19-alpine
+    container_name: llm-gateway-pg-prebackup
+    command: ["/bin/sh", "/scripts/pg_backup_and_migrate.sh", "dump"]
+    environment:
+      SRC_HOST: postgres
+      SRC_PORT: "5432"
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: gateway_db
+      BACKUP_DIR: /backups
+      FORCE_PG_DUMP: ${FORCE_PG_DUMP:-false}
+    volumes:
+    - ${PG_BACKUP_DIR:-pg_backups}:/backups
+    - ./scripts/pg_backup_and_migrate.sh:/scripts/pg_backup_and_migrate.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # ==========================================================================
   # Optional: streaming read replica (enable with --profile replica)
   # Set DATABASE_READ_URL=postgresql+asyncpg://gateway:${POSTGRES_PASSWORD}@postgres-replica:5432/gateway_db
   # in .env. The gateway sends only lag-tolerant reads here and falls back to
@@ -367,6 +400,37 @@ services:
     restart: unless-stopped
 
   # ==========================================================================
+  # Optional: Standalone Rust data-plane proxy (enable with --profile rust-proxy)
+  # Pair with `--profile redis` and set DATAPLANE_SYNC_ENABLED=true on the
+  # gateway replicas so keys, routes, and policies sync into Redis.
+  # ==========================================================================
+  rust-proxy:
+    image: llm-secure-gateway-rust-proxy:${GATEWAY_TAG:-local}
+    build:
+      context: ./
+      dockerfile: Dockerfile.rust-proxy
+    container_name: llm-gateway-rust-proxy
+    profiles: ["rust-proxy"]
+    ports:
+    - "${RUST_PROXY_PORT:-6131}:8080"
+    environment:
+      PROXY_BIND: "0.0.0.0:8080"
+      PYTHON_UPSTREAM_URL: "http://gateway-1:8000"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SNAPSHOT_REFRESH_S: ${SNAPSHOT_REFRESH_S:-30}
+    depends_on:
+      gateway-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/dp-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  # ==========================================================================
   # Optional: GPU Agent (enable with --profile gpu)
   # Run on each GPU host. GPU_AGENT_TOKEN must match the gateway's value.
   # Enable: docker compose -f docker-compose.prod.yml --profile gpu up -d
@@ -422,6 +486,7 @@ services:
 volumes:
   postgres18_data:
   postgres18_replica_data:
+  pg_backups:
   context_redis_data:
 networks:
   default:

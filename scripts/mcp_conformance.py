@@ -204,6 +204,44 @@ def _self_check_sse_stream_open_ping_close() -> str:
     return asyncio.run(_exercise())
 
 
+def _self_check_resources_uri_wrapping() -> str:
+    from llm_gateway.mcp import registry
+
+    wrapped = registry.encode_resource_uri("github", "repo://org/app/README.md?ref=main")
+    assert wrapped.startswith("gw+mcp://github/"), f"unexpected wrapped uri: {wrapped}"
+    decoded = registry.decode_resource_uri(wrapped)
+    assert decoded == ("github", "repo://org/app/README.md?ref=main"), f"bad round-trip: {decoded}"
+    assert registry.decode_resource_uri("file:///etc/passwd") is None
+    assert registry.decode_resource_uri("gw+mcp://INVALID_SLUG/abc") is None
+    return f"gw+mcp:// round-trip & invalid-uri rejection ok"
+
+
+def _self_check_prompts_namespacing() -> str:
+    from llm_gateway.mcp import registry
+
+    agg = registry.aggregated_name("github", "summarize_pr")
+    assert agg == "github__summarize_pr"
+    assert registry.split_aggregated_name(agg) == ("github", "summarize_pr")
+    assert registry.split_aggregated_name("unqualified") is None
+    return "aggregated <slug>__<prompt> split/join ok"
+
+
+def _self_check_error_and_post_sse() -> str:
+    from types import SimpleNamespace
+    from llm_gateway.mcp import protocol as p, proxy
+    from fastapi.responses import JSONResponse
+
+    err = p.error(42, p.METHOD_NOT_FOUND, "Unknown method")
+    assert err["jsonrpc"] == "2.0" and err["id"] == 42 and err["error"]["code"] == p.METHOD_NOT_FOUND
+
+    sse_req = SimpleNamespace(headers={"accept": "text/event-stream"})
+    json_req = SimpleNamespace(headers={"accept": "application/json, text/event-stream"})
+    base_resp = JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+    assert proxy._maybe_streamable_sse(sse_req, base_resp).media_type == "text/event-stream"
+    assert proxy._maybe_streamable_sse(json_req, base_resp).media_type == "application/json"
+    return "JSON-RPC error envelope + POST SSE wrapping ok"
+
+
 def run_self_contained() -> list[CheckResult]:
     checks = [
         ("dual_era_protocol", _self_check_dual_era_protocol),
@@ -212,6 +250,9 @@ def run_self_contained() -> list[CheckResult]:
         ("tool_pinning", _self_check_tool_pinning),
         ("stdio_disabled_default", _self_check_stdio_disabled_default),
         ("sse_open_ping_close", _self_check_sse_stream_open_ping_close),
+        ("resources_uri_wrapping", _self_check_resources_uri_wrapping),
+        ("prompts_namespacing", _self_check_prompts_namespacing),
+        ("error_and_post_sse", _self_check_error_and_post_sse),
     ]
     return [_run_check(name, fn) for name, fn in checks]
 

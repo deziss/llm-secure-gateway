@@ -51,13 +51,60 @@ earlier pricing table for them was removed because it could not be re-verified.
 
 ## Latency
 
-Measured on **v2.13.0** (Python `3.14.11`, Linux `7.0.0-48-generic`, 12 CPUs, `uvicorn 0.56.0`,
-`httpx 0.29.0`, `uvloop 0.24.0`, `httptools 0.9.0`) using
-[`scripts/benchmark_gateway.py`](../scripts/benchmark_gateway.py) (`--requests 200 --with-guardrails`,
-warmup `20`, 3 isolated loopback OS processes, SQLite in-memory DB, Redis disabled, warm `x-api-key`
-cache, `THROTTLE_MODE=observe`, `ENABLE_AUDIT_DB=false`, `ENABLE_SEMANTIC_CACHE=false`).
+### Idle-host single-worker sweep (post-`v2.14.1` working tree, `uvicorn 0.56.0`)
 
-The **after-optimization** run below includes the hot-path SQL caching changes that reduced warm
+Measured on an idle 12-core Linux host (`7.0.0-56-generic`, `x86_64`, Python `3.14.11`,
+`httpx 0.29.0`, `uvloop 0.24.0`, `httptools 0.9.0`; start/end load average **`0.74, 0.86, 0.98` →
+`1.99, 1.36, 1.15`**) with [`scripts/benchmark_gateway.py`](../scripts/benchmark_gateway.py)
+(`--requests 200 --concurrency 1,10,50,100,500 --with-guardrails`, warmup `min(max(20, c), 50)`,
+3 isolated loopback OS processes, in-memory SQLite, Redis disabled, warm `x-api-key` cache,
+`THROTTLE_MODE=observe`, `ENABLE_AUDIT_DB=false`, `ENABLE_SEMANTIC_CACHE=false`).
+
+After adding the `owner.flags` TTL cache (`0` warm `SELECT`s) and optional `SPEND_ASYNC_FLUSH`
+(`0` sync SQL queries, verified in
+[`tests/test_hot_path_sql_budget.py`](../tests/test_hot_path_sql_budget.py)):
+
+| `SPEND_ASYNC_FLUSH` | Guardrails | Conc | p50 (ms) | p95 (ms) | p99 (ms) | RPS | Added p50 (ms) | Added p95 (ms) | CPU % | RSS (MB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `false` (`1` sync INSERT) | off | 1 | 5.9 | 9.7 | 10.2 | 157.0 | 5.1 | 8.3 | 85.5 | 166.3 |
+| `false` (`1` sync INSERT) | off | 10 | 68.5 | 124.4 | 234.1 | 126.4 | 49.4 | 100.0 | 102.4 | 167.7 |
+| `false` (`1` sync INSERT) | off | 50 | 258.6 | 672.3 | 993.5 | 142.4 | 152.3 | 297.8 | 97.6 | 170.2 |
+| `false` (`1` sync INSERT) | off | 100 | 490.2 | 1163.5 | 1359.1 | 143.4 | 249.7 | 550.0 | 92.5 | 170.4 |
+| `false` (`1` sync INSERT) | off | 500 | 4059.3 | 6917.0 | 7218.3 | 68.7 | 1473.9 | 2849.9 | 50.1 | 207.4 |
+| `false` (`1` sync INSERT) | on | 1 | 5.8 | 9.8 | 10.6 | 157.9 | 4.9 | 8.1 | 86.8 | 166.7 |
+| `false` (`1` sync INSERT) | on | 10 | 52.6 | 63.4 | 75.5 | 188.5 | 35.2 | 44.7 | 102.7 | 168.1 |
+| `false` (`1` sync INSERT) | on | 50 | 287.3 | 585.5 | 698.2 | 164.6 | 166.8 | 156.2 | 99.6 | 172.9 |
+| `false` (`1` sync INSERT) | on | 100 | 626.5 | 1631.4 | 1672.7 | 115.9 | 262.3 | 763.9 | 94.4 | 172.9 |
+| `false` (`1` sync INSERT) | on | 500 | 4477.8 | 7101.8 | 7509.9 | 66.0 | 2913.1 | 4325.5 | 53.8 | 205.9 |
+| `true` (`0` sync SQL) | off | 1 | 7.3 | 10.6 | 12.2 | 131.7 | 6.4 | 9.0 | 86.9 | 166.9 |
+| `true` (`0` sync SQL) | off | 10 | 44.7 | 71.4 | 119.1 | **202.4** | **27.1** | **51.9** | 101.2 | 168.2 |
+| `true` (`0` sync SQL) | off | 50 | 183.5 | 559.5 | 717.7 | 192.7 | 105.7 | 286.3 | 94.4 | 169.1 |
+| `true` (`0` sync SQL) | off | 100 | 426.3 | 1044.8 | 1081.5 | 173.3 | 119.7 | 255.7 | 96.2 | 174.3 |
+| `true` (`0` sync SQL) | off | 500 | 1924.6 | 3955.2 | 4363.6 | 106.0 | 97.9 | 424.5 | 65.7 | 178.4 |
+| `true` (`0` sync SQL) | on | 1 | 6.9 | 10.6 | 11.9 | 131.9 | 6.0 | 9.0 | 85.7 | 166.8 |
+| `true` (`0` sync SQL) | on | 10 | 48.4 | 69.1 | 74.8 | 192.8 | 30.6 | 49.8 | 102.2 | 168.2 |
+| `true` (`0` sync SQL) | on | 50 | 246.7 | 699.0 | 1080.2 | 141.8 | 80.2 | 112.2 | 90.8 | 170.3 |
+| `true` (`0` sync SQL) | on | 100 | 391.3 | 1077.5 | 1137.8 | 166.8 | 101.4 | 439.4 | 94.2 | 170.4 |
+| `true` (`0` sync SQL) | on | 500 | 1848.6 | 3021.5 | 3373.6 | 140.6 | 611.5 | 622.6 | 80.4 | 171.4 |
+
+> **What this proves — and what it does NOT prove:**
+> - A **single Python/Uvicorn worker** saturates 1 CPU core (`~100%`) around **`190–202 RPS`** at
+>   `c=10–50`; beyond `c=50`, requests queue without errors and RSS stays flat (`166–178 MB` with
+>   `SPEND_ASYNC_FLUSH=true`, `166–207 MB` with sync flush).
+> - Enabling `SPEND_ASYNC_FLUSH=true` roughly **doubles `c=500` throughput** (`68.7 → 106.0 RPS`
+>   off, `66.0 → 140.6 RPS` on) and halves `c=500` p50 latency (`4.1 s → 1.9 s`).
+> - Inline `SQL/req` polling in the harness was blocked by `AuthMiddleware` (`401` on the
+>   benchmark-only probe route); exact per-request SQL counts (`16 → 2 → 1 → 0`) are asserted by
+>   [`tests/test_hot_path_sql_budget.py`](../tests/test_hot_path_sql_budget.py).
+> - **Do not treat this as a multi-host enterprise capacity claim:** it uses 1 worker, in-memory
+>   SQLite, disabled Redis, and an immediate loopback mock upstream. Multi-worker scaling,
+>   production PostgreSQL + Redis RTT/connections, multi-provider routing overhead, and compiled
+>   Granian / `llm_gateway_core` / `llm_gateway_proxy` Rust binaries still need dedicated-host runs.
+
+### Historical baseline: hot-path SQL caching (v2.13.0, moderate host load)
+
+Measured on **v2.13.0** (Linux `7.0.0-48-generic`, 12 CPUs, `uvicorn 0.56.0`, `--requests 200
+--with-guardrails`, warmup `20`) under moderate load (`3.08–3.68`). The optimization reduced warm
 `POST /v1/chat/completions` from **16 SQL queries** (9.22 ms SQL time) to **2 SQL queries**
 (1 `SELECT owner` + 1 `INSERT spendrecord`, 0.80 ms SQL time):
 
@@ -146,10 +193,12 @@ RFC 8693 `token_exchange`), and Streamable HTTP / SSE / sandboxed stdio transpor
   models or third-party vendor SaaS packs.
 - The code is Python and AGPL-3.0. Go and Rust routers aim for lower per-request overhead, and
   some legal teams will not accept AGPL for a service they modify.
-- Hot-path SQL caching in `v2.13.1` cut warm chat requests from 16 queries to 2 and raised
-  single-worker loopback throughput to `68.9` RPS at c=10 (`guardrails=off`, `98.2 ms` added p50;
-  see [Latency](#latency)), though Python/FastAPI overhead remains higher than Go or Rust forwarders
-  and the run occurred under moderate host load (`3.08–3.68` on 12 cores).
+- Warm chat requests dropped from `16 → 2` SQL queries (`v2.13.1`), then `2 → 1` (`0` SELECTs)
+  and `0` sync SQL with `SPEND_ASYNC_FLUSH=true`. On an idle host a single Python/Uvicorn worker
+  reaches **`202.4 RPS`** at `c=10` (`27.1 ms` added p50, ~100% of 1 CPU core) and queues cleanly
+  through `c=500` (`106–141 RPS` with async spend flush; see [Latency](#latency)), though
+  multi-worker, live Postgres + Redis, and compiled Rust (`granian` / `llm_gateway_core` /
+  `llm_gateway_proxy`) benchmarks are still pending.
 
 ## A different category: Archestra
 

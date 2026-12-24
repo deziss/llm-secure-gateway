@@ -1,5 +1,14 @@
 # Licensing (Licencia)
 
+> **Runtime gating vs. copyright license:** This page documents *technical*
+> feature gating enforced through **Licencia**. Legal copyright and
+> dual-licensing terms (`AGPL-3.0-or-later` Community vs. separate commercial
+> agreements) are documented in [LICENSE](../LICENSE),
+> [COMMERCIAL_LICENSE.md](../COMMERCIAL_LICENSE.md), [NOTICE](../NOTICE),
+> [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), and [CLA.md](../CLA.md).
+> Have qualified software-licensing counsel review any commercial agreement
+> before making commercial claims.
+
 The gateway is licensed through **Licencia**: it posts its hardware fingerprint to a licensing
 server, gets back a tier plus an entitlements blob, and caches the answer as an offline lease. No
 key at all is a supported state: that is **Community**, and it is the default.

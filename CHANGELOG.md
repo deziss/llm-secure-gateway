@@ -1,3 +1,32 @@
+## [3.0.0-alpha.1] - 2026-12-24
+
+Release Notes: **`v3.0.0-alpha.1` (Push 1 — Pre-Release)** makes **Rust (`granian` + `llm_gateway_core`) the default runtime** (keeping `uvicorn` and pure-Python fallback optional), eliminates the last sync SQL queries on warm chat (`SPEND_ASYNC_FLUSH`), scaffolds **Phase 3 (`rust/llm_gateway_proxy/` + Redis snapshot sync + `--profile rust-proxy`)**, adds **one-shot PG18 pre-migration backup (`pg-prebackup`, `scripts/pg_backup_and_migrate.sh`)** ahead of Push 2's PG19 cutover, adds **3-state provider verification / `CustomProviderTransport` / MCP POST SSE (9/9 conformance) / K8s vLLM KV-events / global session revocation**, publishes **idle-host `c=1..500` benchmarks**, and adds **draft dual-licensing docs (`NOTICE`, `COMMERCIAL_LICENSE.md`, `CLA.md`, `THIRD_PARTY_NOTICES.md`)**. PostgreSQL stays on `postgres:18-alpine` in Push 1.
+
+### ✨ Added
+
+- **PostgreSQL 18 → 19 Push 1 (`scripts/pg_backup_and_migrate.sh`, `docker-compose.prod.yml`, `docs/DATABASE_MIGRATION.md`, `UPGRADE.md`)**:
+  - One-shot `pg-prebackup` service (`postgres:19-alpine` binaries, no `-t`, custom binary `-Fc -Z 6`, SHA-256 + `pg18_manifest.json` + `alembic_version` + run-once sentinel) writing into `pg_backups` (overridable via `PG_BACKUP_DIR`).
+  - Removed obsolete root scripts (`dump_db.sh`, `import_db.sh`, `upgrade_pg_15_to_17.sh`, `upgrade_pg_15_to_18.sh`).
+- **Rust Default Runtime & Core (`Dockerfile`, `scripts/entrypoint.sh`, `pyproject.toml`, `rust/llm_gateway_core/`, `src/llm_gateway/rust_core.py`, `Dockerfile.rust-core`)**:
+  - Switched default ASGI server to `granian>=2.8.10` (`uvicorn` kept as optional fallback via `GATEWAY_SERVER=uvicorn`; `GATEWAY_WORKERS` left empty by default to preserve `UVICORN_WORKERS`).
+  - Added `rust-core-builder` multi-stage build (`INSTALL_RUST_CORE=true`) and wired `rust_core` into `prefix_aware.py` (`_h`, `rendezvous_rank`) and `guardrails_service.py` (`RegexSetScanner`, mixed-case safe) with automatic pure-Python fallback.
+- **Hot-Path SQL `2 → 0` (`owner_service.py`, `routers/owners.py`, `spend_service.py`, `routers/proxy.py`, `routers/v2_proxy.py`, `main.py`)**:
+  - Added `owner.flags` TTL cache (`cache_bus`-backed) removing the last warm `SELECT` (`1 → 0` SELECTs).
+  - Added opt-in bounded `AsyncSpendWriter` (`SPEND_ASYNC_FLUSH=true`, default `false`) taking warm chat to `0` sync SQL queries with at-least-once re-queue and shutdown flush.
+- **Phase 3 Standalone Rust Proxy Scaffold (`rust/llm_gateway_proxy/`, `Dockerfile.rust-proxy`, `services/dataplane_sync.py`, `routers/dataplane.py`, `docker-compose.prod.yml`)**:
+  - Versioned Redis snapshot contract (`gw:dp:meta|keys|routes|policies`, `gw:dp:invalidate`, `gw:dp:usage`), admin `/admin/dataplane/*` endpoints, zero-copy SSE Axum proxy scaffold, and `--profile rust-proxy`.
+- **Provider Verification, Custom Adapter, MCP POST SSE, K8s KV-Events & Global Session Revocation**:
+  - 3-state provider verification (`providers/verify.py`, `routers/provider_verify.py`) testing both `/models` and real minimal inference, plus `CustomProviderTransport` (`adapter_protocol: "custom_http"`).
+  - MCP Streamable HTTP `POST` SSE wrapping (`mcp/proxy.py`) and expanded `scripts/mcp_conformance.py` (`9/9` checks).
+  - K8s / vLLM KV-events normalization (`routing/k8s_kv_sync.py`, `POST /admin/routing/kv-events/vllm` bearer-protected) and health-aware filtering in `prefix_aware.py`.
+  - Global admin session revocation (`POST /admin/users/revoke-all-sessions`).
+- **Dual-Licensing Documentation (`NOTICE`, `COMMERCIAL_LICENSE.md`, `CLA.md`, `THIRD_PARTY_NOTICES.md`, `README.md`, `CONTRIBUTING.md`, `docs/LICENSING.md`)**:
+  - Clarified `AGPL-3.0-or-later` Community vs. separate commercial agreements (draft templates marked for legal counsel review).
+- **Controlled Benchmark (`scripts/benchmark_gateway.py`, `docs/GATEWAY_COMPARISON.md`)**:
+  - Added CPU % / RSS MB / high-concurrency support and recorded idle-host `c=1..500` sweep (`guardrails=off|on`, `SPEND_ASYNC_FLUSH=false|true`).
+
+> **Note:** `cargo build` / full Docker image builds for `Dockerfile`, `Dockerfile.rust-core`, and `Dockerfile.rust-proxy` were not executed on the dev host (`rustc`/`cargo`/`maturin` are not installed locally). CI Docker publish will compile them.
+
 ## [2.14.1] - 2026-12-23
 
 Release Notes: Fixes for **blank uPlot charts & CSP errors**, **Port access `egress —` / `0 hits` blind spots** (`sock.getsockname()`, Redis-shared `url_ledger`, `ESTABLISHED` `active_peers` & `TIME_WAIT` short-lived peer tracking, **unattributed GPU load** detection), **Ray Serve / process `ENGINE` labeling** (`VLLM::Worker_*`, `EngineCore`, `StageEngine`), plus the P2 live wiring of `guardrail_external.py` and `kv_events` API/`prefix_aware` routing (`9e10feb`). Gateway, frontend and `llm-gpu-agent` are 2.14.1; no migration.

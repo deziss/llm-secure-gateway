@@ -215,6 +215,47 @@ async def reset_user_password(
     return {"status": "password_reset"}
 
 
+@router.post("/users/revoke-all-sessions")
+async def revoke_all_sessions(
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_admin),
+) -> dict:
+    """Revoke every active session cookie globally without rotating AUTH_SECRET."""
+    import time
+    from sqlalchemy import select
+    from .. import cache_bus
+    from ..audit import get_audit_logger
+    from ..auth.models import _utcnow
+    from ..auth.users import GLOBAL_SESSION_REVOKED_AT_KEY
+    from ..models import SystemSetting
+    from ..services.config_service import _settings_cache
+
+    stmt = select(SystemSetting).where(SystemSetting.key == GLOBAL_SESSION_REVOKED_AT_KEY)
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    revoked_at = int(time.time())
+    if row is None:
+        session.add(SystemSetting(key=GLOBAL_SESSION_REVOKED_AT_KEY, value=str(revoked_at)))
+    else:
+        row.value = str(revoked_at)
+        row.updated_at = _utcnow()
+        session.add(row)
+    await session.commit()
+    _settings_cache.invalidate(GLOBAL_SESSION_REVOKED_AT_KEY)
+    cache_bus.publish_invalidation("config.settings", GLOBAL_SESSION_REVOKED_AT_KEY)
+
+    get_audit_logger().log(
+        "auth.all_sessions_revoked",
+        getattr(user, "email", str(getattr(user, "id", ""))),
+        "all_users",
+        "allow",
+        metadata={"revoked_at": revoked_at},
+    )
+    return {"status": "all_sessions_revoked", "revoked_at": revoked_at}
+
+
 @router.post("/users/{user_id}/revoke-sessions")
 async def revoke_user_sessions(
     user_id: str,

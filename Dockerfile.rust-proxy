@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+#
+# Multi-stage build for the optional Phase 3 standalone Rust data-plane proxy
+# (`llm_gateway_proxy`).
+#
+# Build locally:
+#   docker build -f Dockerfile.rust-proxy -t llm-secure-gateway-rust-proxy:local .
+#
+# Or start via Docker Compose profile:
+#   docker compose -f docker-compose.prod.yml --profile redis --profile rust-proxy up -d --build
+
+ARG RUST_ALPINE_IMAGE=rust:1-alpine
+ARG ALPINE_RUNTIME_IMAGE=alpine:3.21
+
+# ─────────────────────────────────────────────────────────────────────────────
+# builder — compile statically/musl-linked release binary
+# ─────────────────────────────────────────────────────────────────────────────
+FROM ${RUST_ALPINE_IMAGE} AS builder
+
+RUN apk add --no-cache musl-dev
+
+WORKDIR /build/rust/llm_gateway_proxy
+COPY rust/llm_gateway_proxy/Cargo.toml ./Cargo.toml
+COPY rust/llm_gateway_proxy/src ./src
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/rust/llm_gateway_proxy/target \
+    cargo build --release --bin llm_gateway_proxy \
+ && cp target/release/llm_gateway_proxy /usr/local/bin/llm_gateway_proxy
+
+# ─────────────────────────────────────────────────────────────────────────────
+# runtime — minimal non-root Alpine image
+# ─────────────────────────────────────────────────────────────────────────────
+FROM ${ALPINE_RUNTIME_IMAGE} AS runtime
+
+RUN apk add --no-cache ca-certificates libgcc \
+ && addgroup -S -g 10001 proxy \
+ && adduser -S -D -H -u 10001 -G proxy proxy
+
+COPY --from=builder /usr/local/bin/llm_gateway_proxy /usr/local/bin/llm_gateway_proxy
+
+USER proxy
+EXPOSE 8080
+
+ENV PROXY_BIND=0.0.0.0:8080
+
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 --start-period=5s \
+  CMD ["wget", "-q", "--spider", "http://127.0.0.1:8080/dp-health"]
+
+ENTRYPOINT ["/usr/local/bin/llm_gateway_proxy"]

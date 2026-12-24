@@ -33,7 +33,7 @@ services:
       context: .
       target: ci
     container_name: llm-gateway
-    command: ["uvicorn", "llm_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["/app/scripts/entrypoint.sh"]
     env_file:
     - path: .env
       required: false
@@ -78,8 +78,11 @@ services:
     - CONTEXT_RECOVERY_SUMMARY_TOKENS=${CONTEXT_RECOVERY_SUMMARY_TOKENS:-512}
     - CONTEXT_TRIM_ENABLED=${CONTEXT_TRIM_ENABLED:-false}
     - LOG_LEVEL=debug
-    # Loop unset: uvicorn's default "auto" picks uvloop (from uvicorn[standard]),
-    # matching production and UPGRADE.md's "the event loop is now uvloop".
+    # ASGI server selection: Rust Granian is the default. Set
+    # GATEWAY_SERVER=uvicorn for the optional pure-Python/uvloop fallback
+    # (entrypoint leaves --loop unset so uvicorn's "auto" picks uvloop).
+    - GATEWAY_SERVER=${GATEWAY_SERVER:-granian}
+    - GATEWAY_WORKERS=${GATEWAY_WORKERS:-}
     - DATABASE_URL=postgresql+asyncpg://gateway:password@postgres:5432/gateway_db
     # Optional DB scaling knobs (docs/SCALING.md); defaults suit one replica.
     - DATABASE_READ_URL=${DATABASE_READ_URL:-}
