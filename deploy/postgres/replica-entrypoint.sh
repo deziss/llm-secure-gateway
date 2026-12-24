@@ -7,7 +7,7 @@ set -eu
 : "${PRIMARY_HOST:=postgres}"
 : "${PRIMARY_PORT:=5432}"
 : "${REPLICATION_PASSWORD:=replicator}"
-PGDATA="${PGDATA:-/var/lib/postgresql/18/docker}"
+PGDATA="${PGDATA:-/var/lib/postgresql/19/docker}"
 
 mkdir -p "$PGDATA"
 chown -R postgres:postgres /var/lib/postgresql

@@ -152,7 +152,7 @@ services:
 
   # ── PostgreSQL ──────────────────────────────────────────────────────
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: llm-gateway-postgres
     security_opt:
     - seccomp=unconfined
@@ -162,7 +162,7 @@ services:
       POSTGRES_PASSWORD: password
       POSTGRES_DB: gateway_db
     volumes:
-    - postgres18_data:/var/lib/postgresql
+    - postgres19_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway -d gateway_db"]
       interval: 5s
@@ -235,7 +235,7 @@ services:
             capabilities: [gpu]
 
 volumes:
-  postgres18_data:
+  postgres19_data:
 networks:
   default:
     name: llm_secure_gateway_default_net

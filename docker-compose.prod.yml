@@ -102,6 +102,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      pg-migrate-18-to-19:
+        condition: service_completed_successfully
     restart: "no"
 
   # ==========================================================================
@@ -216,6 +218,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      pg-migrate-18-to-19:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
     extra_hosts:
@@ -246,6 +250,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      pg-migrate-18-to-19:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
     extra_hosts:
@@ -257,10 +263,33 @@ services:
     restart: unless-stopped
 
   # ==========================================================================
-  # PostgreSQL
+  # Push 2 (v3.0.0-alpha.2): legacy PostgreSQL 18 kept side-by-side for
+  # one-shot migration into PG19 and instant rollback. Stop old
+  # `llm-gateway-postgres` before `up -d` so postgres18_data is never
+  # dual-mounted. Remove in v3.0.0 GA after soak.
+  # ==========================================================================
+  postgres-18:
+    image: postgres:18-alpine
+    container_name: llm-gateway-postgres-18
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: gateway_db
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+    volumes:
+    - postgres18_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # PostgreSQL 19 (new primary cluster on fresh postgres19_data volume)
   # ==========================================================================
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: llm-gateway-postgres
     environment:
       POSTGRES_USER: gateway
@@ -272,7 +301,7 @@ services:
     # Keep enough WAL for a replica that restarts or falls behind briefly.
     command: ["postgres", "-c", "wal_keep_size=512MB"]
     volumes:
-    - postgres18_data:/var/lib/postgresql
+    - postgres19_data:/var/lib/postgresql
     - ./deploy/postgres/10-replication.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway -d gateway_db"]
@@ -282,27 +311,32 @@ services:
     restart: unless-stopped
 
   # ==========================================================================
-  # Push 1 (v3.0.0-alpha.1): one-shot PG18 pre-migration backup using PG19
-  # binaries (postgres:19-alpine). Writes pg18_pre_v19.dump + SHA-256 +
-  # manifest + sentinel into pg_backups so it runs exactly once.
-  # Override PG_BACKUP_DIR=/path/on/host in .env to bind-mount off-volume.
+  # Push 2 (v3.0.0-alpha.2): one-shot PG18 -> PG19 migration with double
+  # run-once guards (/backups/.pg18_to_19_migrated sentinel + refuses to
+  # overwrite if PG19 already contains core tables). Takes a fresh live dump
+  # from postgres-18 (falling back to Push 1 dump), restores in one
+  # transaction, verifies exact per-table row counts, and runs ANALYZE.
   # ==========================================================================
-  pg-prebackup:
+  pg-migrate-18-to-19:
     image: postgres:19-alpine
-    container_name: llm-gateway-pg-prebackup
-    command: ["/bin/sh", "/scripts/pg_backup_and_migrate.sh", "dump"]
+    container_name: llm-gateway-pg-migrate-18-to-19
+    command: ["/bin/sh", "/scripts/pg_backup_and_migrate.sh", "migrate-18-to-19"]
     environment:
-      SRC_HOST: postgres
+      SRC_HOST: postgres-18
       SRC_PORT: "5432"
+      DST_HOST: postgres
+      DST_PORT: "5432"
       POSTGRES_USER: gateway
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
       POSTGRES_DB: gateway_db
       BACKUP_DIR: /backups
-      FORCE_PG_DUMP: ${FORCE_PG_DUMP:-false}
+      FORCE_PG_MIGRATE: ${FORCE_PG_MIGRATE:-false}
     volumes:
     - ${PG_BACKUP_DIR:-pg_backups}:/backups
     - ./scripts/pg_backup_and_migrate.sh:/scripts/pg_backup_and_migrate.sh:ro
     depends_on:
+      postgres-18:
+        condition: service_healthy
       postgres:
         condition: service_healthy
     restart: "no"
@@ -316,7 +350,7 @@ services:
   # (docs/SCALING.md "Read replica").
   # ==========================================================================
   postgres-replica:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: llm-gateway-postgres-replica
     profiles: ["replica"]
     entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
@@ -325,7 +359,7 @@ services:
       PRIMARY_PORT: "5432"
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
     volumes:
-    - postgres18_replica_data:/var/lib/postgresql
+    - postgres19_replica_data:/var/lib/postgresql
     - ./deploy/postgres/replica-entrypoint.sh:/replica-entrypoint.sh:ro
     depends_on:
       postgres:
@@ -486,6 +520,8 @@ services:
 volumes:
   postgres18_data:
   postgres18_replica_data:
+  postgres19_data:
+  postgres19_replica_data:
   pg_backups:
   context_redis_data:
 networks:

@@ -1,5 +1,21 @@
 # Upgrade Guide
 
+## Upgrading to `v3.0.0-alpha.2` (Push 2): PostgreSQL 18 → 19 Side-by-Side Cutover
+
+Switches the primary database to **`postgres:19-alpine`** (`postgres19_data`) while keeping **`postgres-18`** (`postgres18_data`) running side-by-side for one-shot migration and instant rollback.
+
+**Recommended cutover command** (stops the old `llm-gateway-postgres` container first so `postgres18_data` is never dual-mounted, and prevents writes during migration):
+
+```bash
+git pull
+docker compose -f docker-compose.prod.yml stop gateway-1 gateway-2 postgres
+docker compose -f docker-compose.prod.yml --profile gpu --profile redis --profile context-redis --profile rust-proxy up -d --build
+```
+
+- **Run-once migration (`pg-migrate-18-to-19`)**: checks `/backups/.pg18_to_19_migrated` and refuses to overwrite if PG19 already has core tables; takes a fresh dump from `postgres-18` (falling back to Push 1's dump), restores in one transaction, verifies exact per-table row counts, and runs `ANALYZE`.
+- **Instant rollback**: stop `gateway-1`/`gateway-2`, point `DATABASE_URL` in `.env` at `postgres-18:5432` (`postgres18_data` is untouched), and restart the gateways.
+- **Note on Alembic**: `001`–`035` remain intact in `alpha.2` until production `alembic_version` is confirmed at `035_throttle_policy` (recorded in `/backups/pg18_manifest.json`).
+
 ## Upgrading to `v3.0.0-alpha` (Push 1): PG18 → PG19 Pre-Migration Backup & Rust Default
 
 No breaking schema change in Push 1. `postgres` remains on `postgres:18-alpine` (`postgres18_data`).

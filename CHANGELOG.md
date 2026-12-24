@@ -1,3 +1,19 @@
+## [3.0.0-alpha.2] - 2026-12-24
+
+Release Notes: **`v3.0.0-alpha.2` (Push 2 — Pre-Release)** switches the primary database to **PostgreSQL 19 (`postgres:19-alpine`, `postgres19_data`)**, runs **`postgres-18` (`postgres18_data`) side-by-side** for instant rollback, and gates `migrate` / `gateway-1` / `gateway-2` on the double-guarded run-once **`pg-migrate-18-to-19`** container. Alembic `001`–`035` are kept intact until production `alembic_version` is confirmed at `035_throttle_policy` before squashing for GA.
+
+### 🔄 Changed
+
+- **PostgreSQL 18 → 19 cutover (`docker-compose.prod.yml`)**:
+  - Kept `postgres-18` (`postgres:18-alpine`, `postgres18_data`) side-by-side.
+  - Switched `postgres` to `postgres:19-alpine` (`postgres19_data`) and `postgres-replica` to `postgres:19-alpine` (`postgres19_replica_data`).
+  - Replaced `pg-prebackup` with one-shot `pg-migrate-18-to-19` (`scripts/pg_backup_and_migrate.sh migrate-18-to-19`), gated on both `postgres-18` and `postgres` healthy.
+  - Gated `migrate`, `gateway-1`, and `gateway-2` on `pg-migrate-18-to-19: service_completed_successfully`.
+- **Dev, test & deploy Compose stacks**: updated `docker-compose.yml`, `docker-compose.fresh-test.yml`, `deploy/docker-compose.yml`, and `deploy/postgres/replica-entrypoint.sh` (`PGDATA=/var/lib/postgresql/19/docker`) to `postgres:19-alpine`.
+- **Docs**: added Push 2 cutover and rollback instructions to `UPGRADE.md`.
+
+> **Cutover command:** `docker compose -f docker-compose.prod.yml stop gateway-1 gateway-2 postgres && docker compose -f docker-compose.prod.yml --profile gpu --profile redis --profile context-redis --profile rust-proxy up -d --build`
+
 ## [3.0.0-alpha.1] - 2026-12-24
 
 Release Notes: **`v3.0.0-alpha.1` (Push 1 — Pre-Release)** makes **Rust (`granian` + `llm_gateway_core`) the default runtime** (keeping `uvicorn` and pure-Python fallback optional), eliminates the last sync SQL queries on warm chat (`SPEND_ASYNC_FLUSH`), scaffolds **Phase 3 (`rust/llm_gateway_proxy/` + Redis snapshot sync + `--profile rust-proxy`)**, adds **one-shot PG18 pre-migration backup (`pg-prebackup`, `scripts/pg_backup_and_migrate.sh`)** ahead of Push 2's PG19 cutover, adds **3-state provider verification / `CustomProviderTransport` / MCP POST SSE (9/9 conformance) / K8s vLLM KV-events / global session revocation**, publishes **idle-host `c=1..500` benchmarks**, and adds **draft dual-licensing docs (`NOTICE`, `COMMERCIAL_LICENSE.md`, `CLA.md`, `THIRD_PARTY_NOTICES.md`)**. PostgreSQL stays on `postgres:18-alpine` in Push 1.

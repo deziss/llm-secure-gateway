@@ -57,14 +57,14 @@ services:
     restart: unless-stopped
 
   postgres-test:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: llm-gw-test-postgres
     environment:
       POSTGRES_USER: gateway_test
       POSTGRES_PASSWORD: testpass
       POSTGRES_DB: gateway_test_db
     volumes:
-    - postgres18_test_data:/var/lib/postgresql
+    - postgres19_test_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway_test -d gateway_test_db"]
       interval: 3s
@@ -73,7 +73,7 @@ services:
     restart: unless-stopped
 
 volumes:
-  postgres18_test_data:
+  postgres19_test_data:
 networks:
   default:
     name: llm_secure_gateway_fresh_test_default_net
