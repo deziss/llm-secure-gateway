@@ -192,15 +192,23 @@ async def anthropic_messages_endpoint(
     provider = prov_hint or query_prov
     model = clean_model
 
-    # Complexity auto-routing (Bifrost parity)
+    # Complexity / intelligent optimizer auto-routing
     if model and model.lower() in ("auto", "smart-route", "auto-router"):
-        from ..routing.complexity import classify_complexity, resolve_complexity_model
-        tier = classify_complexity(body.get("messages", []) if isinstance(body, dict) else None)
-        resolved_model = resolve_complexity_model(tier)
-        logger.info("Complexity router assigned model '%s' -> '%s' (Tier: %s)", model, resolved_model, tier.value)
-        model = resolved_model
-        if isinstance(body, dict):
-            body["model"] = resolved_model
+        from ..routing.model_optimizer import resolve_auto_model
+        early_owner, _ = get_owner_id_from_request(request)
+        early_kh = getattr(getattr(request.state, "user", None), "key_hash", None)
+        model, opt_backend = await resolve_auto_model(
+            request=request,
+            session=session,
+            config_service=config_service,
+            model=model,
+            body=body if isinstance(body, dict) else None,
+            owner_id=early_owner,
+            api_key_hash=early_kh if isinstance(early_kh, str) else None,
+            provider=provider,
+        )
+        if opt_backend and not provider:
+            provider = opt_backend
 
     from ..tracking import record_model
     record_model(request.client.host if request.client else "unknown", model)
@@ -846,20 +854,23 @@ async def _proxy_request_core(
         except Exception as e:
             logger.debug("Alias resolution error: %s", e)
 
-    # 0a. Complexity auto-routing (Bifrost parity)
+    # 0a. Complexity / intelligent optimizer auto-routing
     if model and model.lower() in ("auto", "smart-route", "auto-router"):
-        from ..routing.complexity import classify_complexity, resolve_complexity_model
-        msgs_payload = None
-        if isinstance(body, dict):
-            msgs_payload = body.get("messages")
-            if not msgs_payload and body.get("prompt"):
-                msgs_payload = [{"role": "user", "content": body.get("prompt")}]
-        tier = classify_complexity(msgs_payload)
-        resolved_model = resolve_complexity_model(tier)
-        logger.info("Complexity router assigned model '%s' -> '%s' (Tier: %s)", model, resolved_model, tier.value)
-        model = resolved_model
-        if isinstance(body, dict):
-            body["model"] = resolved_model
+        from ..routing.model_optimizer import resolve_auto_model
+        early_owner, _ = get_owner_id_from_request(request)
+        early_kh = getattr(getattr(request.state, "user", None), "key_hash", None)
+        model, opt_backend = await resolve_auto_model(
+            request=request,
+            session=session,
+            config_service=config_service,
+            model=model,
+            body=body if isinstance(body, dict) else None,
+            owner_id=early_owner,
+            api_key_hash=early_kh if isinstance(early_kh, str) else None,
+            provider=provider,
+        )
+        if opt_backend and not provider:
+            provider = opt_backend
 
     # Provider resolution & prefix stripping (e.g. 'vllm-node1/llama-3.1-8b' or ?provider=vllm-node1)
     query_prov = request.query_params.get("provider")

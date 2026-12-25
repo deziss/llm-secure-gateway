@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { type Column, DataTable } from "@/components/ui/data-table";
 import { Checkbox, Select } from "@/components/ui/field";
-import { EmptyState, Stat } from "@/components/ui/page";
+import { Badge, EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Segmented } from "@/components/ui/segmented";
+import { Skeleton } from "@/components/ui/skeleton";
 import { type Health, StatusBadge } from "@/components/ui/status";
 import { fmtMs, parseUtc } from "@/lib/format";
 import {
@@ -12,10 +13,20 @@ import {
   agentInsightsQuery,
   agentRunQuery,
   agentRunsQuery,
+  agentRunTimelineQuery,
   agentSummaryQuery,
 } from "./api";
 import { fmtFixed } from "./fmt";
-import type { AgentAnomaly, AgentInsights, AgentRun, AgentStep, SpendRow } from "./types";
+import type {
+  AgentAnomaly,
+  AgentInsights,
+  AgentRun,
+  AgentRunTimeline,
+  AgentStep,
+  SpendRow,
+  TimelineEvent,
+  TimelineStep,
+} from "./types";
 
 const ANOMALY: Record<string, string> = {
   loop: "loop",
@@ -336,7 +347,13 @@ export function AgentsTab() {
         />
       </Panel>
 
-      {picked && <RunDetail runId={picked} onClose={() => setPicked(null)} />}
+      {picked && (
+        <RunDetail
+          runId={picked}
+          onClose={() => setPicked(null)}
+          onSelectRun={(id) => setPicked(id)}
+        />
+      )}
 
       <div className="grid gap-4 xl:grid-cols-2">
         <Panel>
@@ -626,8 +643,342 @@ function SpendTable({ rows }: { rows: SpendRow[] }) {
   );
 }
 
-function RunDetail({ runId, onClose }: { runId: string; onClose: () => void }) {
+interface KindBarStyle {
+  bar: string;
+  badge: string;
+  label: string;
+}
+
+const ERROR_KIND_STYLE: KindBarStyle = {
+  bar: "bg-down",
+  badge: "bg-down-soft text-down",
+  label: "Error",
+};
+
+const KIND_BAR: Record<string, KindBarStyle> = {
+  llm: { bar: "bg-chart-1", badge: "bg-accent-soft text-accent-fg", label: "LLM" },
+  mcp: { bar: "bg-info", badge: "bg-inset text-info", label: "MCP" },
+  tool: { bar: "bg-chart-3", badge: "bg-ok-soft text-ok", label: "Tool" },
+  db: { bar: "bg-chart-4", badge: "bg-inset text-ink", label: "DB" },
+  compact: { bar: "bg-warn", badge: "bg-warn-soft text-warn", label: "Compact" },
+  handoff: { bar: "bg-accent", badge: "bg-accent-soft text-accent-fg", label: "Handoff" },
+  error: ERROR_KIND_STYLE,
+  cache: { bar: "bg-chart-5", badge: "bg-inset text-ink-muted", label: "Cache" },
+};
+
+const EVENT_STYLE: Record<string, { label: string; cls: string }> = {
+  handoff: {
+    label: "Handoff",
+    cls: "border-accent/40 bg-accent-soft text-accent-fg",
+  },
+  model_switch: {
+    label: "Model switch",
+    cls: "border-info/40 bg-inset text-info",
+  },
+  compaction: {
+    label: "Compaction",
+    cls: "border-warn/40 bg-warn-soft text-warn",
+  },
+  error: {
+    label: "Error",
+    cls: "border-down/40 bg-down-soft text-down",
+  },
+};
+
+function kindStyle(kind: string, isError: boolean): KindBarStyle {
+  if (isError) return ERROR_KIND_STYLE;
+  return (
+    KIND_BAR[kind] ?? {
+      bar: "bg-chart-5",
+      badge: "bg-inset text-ink-muted",
+      label: kind.toUpperCase(),
+    }
+  );
+}
+
+function eventKey(ev: TimelineEvent, index: number): string {
+  return `${ev.type}-${ev.seq ?? "run"}-${ev.offset_ms}-${index}`;
+}
+
+function ExecutionWaterfall({
+  data,
+  onSelectRun,
+}: {
+  data: AgentRunTimeline;
+  onSelectRun: (runId: string) => void;
+}) {
+  const { summary, timeline, events, children } = data;
+  const splitTotal =
+    summary.llm_ms + summary.mcp_ms + summary.tool_ms + summary.db_ms + summary.other_ms;
+  const spanMs = useMemo(
+    () => Math.max(summary.total_duration_ms, ...timeline.map((s) => s.offset_ms + s.dur_ms), 1),
+    [summary.total_duration_ms, timeline],
+  );
+
+  const splitSegments = [
+    { key: "llm", label: "LLM", ms: summary.llm_ms, calls: summary.llm_calls, cls: "bg-chart-1" },
+    { key: "mcp", label: "MCP", ms: summary.mcp_ms, calls: summary.mcp_calls, cls: "bg-info" },
+    {
+      key: "tool",
+      label: "Tool",
+      ms: summary.tool_ms,
+      calls: summary.tool_calls,
+      cls: "bg-chart-3",
+    },
+    { key: "db", label: "DB", ms: summary.db_ms, calls: null, cls: "bg-chart-4" },
+    { key: "other", label: "Other", ms: summary.other_ms, calls: null, cls: "bg-chart-5" },
+  ];
+
+  return (
+    <div className="space-y-4 border-b border-hairline px-4 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold text-ink">Execution Waterfall &amp; Timeline</h3>
+          <p className="text-caption text-ink-muted">
+            Step timing offsets, modality split, model switches, and sub-agent handoffs.
+          </p>
+        </div>
+        {summary.models_used.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {summary.models_used.map((m) => (
+              <Badge key={m} tone="neutral" className="readout">
+                {m}
+              </Badge>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Summary bar */}
+      <div className="space-y-2.5 rounded-control border border-hairline bg-inset/60 p-3">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div>
+            <div className="text-micro uppercase tracking-wider text-ink-faint">Total duration</div>
+            <div className="readout text-sm font-semibold text-ink">
+              {fmtMs(summary.total_duration_ms)}
+            </div>
+          </div>
+          <div>
+            <div className="text-micro uppercase tracking-wider text-ink-faint">Steps</div>
+            <div className="readout text-sm font-semibold text-ink">{int(summary.total_steps)}</div>
+          </div>
+          <div>
+            <div className="text-micro uppercase tracking-wider text-ink-faint">Model switches</div>
+            <div className="readout text-sm font-semibold text-ink">
+              {int(summary.model_switches)}
+            </div>
+          </div>
+          <div>
+            <div className="text-micro uppercase tracking-wider text-ink-faint">
+              Tokens in / out
+            </div>
+            <div className="readout text-sm font-semibold text-ink">
+              {int(summary.tokens_in)} / {int(summary.tokens_out)}
+            </div>
+          </div>
+          <div>
+            <div className="text-micro uppercase tracking-wider text-ink-faint">Cost</div>
+            <div className="readout text-sm font-semibold text-ok">{usd(summary.cost_usd)}</div>
+          </div>
+          <div>
+            <div className="text-micro uppercase tracking-wider text-ink-faint">Errors</div>
+            <div
+              className={`readout text-sm font-semibold ${
+                summary.errors > 0 ? "text-down" : "text-ink"
+              }`}
+            >
+              {int(summary.errors)}
+            </div>
+          </div>
+        </div>
+
+        {/* Modality split bar */}
+        <div className="space-y-1.5">
+          <div className="flex h-2 w-full overflow-hidden rounded-full bg-cell">
+            {splitTotal > 0 &&
+              splitSegments.map((seg) =>
+                seg.ms > 0 ? (
+                  <div
+                    key={seg.key}
+                    className={seg.cls}
+                    style={{ width: `${(seg.ms / splitTotal) * 100}%` }}
+                    title={`${seg.label}: ${fmtMs(seg.ms)}`}
+                  />
+                ) : null,
+              )}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-ink-muted">
+            {splitSegments
+              .filter((seg) => seg.key !== "other" || seg.ms > 0)
+              .map((seg) => (
+                <span key={seg.key} className="inline-flex items-center gap-1.5">
+                  <span className={`inline-block size-2 rounded-full ${seg.cls}`} aria-hidden />
+                  <span>{seg.label}</span>
+                  <span className="readout font-medium text-ink">{fmtMs(seg.ms)}</span>
+                  {seg.calls != null && seg.calls > 0 && (
+                    <span className="readout text-ink-faint">({seg.calls})</span>
+                  )}
+                </span>
+              ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Milestone event chips */}
+      {events.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 text-caption font-medium text-ink-muted">Milestones:</span>
+          {events.map((ev, idx) => {
+            const st = EVENT_STYLE[ev.type] ?? {
+              label: ev.type,
+              cls: "border-hairline bg-inset text-ink-muted",
+            };
+            return (
+              <span
+                key={eventKey(ev, idx)}
+                title={ev.error ?? ev.detail ?? undefined}
+                className={`inline-flex max-w-full items-center gap-1.5 rounded-control border px-2 py-0.5 text-caption ${st.cls}`}
+              >
+                <span className="font-semibold">{st.label}</span>
+                <span className="readout text-micro opacity-80">+{fmtMs(ev.offset_ms)}</span>
+                {ev.detail && <span className="readout truncate max-w-60">{ev.detail}</span>}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Gantt waterfall */}
+      {timeline.length > 0 ? (
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-3 text-micro text-ink-faint">
+            <div className="w-56 shrink-0 sm:w-64">Step / Target</div>
+            <div className="flex flex-1 items-center justify-between">
+              <span className="readout">0 ms</span>
+              <span className="readout hidden sm:inline">{fmtMs(spanMs / 2)}</span>
+              <span className="readout">{fmtMs(spanMs)}</span>
+            </div>
+            <div className="w-24 shrink-0 text-right">Duration</div>
+          </div>
+
+          <div className="divide-y divide-hairline rounded-control border border-hairline bg-base/40">
+            {timeline.map((step: TimelineStep) => {
+              const isErr = step.status === "error" || step.kind === "error";
+              const st = kindStyle(step.kind, isErr);
+              const leftPct = Math.min(98.5, Math.max(0, (step.offset_ms / spanMs) * 100));
+              const rawWidthPct = (step.dur_ms / spanMs) * 100;
+              const widthPct = Math.min(100 - leftPct, Math.max(1.5, rawWidthPct));
+              const target =
+                step.kind === "tool" || step.kind === "mcp"
+                  ? (step.tool ?? step.model)
+                  : (step.model ?? step.tool ?? "—");
+
+              return (
+                <div key={`${step.seq}-${step.ts ?? ""}`} className="px-2.5 py-2">
+                  <div className="flex items-center gap-3">
+                    <div className="flex w-56 shrink-0 items-center gap-1.5 overflow-hidden sm:w-64">
+                      <span className="readout w-6 shrink-0 text-caption text-ink-faint">
+                        #{step.seq}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded-control px-1.5 py-0.5 text-micro font-semibold ${st.badge}`}
+                      >
+                        {st.label}
+                      </span>
+                      <span className="readout truncate text-caption text-ink" title={target}>
+                        {target}
+                      </span>
+                    </div>
+
+                    <div className="relative h-5 flex-1 overflow-hidden rounded-control bg-inset">
+                      <div
+                        className={`absolute top-1 bottom-1 rounded-[2px] ${st.bar}`}
+                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        title={`#${step.seq} ${step.kind} · offset +${fmtMs(step.offset_ms)} · dur ${fmtMs(step.dur_ms)} (${step.pct_of_total}%)`}
+                      />
+                    </div>
+
+                    <div className="w-24 shrink-0 text-right">
+                      <span className="readout text-caption font-medium text-ink">
+                        {fmtMs(step.dur_ms)}
+                      </span>
+                      <span className="readout ml-1 text-micro text-ink-faint">
+                        {step.pct_of_total.toFixed(0)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {(step.model_switched_from || step.error) && (
+                    <div className="mt-1 flex flex-wrap items-center gap-2 pl-7">
+                      {step.model_switched_from && (
+                        <Badge tone="accent" className="readout">
+                          {step.model_switched_from} → {step.model}
+                        </Badge>
+                      )}
+                      {step.error && (
+                        <span
+                          className="readout truncate text-caption text-down"
+                          title={step.error}
+                        >
+                          {step.error}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <p className="text-caption text-ink-muted">No timeline spans recorded for this run.</p>
+      )}
+
+      {/* Child sub-agent runs */}
+      {children.length > 0 && (
+        <div className="space-y-2">
+          <h4 className="text-caption font-semibold text-ink">
+            Child sub-agent runs ({children.length})
+          </h4>
+          <div className="flex flex-wrap gap-2">
+            {children.map((child) => {
+              const st = runStatus(child.status);
+              return (
+                <button
+                  key={child.run_id}
+                  type="button"
+                  onClick={() => onSelectRun(child.run_id)}
+                  className="flex flex-wrap items-center gap-2 rounded-control border border-hairline bg-inset px-2.5 py-1.5 text-left text-caption transition-colors hover:border-accent hover:bg-raised"
+                >
+                  <span className="font-semibold text-ink">{child.agent}</span>
+                  <span className="readout text-ink-muted">{child.run_id}</span>
+                  <StatusBadge health={st.health} label={st.label} />
+                  <span className="readout text-ink-muted">{fmtMs(child.duration_ms)}</span>
+                  <span className="readout text-ok">{usd(child.cost_usd)}</span>
+                  {child.errors > 0 && (
+                    <span className="readout font-semibold text-down">{child.errors} err</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RunDetail({
+  runId,
+  onClose,
+  onSelectRun,
+}: {
+  runId: string;
+  onClose: () => void;
+  onSelectRun: (runId: string) => void;
+}) {
   const detail = useQuery(agentRunQuery(runId));
+  const timeline = useQuery(agentRunTimelineQuery(runId));
   const compare = useQuery(agentCompareQuery(runId));
   const [stepKind, setStepKind] = useState("all");
   const [errorsOnly, setErrorsOnly] = useState(false);
@@ -753,6 +1104,18 @@ function RunDetail({ runId, onClose }: { runId: string; onClose: () => void }) {
           <CompareLine cmp={cmp} />
         </div>
       )}
+      {timeline.isLoading ? (
+        <div className="space-y-2 border-b border-hairline p-4">
+          <Skeleton className="h-16" />
+          <Skeleton className="h-24" />
+        </div>
+      ) : timeline.isError ? (
+        <div className="border-b border-hairline px-4 py-2.5 text-caption text-ink-muted">
+          Couldn&apos;t load execution timeline.
+        </div>
+      ) : timeline.data ? (
+        <ExecutionWaterfall data={timeline.data} onSelectRun={onSelectRun} />
+      ) : null}
       <DataTable<AgentStep>
         caption={`Steps in run ${runId}`}
         compact

@@ -15,6 +15,7 @@ import { DeploymentsTab } from "@/features/observability/tab-deployments";
 import { GatewayTab } from "@/features/observability/tab-gateway";
 import { GpusTab, InfrastructureTab } from "@/features/observability/tab-hardware";
 import type { GpuHistoryHost } from "@/features/observability/types";
+import { FleetControlTab } from "@/features/observe/fleet-control/fleet-control-tab";
 import { LiveStatusBadge, useLiveTopic } from "@/features/observe/live/use-live-topic";
 import { obsMode, useUIContext } from "@/features/session/api";
 import { fmtNumber, parseUtc } from "@/lib/format";
@@ -22,6 +23,7 @@ import { fmtNumber, parseUtc } from "@/lib/format";
 const route = getRouteApi("/_admin/observe/infrastructure");
 
 const INFRA_TABS = [
+  { value: "fleet", label: "Control center" },
   { value: "gpus", label: "GPUs" },
   { value: "nodes", label: "Nodes" },
   { value: "deployments", label: "Deployments" },
@@ -166,7 +168,11 @@ export function InfrastructurePage() {
 
       <Tabs value={tab} onValueChange={setTab} tabs={infraTabs} label="Infrastructure sections" />
 
-      {tabLocked ? (
+      {tab === "fleet" ? (
+        <div role="tabpanel" aria-label={INFRA_TABS.find((t) => t.value === tab)?.label}>
+          <FleetControlTab />
+        </div>
+      ) : tabLocked ? (
         <div role="tabpanel" aria-label={INFRA_TABS.find((t) => t.value === tab)?.label}>
           <LockedInline title={tab === "nodes" ? "Node hosts" : "Deployments"}>
             {tab === "nodes"

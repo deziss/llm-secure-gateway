@@ -412,6 +412,40 @@ export interface DeployedServerPort {
   cross_check_status: "matched" | "proxy_fronted" | "unverified" | (string & {});
 }
 
+export interface PortAccessTrace {
+  trace_id: string;
+  timestamp: string;
+  ts?: number;
+  event_type: "direct_port_hit" | "active_socket" | "unattributed_gpu_load" | (string & {});
+  host: string;
+  host_url?: string | null;
+  port?: number | null;
+  server?: string | null;
+  models?: string[];
+  peer_ip?: string | null;
+  verdict: string;
+  explained: boolean;
+  severity?: string;
+  access_mode?: string;
+  gateway_routed?: boolean;
+  reasons?: string[];
+  hits_delta?: number;
+  total_hits?: number;
+  active_connections?: number;
+  recent_time_wait?: number;
+  socket_states?: string[];
+  worker_pids?: number[];
+  gpu_indices?: number[];
+  util_pct?: number | null;
+  power_w?: number | null;
+  gateway_inflight?: number | null;
+  gateway_tok_s?: number | null;
+  routed_requests?: number | null;
+  egress_ip?: string | null;
+  tokens?: string[];
+  detail?: string | null;
+}
+
 export interface PortReport {
   severity: string;
   explanation: string;
@@ -421,10 +455,12 @@ export interface PortReport {
     hits: number;
     hits_unexplained: number;
     routed_requests: number;
+    direct_traces?: number;
   };
   hosts: PortHost[];
   deployed_servers?: DeployedServerPort[];
   unattributed_gpu_load?: UnattributedGpuLoad[];
+  traces?: PortAccessTrace[];
 }
 
 /** A live model row, including the fields the page reads beyond the fleet type. */
@@ -546,6 +582,75 @@ export interface AgentStep {
 export interface AgentRunDetail {
   run: AgentRun;
   steps: AgentStep[];
+}
+
+export interface TimelineStep {
+  seq: number;
+  ts: string | null;
+  offset_ms: number;
+  dur_ms: number;
+  pct_of_total: number;
+  kind: string;
+  agent: string | null;
+  model: string;
+  server: string | null;
+  tool: string | null;
+  status: string;
+  ttft_ms: number | null;
+  tokens_in: number;
+  tokens_out: number;
+  error: string | null;
+  model_switched_from: string | null;
+}
+
+export interface TimelineEvent {
+  type: "model_switch" | "compaction" | "handoff" | "error" | (string & {});
+  ts: string | null;
+  seq?: number;
+  offset_ms: number;
+  agent?: string | null;
+  from_model?: string;
+  to_model?: string;
+  from_agent?: string;
+  to_agent?: string;
+  tool?: string | null;
+  dur_ms?: number;
+  status?: string;
+  kind?: string;
+  model?: string;
+  error?: string | null;
+  detail: string | null;
+}
+
+export interface TimelineSummary {
+  total_steps: number;
+  total_duration_ms: number;
+  llm_ms: number;
+  mcp_ms: number;
+  tool_ms: number;
+  db_ms: number;
+  other_ms: number;
+  llm_calls: number;
+  mcp_calls: number;
+  tool_calls: number;
+  model_switches: number;
+  errors: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  models_used: string[];
+}
+
+export interface TimelineChildRun extends AgentRun {
+  duration_ms: number;
+}
+
+export interface AgentRunTimeline {
+  run: AgentRun;
+  children: TimelineChildRun[];
+  timeline: TimelineStep[];
+  events: TimelineEvent[];
+  summary: TimelineSummary;
 }
 
 export interface AgentSummary {

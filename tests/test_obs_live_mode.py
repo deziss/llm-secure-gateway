@@ -85,6 +85,7 @@ ROUTE_CLASS: dict[tuple[str, str], str] = {
     ("POST", "/gpu-hosts/{name}/test"): LIVE,
     ("DELETE", "/gpu-hosts/{name}"): LIVE,
     ("PUT", "/servers/{name}/gpu"): LIVE,
+    ("GET", "/fleet-control"): LIVE,
     ("GET", "/port-access"): LIVE,
     ("POST", "/port-access/explain"): LIVE,
     ("GET", "/port-access/explain"): LIVE,
@@ -112,6 +113,7 @@ ROUTE_CLASS: dict[tuple[str, str], str] = {
     ("GET", "/agents/summary"): PRO,
     ("GET", "/agent-insights"): PRO,
     ("GET", "/agent-runs/{run_id}/compare"): PRO,
+    ("GET", "/agent-runs/{run_id}/timeline"): PRO,
     # Export integrations: their own capability on top of the observability one.
     ("PUT", "/integrations/{name}"): PRO_INTEGRATIONS,
     ("POST", "/integrations/{name}/enabled"): PRO_INTEGRATIONS,

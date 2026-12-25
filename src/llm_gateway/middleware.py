@@ -597,6 +597,10 @@ class SpendBasisMiddleware:
                         parts.append(f"headroom_usd={max(0.0, headroom):.6f}")
                     parts.append("basis=estimate+inflight" if buckets else "basis=none")
                     headers["X-Gateway-Spend-Basis"] = "; ".join(parts)
+                opt_hdr = scope.get("state", {}).get("optimizer_header")
+                if isinstance(opt_hdr, str) and opt_hdr:
+                    headers = MutableHeaders(scope=message)
+                    headers["X-Gateway-Optimizer"] = opt_hdr
             await send(message)
 
         await self.app(scope, receive, send_wrapper)

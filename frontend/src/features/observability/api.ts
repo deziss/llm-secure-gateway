@@ -6,6 +6,7 @@ import type {
   AgentInsights,
   AgentRun,
   AgentRunDetail,
+  AgentRunTimeline,
   AgentSummary,
   AlertRule,
   AlertSummary,
@@ -258,6 +259,15 @@ export const agentRunQuery = (id: string) =>
   queryOptions({
     queryKey: ["observability", "agents", "run", id],
     queryFn: () => api<AgentRunDetail>(`/admin/observability/agent-runs/${encodeURIComponent(id)}`),
+  });
+
+export const agentRunTimelineQuery = (runId: string) =>
+  queryOptions({
+    queryKey: ["observability", "agents", "timeline", runId],
+    queryFn: () =>
+      api<AgentRunTimeline>(
+        `/admin/observability/agent-runs/${encodeURIComponent(runId)}/timeline`,
+      ),
   });
 
 export const agentCompareQuery = (id: string) =>

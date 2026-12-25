@@ -29,7 +29,7 @@ import logging
 import os
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -38,6 +38,44 @@ logger = logging.getLogger("llm_gateway.agents")
 _MAX_QUEUE = 2000
 RUN_IDLE_COMPLETE_S = 300  # no steps for 5 min -> run considered completed
 MAX_HANDOFFS = 50
+MAX_CHILD_RUNS = 50
+
+VALID_SPAN_KINDS = frozenset({
+    "llm",
+    "mcp",
+    "tool",
+    "db",
+    "compact",
+    "handoff",
+    "error",
+    "cache",
+})
+_SPAN_KIND_ALIASES = {
+    "compaction": "compact",
+    "database": "db",
+    "sql": "db",
+    "redis": "db",
+    "tool_call": "tool",
+    "mcp_tool": "mcp",
+    "chat": "llm",
+    "completion": "llm",
+    "llm_call": "llm",
+    "err": "error",
+    "caching": "cache",
+}
+
+
+def normalize_span_kind(kind: Optional[str], *, default: str = "tool") -> str:
+    """Normalize any span kind to <= 8 chars matching AgentStep.kind."""
+    if not isinstance(kind, str):
+        return default
+    cleaned = kind.strip().lower()
+    if not cleaned:
+        return default
+    mapped = _SPAN_KIND_ALIASES.get(cleaned, cleaned)
+    if mapped in VALID_SPAN_KINDS:
+        return mapped
+    return mapped[:8]
 
 
 def _fallback_keys_enabled() -> bool:
@@ -169,6 +207,9 @@ class AgentRecorder:
                                              "ts": now.isoformat()})
                 agg.parent_agent = agg.parent_agent or run_ctx.get("parent_agent")
                 agg.agent = run_ctx["agent"]
+            agg.parent_agent = agg.parent_agent or run_ctx.get("parent_agent")
+            agg.session_key = agg.session_key or run_ctx.get("session_key")
+            agg.owner_id = agg.owner_id or owner_id
             agg.requests += 1
             agg.tokens_in += int(tokens_in or 0)
             agg.tokens_out += int(tokens_out or 0)
@@ -182,7 +223,8 @@ class AgentRecorder:
                 self._steps_dropped += 1
             self._steps.append({
                 "run_id": agg.run_id, "seq": seq, "ts": now,
-                "kind": run_ctx.get("kind", "llm"), "agent": agg.agent,
+                "kind": normalize_span_kind(run_ctx.get("kind"), default="llm"),
+                "agent": agg.agent,
                 "model": (model or "unknown")[:128], "server": (server or None),
                 "owner_id": owner_id, "status": "ok" if ok else ("cancelled" if cancelled else "error"),
                 "dur_ms": round(float(dur_ms or 0.0), 2),
@@ -242,6 +284,73 @@ class AgentRecorder:
             self._seq.clear()
             return runs, steps
 
+    def peek_run(self, run_id: str) -> Optional[dict]:
+        """Return buffered un-flushed run and step data for ``run_id``, or None."""
+        with self._lock:
+            agg = self._runs.get(run_id)
+            steps = [self._step_to_dict(s) for s in self._steps if s.get("run_id") == run_id]
+            if agg is None and not steps:
+                return None
+            run_dict = self._agg_to_dict(agg) if agg is not None else None
+        return {"run": run_dict, "steps": steps}
+
+    def peek_child_runs(
+        self,
+        *,
+        parent_agent: str,
+        session_key: str,
+        exclude_run_id: Optional[str] = None,
+    ) -> list[dict]:
+        """Return buffered child runs sharing ``session_key`` with ``parent_agent``."""
+        if not parent_agent or not session_key:
+            return []
+        with self._lock:
+            return [
+                self._agg_to_dict(agg)
+                for agg in self._runs.values()
+                if agg.session_key == session_key
+                and agg.parent_agent == parent_agent
+                and agg.run_id != exclude_run_id
+            ]
+
+    @staticmethod
+    def _agg_to_dict(agg: _RunAgg) -> dict:
+        return {
+            "run_id": agg.run_id,
+            "agent": agg.agent,
+            "parent_agent": agg.parent_agent,
+            "session_key": agg.session_key,
+            "owner_id": agg.owner_id,
+            "status": run_status(agg),
+            "requests": agg.requests,
+            "errors": agg.errors,
+            "tokens_in": agg.tokens_in,
+            "tokens_out": agg.tokens_out,
+            "cost_usd": float(agg.cost_usd),
+            "first_ts": agg.first_ts.isoformat() if agg.first_ts else None,
+            "last_ts": agg.last_ts.isoformat() if agg.last_ts else None,
+            "handoffs": list(agg.handoffs or []),
+        }
+
+    @staticmethod
+    def _step_to_dict(s: dict) -> dict:
+        ts = s.get("ts")
+        return {
+            "seq": int(s.get("seq") or 0),
+            "ts": ts.isoformat() if isinstance(ts, datetime) else ts,
+            "kind": normalize_span_kind(s.get("kind"), default="tool"),
+            "agent": s.get("agent") or "unknown",
+            "model": s.get("model") or "unknown",
+            "server": s.get("server"),
+            "status": s.get("status") or "ok",
+            "dur_ms": round(float(s.get("dur_ms") or 0.0), 2),
+            "ttft_ms": s.get("ttft_ms"),
+            "tokens_in": int(s.get("tokens_in") or 0),
+            "tokens_out": int(s.get("tokens_out") or 0),
+            "tool": s.get("tool"),
+            "error": s.get("error"),
+        }
+
 
 
 _recorder = AgentRecorder()
@@ -273,6 +382,71 @@ def record_mcp_step(*, run_ctx: dict, server: str, tool: str, ok: bool, dur_ms: 
                                   ttft_ms=None, tokens_in=0, tokens_out=0, cost_usd=0.0, error=error)
     except Exception:  # pragma: no cover - must never break the request path
         logger.debug("agents: record_mcp_step failed", exc_info=True)
+
+
+def record_client_step(
+    *,
+    run_id: str,
+    agent: str,
+    name: str,
+    kind: str = "tool",
+    duration_ms: float = 0.0,
+    status: str = "ok",
+    model: Optional[str] = None,
+    owner_id: Optional[str] = None,
+    parent_agent: Optional[str] = None,
+    session_id: Optional[str] = None,
+    error: Optional[str] = None,
+) -> dict:
+    """Record a client-reported step (SDK ``report_step`` / ``POST /v1/agents/steps``)."""
+    norm_kind = normalize_span_kind(kind, default="tool")
+    norm_status = status.strip().lower() if isinstance(status, str) else "ok"
+    if norm_status not in ("ok", "error", "cancelled"):
+        norm_status = "ok"
+    if norm_kind == "error" and norm_status == "ok":
+        norm_status = "error"
+
+    clean_run_id = _clean(run_id, 64) or "unknown"
+    clean_agent = _clean(agent, 64) or "unknown"
+    clean_parent = _clean(parent_agent, 64)
+    clean_session = _clean(session_id, 128)
+    clean_name = _clean(name, 128) or norm_kind
+    dur = max(0.0, float(duration_ms or 0.0))
+
+    ctx = {
+        "run_id": clean_run_id,
+        "agent": clean_agent,
+        "parent_agent": clean_parent,
+        "session_key": clean_session,
+        "kind": norm_kind,
+        "tool": clean_name,
+    }
+    ok = norm_status == "ok"
+    cancelled = norm_status == "cancelled"
+    eff_model = _clean(model, 128) or norm_kind
+    _recorder.record_llm_step(
+        run_ctx=ctx,
+        model=eff_model,
+        server=None,
+        owner_id=owner_id,
+        ok=ok,
+        cancelled=cancelled,
+        dur_ms=dur,
+        ttft_ms=None,
+        tokens_in=0,
+        tokens_out=0,
+        cost_usd=0.0,
+        error=error,
+    )
+    return {
+        "accepted": True,
+        "run_id": clean_run_id,
+        "agent": clean_agent,
+        "kind": norm_kind,
+        "tool": clean_name,
+        "status": norm_status,
+        "dur_ms": round(dur, 2),
+    }
 
 
 def run_status(agg: _RunAgg) -> str:
@@ -454,27 +628,434 @@ async def agent_run_queries(limit: int = 50, agent: Optional[str] = None,
     return [_run_dict(r) for r in rows]
 
 
-async def agent_run_detail(run_id: str) -> Optional[dict]:
+def _parse_ts(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
+    if isinstance(value, str) and value:
+        try:
+            dt = datetime.fromisoformat(value)
+            return dt.replace(tzinfo=None) if dt.tzinfo else dt
+        except ValueError:
+            return None
+    return None
+
+
+def _step_fingerprint(step: dict) -> tuple:
+    return (
+        step.get("ts"),
+        step.get("kind"),
+        step.get("agent"),
+        step.get("model"),
+        step.get("server"),
+        step.get("tool"),
+        step.get("status"),
+        round(float(step.get("dur_ms") or 0.0), 2),
+        int(step.get("tokens_in") or 0),
+        int(step.get("tokens_out") or 0),
+        step.get("error"),
+    )
+
+
+def _merge_run_dicts(db_run: Optional[dict], buf_run: Optional[dict]) -> Optional[dict]:
+    if db_run is None:
+        return dict(buf_run) if buf_run is not None else None
+    if buf_run is None:
+        return dict(db_run)
+
+    requests = int(db_run.get("requests") or 0) + int(buf_run.get("requests") or 0)
+    errors = int(db_run.get("errors") or 0) + int(buf_run.get("errors") or 0)
+    tokens_in = int(db_run.get("tokens_in") or 0) + int(buf_run.get("tokens_in") or 0)
+    tokens_out = int(db_run.get("tokens_out") or 0) + int(buf_run.get("tokens_out") or 0)
+    cost_usd = float(db_run.get("cost_usd") or 0.0) + float(buf_run.get("cost_usd") or 0.0)
+
+    db_first = _parse_ts(db_run.get("first_ts"))
+    buf_first = _parse_ts(buf_run.get("first_ts"))
+    first_dt = min([d for d in (db_first, buf_first) if d is not None], default=None)
+
+    db_last = _parse_ts(db_run.get("last_ts"))
+    buf_last = _parse_ts(buf_run.get("last_ts"))
+    last_dt = max([d for d in (db_last, buf_last) if d is not None], default=None)
+
+    handoffs = []
+    seen_handoffs = set()
+    for h in list(db_run.get("handoffs") or []) + list(buf_run.get("handoffs") or []):
+        key = (h.get("from"), h.get("to"), h.get("ts"))
+        if key not in seen_handoffs:
+            seen_handoffs.add(key)
+            handoffs.append(h)
+
+    buf_agent = buf_run.get("agent")
+    agent = buf_agent if (buf_agent and buf_agent != "unknown") else (db_run.get("agent") or "unknown")
+    if errors and errors >= max(1, requests // 2):
+        status = "failed"
+    else:
+        status = _effective_status("active", last_dt)
+
+    return {
+        "run_id": db_run["run_id"],
+        "agent": agent,
+        "parent_agent": db_run.get("parent_agent") or buf_run.get("parent_agent"),
+        "session_key": db_run.get("session_key") or buf_run.get("session_key"),
+        "owner_id": db_run.get("owner_id") or buf_run.get("owner_id"),
+        "status": status,
+        "requests": requests,
+        "errors": errors,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "cost_usd": cost_usd,
+        "first_ts": first_dt.isoformat() if first_dt else None,
+        "last_ts": last_dt.isoformat() if last_dt else None,
+        "handoffs": handoffs[:MAX_HANDOFFS],
+    }
+
+
+def _merge_steps(db_steps: list[dict], buf_steps: list[dict]) -> list[dict]:
+    """Combine DB and buffered steps, dropping duplicates and ordering chronologically."""
+    db_counts = Counter(_step_fingerprint(s) for s in db_steps)
+    combined = [dict(s) for s in db_steps]
+    for bs in buf_steps:
+        fp = _step_fingerprint(bs)
+        if db_counts[fp] > 0:
+            db_counts[fp] -= 1
+            continue
+        combined.append(dict(bs))
+
+    combined.sort(key=lambda s: (_parse_ts(s.get("ts")) or datetime.min, int(s.get("seq") or 0)))
+
+    seen_seqs: set[int] = set()
+    max_seq = 0
+    for s in combined:
+        seq = int(s.get("seq") or 0)
+        if seq <= 0 or seq in seen_seqs:
+            seq = max_seq + 1
+        s["seq"] = seq
+        seen_seqs.add(seq)
+        if seq > max_seq:
+            max_seq = seq
+    return combined
+
+
+def _db_step_to_dict(s) -> dict:
+    return {
+        "seq": int(s.seq),
+        "ts": s.ts.isoformat() if s.ts else None,
+        "kind": normalize_span_kind(s.kind, default="tool"),
+        "agent": s.agent,
+        "model": s.model,
+        "server": s.server,
+        "status": s.status,
+        "dur_ms": round(float(s.dur_ms or 0.0), 2),
+        "ttft_ms": s.ttft_ms,
+        "tokens_in": int(s.tokens_in or 0),
+        "tokens_out": int(s.tokens_out or 0),
+        "tool": s.tool,
+        "error": s.error,
+    }
+
+
+async def _load_run_and_steps(run_id: str) -> Optional[tuple[dict, list[dict], list[dict]]]:
+    """Load run, merged steps, and child runs from DB + live ``_recorder`` buffer."""
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import col, select
 
     from ..database import get_session_context
     from ..models import AgentRun, AgentStep
 
-    async with get_session_context() as session:
-        run = await session.get(AgentRun, run_id)
-        if run is None:
-            return None
-        steps = (await session.execute(
-            select(AgentStep).where(AgentStep.run_id == run_id)
-            .order_by(col(AgentStep.ts), col(AgentStep.seq))
-        )).scalars().all()
-    return {"run": _run_dict(run),
-            "steps": [{
-                "seq": s.seq, "ts": s.ts.isoformat() if s.ts else None, "kind": s.kind,
-                "agent": s.agent, "model": s.model, "server": s.server, "status": s.status,
-                "dur_ms": s.dur_ms, "ttft_ms": s.ttft_ms, "tokens_in": s.tokens_in,
-                "tokens_out": s.tokens_out, "tool": s.tool, "error": s.error,
-            } for s in steps]}
+    db_run_dict: Optional[dict] = None
+    db_step_dicts: list[dict] = []
+    db_children_map: dict[str, dict] = {}
+
+    buf = _recorder.peek_run(run_id)
+    try:
+        async with get_session_context() as session:
+            run = await session.get(AgentRun, run_id)
+            if run is not None:
+                db_run_dict = _run_dict(run)
+            steps = (await session.execute(
+                select(AgentStep).where(AgentStep.run_id == run_id)
+                .order_by(col(AgentStep.ts), col(AgentStep.seq))
+            )).scalars().all()
+            db_step_dicts = [_db_step_to_dict(s) for s in steps]
+
+            merged_preview = _merge_run_dicts(db_run_dict, buf["run"] if buf else None)
+            sess_key = merged_preview.get("session_key") if merged_preview else None
+            ag_name = merged_preview.get("agent") if merged_preview else None
+            if sess_key and ag_name:
+                child_rows = (await session.execute(
+                    select(AgentRun).where(
+                        AgentRun.session_key == sess_key,
+                        AgentRun.parent_agent == ag_name,
+                        AgentRun.run_id != run_id,
+                    ).order_by(col(AgentRun.first_ts).asc()).limit(MAX_CHILD_RUNS)
+                )).scalars().all()
+                for cr in child_rows:
+                    db_children_map[cr.run_id] = _run_dict(cr)
+    except OperationalError:
+        # In-memory / unmigrated test contexts may query buffered runs without tables.
+        if buf is None:
+            raise
+
+    buf_run_dict = buf["run"] if buf else None
+    buf_step_dicts = buf["steps"] if buf else []
+    merged_run = _merge_run_dicts(db_run_dict, buf_run_dict)
+    merged_steps = _merge_steps(db_step_dicts, buf_step_dicts)
+
+    if merged_run is None and not merged_steps:
+        return None
+    if merged_run is None:
+        first_ts = merged_steps[0].get("ts")
+        last_ts = merged_steps[-1].get("ts")
+        merged_run = {
+            "run_id": run_id,
+            "agent": merged_steps[-1].get("agent") or "unknown",
+            "parent_agent": None,
+            "session_key": None,
+            "owner_id": None,
+            "status": "active",
+            "requests": len(merged_steps),
+            "errors": sum(1 for s in merged_steps if s.get("status") == "error"),
+            "tokens_in": sum(int(s.get("tokens_in") or 0) for s in merged_steps),
+            "tokens_out": sum(int(s.get("tokens_out") or 0) for s in merged_steps),
+            "cost_usd": 0.0,
+            "first_ts": first_ts,
+            "last_ts": last_ts,
+            "handoffs": [],
+        }
+
+    # Merge buffered child runs matching session_key + parent_agent == run.agent.
+    sess_key = merged_run.get("session_key")
+    ag_name = merged_run.get("agent")
+    if sess_key and ag_name:
+        for bchild in _recorder.peek_child_runs(
+            parent_agent=ag_name, session_key=sess_key, exclude_run_id=run_id
+        ):
+            cid = bchild["run_id"]
+            db_children_map[cid] = _merge_run_dicts(db_children_map.get(cid), bchild)
+
+    children = sorted(
+        db_children_map.values(),
+        key=lambda c: _parse_ts(c.get("first_ts")) or datetime.min,
+    )[:MAX_CHILD_RUNS]
+
+    return merged_run, merged_steps, children
+
+
+async def agent_run_detail(run_id: str) -> Optional[dict]:
+    loaded = await _load_run_and_steps(run_id)
+    if loaded is None:
+        return None
+    run_dict, steps, _children = loaded
+    return {"run": run_dict, "steps": steps}
+
+
+async def agent_run_timeline(run_id: str) -> Optional[dict]:
+    """Build execution waterfall, milestone events, child runs, and summary."""
+    loaded = await _load_run_and_steps(run_id)
+    if loaded is None:
+        return None
+    run_dict, steps, children = loaded
+
+    run_first = _parse_ts(run_dict.get("first_ts"))
+    run_last = _parse_ts(run_dict.get("last_ts"))
+    step_dts = [_parse_ts(s.get("ts")) for s in steps if _parse_ts(s.get("ts")) is not None]
+
+    if step_dts and run_first is not None:
+        base_ts: Optional[datetime] = min(run_first, step_dts[0])
+    elif step_dts:
+        base_ts = step_dts[0]
+    else:
+        base_ts = run_first
+
+    sum_step_dur = sum(max(0.0, float(s.get("dur_ms") or 0.0)) for s in steps)
+    wall_ms = (
+        max(0.0, (run_last - base_ts).total_seconds() * 1000.0)
+        if (run_last is not None and base_ts is not None)
+        else 0.0
+    )
+    total_duration_ms = round(sum_step_dur, 2) if sum_step_dur > 0 else round(wall_ms, 2)
+
+    timeline: list[dict] = []
+    events: list[dict] = []
+    models_used: list[str] = []
+    seen_models: set[str] = set()
+
+    llm_ms = mcp_ms = tool_ms = db_ms = other_ms = 0.0
+    llm_calls = mcp_calls = tool_calls = 0
+    model_switches = 0
+    step_errors = 0
+    step_tokens_in = 0
+    step_tokens_out = 0
+    last_llm_model: Optional[str] = None
+
+    for s in steps:
+        ts_dt = _parse_ts(s.get("ts"))
+        offset_ms = (
+            round(max(0.0, (ts_dt - base_ts).total_seconds() * 1000.0), 2)
+            if (ts_dt is not None and base_ts is not None)
+            else 0.0
+        )
+        dur_ms = round(max(0.0, float(s.get("dur_ms") or 0.0)), 2)
+        pct_of_total = (
+            round((dur_ms / total_duration_ms) * 100.0, 2)
+            if total_duration_ms > 0
+            else 0.0
+        )
+        kind = normalize_span_kind(s.get("kind"), default="tool")
+        model = s.get("model") or "unknown"
+        status = s.get("status") or "ok"
+        t_in = int(s.get("tokens_in") or 0)
+        t_out = int(s.get("tokens_out") or 0)
+        step_tokens_in += t_in
+        step_tokens_out += t_out
+
+        if kind == "llm":
+            llm_ms += dur_ms
+            llm_calls += 1
+        elif kind == "mcp":
+            mcp_ms += dur_ms
+            mcp_calls += 1
+        elif kind == "tool":
+            tool_ms += dur_ms
+            tool_calls += 1
+        elif kind == "db":
+            db_ms += dur_ms
+        else:
+            other_ms += dur_ms
+
+        model_switched_from: Optional[str] = None
+        if kind == "llm":
+            clean_model = model.strip()
+            if clean_model and clean_model != "unknown":
+                if clean_model not in seen_models:
+                    seen_models.add(clean_model)
+                    models_used.append(clean_model)
+                if last_llm_model is not None and clean_model != last_llm_model:
+                    model_switched_from = last_llm_model
+                    model_switches += 1
+                    events.append({
+                        "type": "model_switch",
+                        "ts": s.get("ts"),
+                        "seq": s.get("seq"),
+                        "offset_ms": offset_ms,
+                        "agent": s.get("agent"),
+                        "from_model": last_llm_model,
+                        "to_model": clean_model,
+                        "detail": f"{last_llm_model} -> {clean_model}",
+                    })
+                last_llm_model = clean_model
+
+        if kind == "compact":
+            events.append({
+                "type": "compaction",
+                "ts": s.get("ts"),
+                "seq": s.get("seq"),
+                "offset_ms": offset_ms,
+                "agent": s.get("agent"),
+                "tool": s.get("tool"),
+                "dur_ms": dur_ms,
+                "status": status,
+                "detail": s.get("tool") or "compaction",
+            })
+        elif kind == "handoff":
+            events.append({
+                "type": "handoff",
+                "ts": s.get("ts"),
+                "seq": s.get("seq"),
+                "offset_ms": offset_ms,
+                "agent": s.get("agent"),
+                "tool": s.get("tool"),
+                "detail": s.get("tool") or s.get("agent"),
+            })
+
+        if status == "error" or kind == "error":
+            step_errors += 1
+            events.append({
+                "type": "error",
+                "ts": s.get("ts"),
+                "seq": s.get("seq"),
+                "offset_ms": offset_ms,
+                "agent": s.get("agent"),
+                "kind": kind,
+                "model": model,
+                "tool": s.get("tool"),
+                "error": s.get("error"),
+                "detail": s.get("error") or s.get("tool") or kind,
+            })
+
+        timeline.append({
+            "seq": s.get("seq"),
+            "ts": s.get("ts"),
+            "offset_ms": offset_ms,
+            "dur_ms": dur_ms,
+            "pct_of_total": pct_of_total,
+            "kind": kind,
+            "agent": s.get("agent"),
+            "model": model,
+            "server": s.get("server"),
+            "tool": s.get("tool"),
+            "status": status,
+            "ttft_ms": s.get("ttft_ms"),
+            "tokens_in": t_in,
+            "tokens_out": t_out,
+            "error": s.get("error"),
+            "model_switched_from": model_switched_from,
+        })
+
+    for h in run_dict.get("handoffs") or []:
+        hts = _parse_ts(h.get("ts"))
+        hoff = (
+            round(max(0.0, (hts - base_ts).total_seconds() * 1000.0), 2)
+            if (hts is not None and base_ts is not None)
+            else 0.0
+        )
+        events.append({
+            "type": "handoff",
+            "ts": h.get("ts"),
+            "offset_ms": hoff,
+            "from_agent": h.get("from"),
+            "to_agent": h.get("to"),
+            "detail": f"{h.get('from')} -> {h.get('to')}",
+        })
+
+    events.sort(key=lambda e: (float(e.get("offset_ms") or 0.0), e.get("ts") or ""))
+
+    child_summaries = []
+    for c in children:
+        c_first = _parse_ts(c.get("first_ts"))
+        c_last = _parse_ts(c.get("last_ts"))
+        c_dur = (
+            round(max(0.0, (c_last - c_first).total_seconds() * 1000.0), 2)
+            if (c_first is not None and c_last is not None)
+            else 0.0
+        )
+        child_summaries.append({**c, "duration_ms": c_dur})
+
+    summary = {
+        "total_steps": len(timeline),
+        "total_duration_ms": total_duration_ms,
+        "llm_ms": round(llm_ms, 2),
+        "mcp_ms": round(mcp_ms, 2),
+        "tool_ms": round(tool_ms, 2),
+        "db_ms": round(db_ms, 2),
+        "other_ms": round(other_ms, 2),
+        "llm_calls": llm_calls,
+        "mcp_calls": mcp_calls,
+        "tool_calls": tool_calls,
+        "model_switches": model_switches,
+        "errors": step_errors if timeline else int(run_dict.get("errors") or 0),
+        "tokens_in": max(step_tokens_in, int(run_dict.get("tokens_in") or 0)),
+        "tokens_out": max(step_tokens_out, int(run_dict.get("tokens_out") or 0)),
+        "cost_usd": round(float(run_dict.get("cost_usd") or 0.0), 6),
+        "models_used": models_used,
+    }
+
+    return {
+        "run": run_dict,
+        "children": child_summaries,
+        "timeline": timeline,
+        "events": events,
+        "summary": summary,
+    }
 
 
 async def agents_summary(hours: int = 1) -> dict:

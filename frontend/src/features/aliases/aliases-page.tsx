@@ -20,6 +20,7 @@ import {
   type ModelAlias,
   serverOptionsQuery,
 } from "./api";
+import { OptimizerPanel } from "./optimizer-panel";
 
 export function AliasesPage() {
   const aliases = useQuery(aliasesQuery);
@@ -314,6 +315,8 @@ export function AliasesPage() {
           />
         )}
       </Panel>
+
+      <OptimizerPanel servers={servers.data ?? []} />
 
       <Panel>
         <PanelHeader

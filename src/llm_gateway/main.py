@@ -433,6 +433,10 @@ from .routers.provider_verify import router as provider_verify_router
 app.include_router(provider_verify_router)
 from .routers.dataplane import router as dataplane_router
 app.include_router(dataplane_router)
+from .routers.optimizer import router as optimizer_router
+app.include_router(optimizer_router)
+from .routers.agent_steps import router as agent_steps_router
+app.include_router(agent_steps_router)
 app.include_router(bots_router)
 app.include_router(aliases_router)
 app.include_router(spend_router)

@@ -1,24 +1,15 @@
-"""LLM Secure Gateway agent-intelligence SDK.
+"""LLM Secure Gateway official Python SDK.
 
-Adds run/agent attribution headers (``x-llm-gateway-run-id``,
-``x-llm-gateway-agent``, ``x-llm-gateway-parent-agent``,
-``x-llm-gateway-session-id``) to any HTTP call, so the gateway stitches
-individual LLM calls into agent runs with steps, handoffs, latency and cost
-(Agent Intelligence in the UI).
+Provides both:
+1. Full sync/async HTTP clients (:class:`Gateway`, :class:`AsyncGateway`) with
+   automatic ``agent_run`` header injection, retries, streaming SSE, and typed
+   gateway exceptions (requires ``httpx``, installable via ``llm-gateway-sdk[http]``).
+2. Zero-dependency agent-intelligence helpers (:class:`GatewayRun`,
+   :func:`agent_run`, :func:`run_headers`, :func:`current_run`, etc.) for
+   OpenAI, Anthropic, LangChain, or raw HTTP clients.
 
-Works with plain ``requests``/``httpx``, the OpenAI SDK, LangChain, or anything
-else that lets you pass extra headers. Zero required dependencies.
-
-    from llm_gateway_sdk import agent_run
-
-    with agent_run("research", session_id="chat-42") as run:
-        client.chat.completions.create(..., extra_headers=run.headers)
-        run.handoff("writer")
-        client.chat.completions.create(..., extra_headers=run.headers)
-
-Renamed from ``deziss-sdk``: ``DezissRun`` remains as a deprecated alias and the
-legacy ``DEZISS_RUN_ID`` / ``DEZISS_SESSION_ID`` environment variables are still
-read as fallbacks.
+Renamed from ``deziss-sdk``: ``DezissRun`` and the ``deziss_gateway``
+compatibility namespace remain available.
 """
 from .core import (
     DezissRun,
@@ -30,7 +21,6 @@ from .core import (
     set_default_base_url,
 )
 
-# Deprecated alias (pre-rename name), re-exported for existing user code.
 __all__ = [
     "GatewayRun",
     "DezissRun",  # deprecated alias for GatewayRun, scheduled for removal
@@ -40,4 +30,38 @@ __all__ = [
     "run_headers",
     "set_default_base_url",
 ]
-__version__ = "0.1.0"
+
+try:
+    from .client import (
+        AsyncGateway,
+        ChatCompletionChunk,
+        ChatResponse,
+        EmbeddingResponse,
+        Gateway,
+        GatewayAuthError,
+        GatewayError,
+        GatewayRateLimitError,
+        GatewayTimeoutError,
+        ModelsListResponse,
+        UsageStats,
+    )
+
+    __all__.extend(
+        [
+            "Gateway",
+            "AsyncGateway",
+            "GatewayError",
+            "GatewayAuthError",
+            "GatewayRateLimitError",
+            "GatewayTimeoutError",
+            "ChatCompletionChunk",
+            "ChatResponse",
+            "EmbeddingResponse",
+            "ModelsListResponse",
+            "UsageStats",
+        ]
+    )
+except ImportError:  # pragma: no cover - client.py only imports stdlib at top level
+    pass
+
+__version__ = "0.2.0"

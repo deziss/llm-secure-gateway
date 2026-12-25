@@ -957,6 +957,45 @@ async def live(
     return await get_live_hub().get_payload(poller.revision(), overrides, topics=active)
 
 
+@router.get("/fleet-control")
+async def fleet_control(
+    session: AsyncSession = Depends(get_read_session),
+    user=Depends(require_manager),
+) -> dict:
+    """Unified AI Infrastructure Control Center snapshot (Community live-mode enabled)."""
+    from ..proxy_helpers import get_active_quarantines, get_circuit_breaker
+    from ..services.config_service import get_config_service
+    from .fleet_control import build_fleet_control_snapshot
+    from .store import get_live_stats
+
+    try:
+        backends = await get_config_service().list_backends(session)
+    except Exception:
+        logger.debug("fleet-control: failed to list backends", exc_info=True)
+        backends = []
+
+    try:
+        k8s_workloads = k8s_mod.get_snapshot()
+    except Exception:
+        logger.debug("fleet-control: k8s snapshot unavailable", exc_info=True)
+        k8s_workloads = []
+
+    snapshot = poller.get_snapshot()
+    live_stats = list(get_live_stats().snapshot())
+    active_quarantines = get_active_quarantines()
+    breaker_states = get_circuit_breaker().get_status()
+
+    return build_fleet_control_snapshot(
+        session,
+        snapshot,
+        live_stats=live_stats,
+        backends=backends,
+        k8s_workloads=k8s_workloads,
+        active_quarantines=active_quarantines,
+        breaker_states=breaker_states,
+    )
+
+
 @router.get("/stream")
 async def stream(
     request: Request,
@@ -1855,6 +1894,16 @@ async def agent_run_detail(run_id: str, user=Depends(require_manager)) -> dict:
     from .agents import agent_run_detail as _detail
 
     data = await _detail(run_id[:64])
+    if data is None:
+        raise HTTPException(status_code=404, detail="Unknown run")
+    return data
+
+
+@router.get("/agent-runs/{run_id}/timeline", dependencies=_PRO_ONLY)
+async def agent_run_timeline(run_id: str, user=Depends(require_manager)) -> dict:
+    from .agents import agent_run_timeline as _timeline
+
+    data = await _timeline(run_id[:64])
     if data is None:
         raise HTTPException(status_code=404, detail="Unknown run")
     return data
