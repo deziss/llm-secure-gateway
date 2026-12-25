@@ -229,6 +229,15 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).debug("context Redis policy check skipped: %s", exc)
 
+    # Load encrypted runtime Conman config overrides from SystemSetting (fail-open).
+    try:
+        from .database import get_session_context
+        from .services.conman_client import load_config_from_db
+        async with get_session_context() as _cs:
+            await load_config_from_db(_cs)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("conman DB config load skipped: %s", exc)
+
     ctx_task = None
     try:
         from .context.compactor import compaction_loop
@@ -433,6 +442,10 @@ from .routers.provider_verify import router as provider_verify_router
 app.include_router(provider_verify_router)
 from .routers.dataplane import router as dataplane_router
 app.include_router(dataplane_router)
+from .routers.conman import router as conman_router
+app.include_router(conman_router)
+from .routers.secops import router as secops_router
+app.include_router(secops_router)
 from .routers.optimizer import router as optimizer_router
 app.include_router(optimizer_router)
 from .routers.agent_steps import router as agent_steps_router

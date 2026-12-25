@@ -1956,6 +1956,24 @@ async def port_access(refresh: bool = False, user=Depends(require_manager)) -> d
     return await port_access_service.get_report(use_cache=not refresh)
 
 
+@router.get("/port-access/traces")
+async def port_access_traces(
+    limit: int = Query(100, ge=1, le=500),
+    host: Optional[str] = None,
+    unexplained_only: bool = False,
+    user=Depends(require_manager),
+) -> dict:
+    """Recent recorded direct port access & unattributed GPU load traces."""
+    from ..services import port_access_service
+
+    traces = await port_access_service.aget_direct_traces(
+        limit=limit,
+        host=host,
+        unexplained_only=unexplained_only,
+    )
+    return {"traces": traces, "total": len(traces)}
+
+
 class _ExplainKeyRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
 

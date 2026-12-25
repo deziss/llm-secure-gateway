@@ -1,3 +1,3 @@
 """llm-gpu-agent: exposes GPU and GPU-process data from one host to llm-secure-gateway."""
 
-__version__ = "3.1.0"
+__version__ = "3.2.0"

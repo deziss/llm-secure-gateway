@@ -29,11 +29,16 @@ distinguish two legitimate callers behind one address.
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import json
 import logging
 import os
 import socket
+import threading
 import time
+import uuid
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
@@ -66,6 +71,8 @@ VERDICTS = (
 
 EGRESS_PROBE_TIMEOUT_S = 0.35
 MAX_PEERS_PER_PORT = 100
+MAX_DIRECT_TRACES = 500
+_DIRECT_TRACES_REDIS_KEY = "gw:port_access:traces"
 
 
 # --------------------------------------------------------------------------- #
@@ -1605,6 +1612,644 @@ async def enrich_identities(report: dict[str, Any]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# Direct Port Access Trace Recorder (in-memory ring + optional Redis mirror)
+# --------------------------------------------------------------------------- #
+_trace_redis_client: Any = None
+_trace_redis_url: str | None = None
+
+
+def trace_cooldown_seconds() -> float:
+    """Cooldown between unchanged continuous direct-access trace records."""
+    return _env_float("PORT_ACCESS_TRACE_COOLDOWN_S", 15.0, 0.0, 3600.0)
+
+
+def _get_trace_redis() -> Any:
+    global _trace_redis_client, _trace_redis_url
+    url = (os.getenv("REDIS_URL") or "").strip()
+    if not url:
+        return None
+    if _trace_redis_client is None or _trace_redis_url != url:
+        try:
+            import redis.asyncio as aioredis  # type: ignore[import-untyped]
+        except Exception:
+            return None
+        _trace_redis_client = aioredis.from_url(url, encoding="utf-8", decode_responses=True)
+        _trace_redis_url = url
+    return _trace_redis_client
+
+
+async def _push_trace_to_redis(entries: list[dict[str, Any]]) -> None:
+    client = _get_trace_redis()
+    if client is None or not entries:
+        return
+    try:
+        pipe = client.pipeline(transaction=False)
+        for item in entries:
+            pipe.lpush(_DIRECT_TRACES_REDIS_KEY, json.dumps(item, default=str))
+        pipe.ltrim(_DIRECT_TRACES_REDIS_KEY, 0, MAX_DIRECT_TRACES - 1)
+        await pipe.execute()
+    except Exception:
+        logger.debug("port_access: redis trace publish failed", exc_info=True)
+
+
+def _schedule_trace_redis_push(entries: list[dict[str, Any]]) -> None:
+    if not (os.getenv("REDIS_URL") or "").strip() or not entries:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    try:
+        loop.create_task(_push_trace_to_redis(entries))
+    except Exception:
+        logger.debug("port_access: schedule redis trace push failed", exc_info=True)
+
+
+class DirectPortTraceStore:
+    """Thread-safe ring buffer capturing direct/unexplained port & GPU access traces."""
+
+    def __init__(self, max_entries: int = MAX_DIRECT_TRACES) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(1, int(max_entries))
+        self._traces: deque[dict[str, Any]] = deque(maxlen=self._max_entries)
+        self._peer_watermarks: dict[tuple[str, int, str], dict[str, Any]] = {}
+        self._gpu_watermarks: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._traces.clear()
+            self._peer_watermarks.clear()
+            self._gpu_watermarks.clear()
+
+    def list_traces(
+        self,
+        *,
+        limit: int = 100,
+        host: str | None = None,
+        unexplained_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        host_filter = (host or "").strip().lower()
+        with self._lock:
+            items = list(self._traces)
+        return _filter_trace_items(
+            items,
+            limit=limit,
+            host_filter=host_filter,
+            unexplained_only=unexplained_only,
+        )
+
+    def record_from_report(
+        self,
+        report: dict[str, Any],
+        *,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Extract and record direct port access and unattributed GPU load events."""
+        if not isinstance(report, dict) or report.get("disabled"):
+            return []
+
+        ts = float(now_ts if now_ts is not None else time.time())
+        iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+        cooldown = trace_cooldown_seconds()
+        gpu_cooldown = max(cooldown, 60.0)
+
+        deployed_by_host_port: dict[tuple[str, int], dict[str, Any]] = {}
+        for dep in report.get("deployed_servers") or []:
+            if not isinstance(dep, dict):
+                continue
+            d_host = normalize_ip(str(dep.get("host") or "")) or str(dep.get("host") or "")
+            d_port = dep.get("port")
+            if d_host and isinstance(d_port, int):
+                deployed_by_host_port[(d_host, d_port)] = dep
+
+        recorded: list[dict[str, Any]] = []
+        secops_events: list[dict[str, Any]] = []
+
+        with self._lock:
+            for host_row in report.get("hosts") or []:
+                if not isinstance(host_row, dict) or not host_row.get("reporting"):
+                    continue
+                host_name = str(host_row.get("host") or "")
+                host_url = host_row.get("url")
+                host_ip = _host_ip(str(host_url or "")) or ""
+                egress_ip = host_row.get("egress_ip")
+
+                for port_row in host_row.get("ports") or []:
+                    if not isinstance(port_row, dict):
+                        continue
+                    try:
+                        port = int(port_row.get("port"))
+                    except (TypeError, ValueError):
+                        continue
+                    dep = deployed_by_host_port.get((host_ip, port))
+                    server_name = dep.get("server") if dep else None
+                    access_mode = (dep.get("access_mode") if dep else None) or "direct"
+                    models = list(
+                        port_row.get("models")
+                        or (dep.get("models") if dep else [])
+                        or []
+                    )
+                    port_routed = bool(port_row.get("gateway_routed"))
+
+                    merged_peers = _merge_port_peers(port_row)
+                    for peer_ip, info in merged_peers.items():
+                        verdict = str(info.get("verdict") or VERDICT_UNEXPLAINED)
+                        explained = bool(info.get("explained", True))
+                        gateway_routed = bool(info.get("gateway_routed"))
+                        reasons = [str(r) for r in (info.get("reasons") or []) if r]
+                        # Gateway-routed traffic or the gateway's own egress socket is expected.
+                        if verdict == VERDICT_GATEWAY and gateway_routed:
+                            continue
+                        if "self" in reasons and gateway_routed:
+                            continue
+                        # Record unexplained traffic or non-gateway direct/proxy/local hits.
+                        if explained and gateway_routed:
+                            continue
+
+                        total_hits = _as_int(info.get("hits"))
+                        active_conns = _as_int(info.get("active_connections"))
+                        tw_conns = _as_int(info.get("recent_time_wait"))
+                        total_conns = _as_int(info.get("connections"))
+                        if total_hits == 0 and active_conns == 0 and tw_conns == 0 and total_conns == 0:
+                            continue
+
+                        wm_key = (host_name, port, peer_ip)
+                        prev = self._peer_watermarks.get(wm_key)
+                        hits_delta = (
+                            max(0, total_hits - int(prev["hits"]))
+                            if prev is not None
+                            else total_hits
+                        )
+                        active_increased = prev is None or active_conns > int(prev["active"])
+                        tw_increased = prev is None or tw_conns > int(prev["tw"])
+                        verdict_changed = prev is None or verdict != str(prev["verdict"])
+                        cooled_down = prev is None or (ts - float(prev["ts"])) >= cooldown
+
+                        should_record = False
+                        if hits_delta > 0:
+                            should_record = True
+                        elif prev is None:
+                            should_record = True
+                        elif (active_conns > 0 and active_increased) or (tw_conns > 0 and tw_increased):
+                            should_record = True
+                        elif verdict_changed:
+                            should_record = True
+                        elif not explained and (active_conns > 0 or tw_conns > 0) and cooled_down:
+                            should_record = True
+
+                        if not should_record:
+                            continue
+
+                        self._peer_watermarks[wm_key] = {
+                            "hits": total_hits,
+                            "active": active_conns,
+                            "tw": tw_conns,
+                            "verdict": verdict,
+                            "ts": ts,
+                        }
+
+                        socket_states: list[str] = []
+                        if active_conns > 0:
+                            socket_states.append("ESTABLISHED")
+                        if tw_conns > 0:
+                            socket_states.append("TIME_WAIT")
+                        if not socket_states and total_hits > 0:
+                            socket_states.append("COMPLETED")
+
+                        severity = "high" if not explained else "medium"
+                        event_type = "direct_port_hit" if hits_delta > 0 or total_hits > 0 else "active_socket"
+                        target_label = f"{host_name}:{port}" if host_name else f":{port}"
+                        detail_parts = [f"{peer_ip} -> {target_label}"]
+                        if hits_delta > 0:
+                            detail_parts.append(f"+{hits_delta} hits (total {total_hits})")
+                        elif total_hits > 0:
+                            detail_parts.append(f"{total_hits} total hits")
+                        if active_conns > 0:
+                            detail_parts.append(f"{active_conns} ESTABLISHED")
+                        if tw_conns > 0:
+                            detail_parts.append(f"{tw_conns} TIME_WAIT")
+                        detail_parts.append(f"verdict={verdict}")
+                        if models:
+                            detail_parts.append(f"models={', '.join(models[:3])}")
+
+                        trace_item = {
+                            "trace_id": uuid.uuid4().hex[:16],
+                            "timestamp": info.get("last_seen") or iso,
+                            "ts": ts,
+                            "event_type": event_type,
+                            "host": host_name,
+                            "host_url": host_url,
+                            "port": port,
+                            "server": server_name,
+                            "models": models,
+                            "peer_ip": peer_ip,
+                            "verdict": verdict,
+                            "explained": explained,
+                            "severity": severity,
+                            "access_mode": access_mode,
+                            "gateway_routed": port_routed,
+                            "reasons": reasons,
+                            "hits_delta": hits_delta,
+                            "total_hits": total_hits,
+                            "active_connections": active_conns,
+                            "recent_time_wait": tw_conns,
+                            "socket_states": socket_states,
+                            "worker_pids": [],
+                            "gpu_indices": [],
+                            "util_pct": None,
+                            "power_w": None,
+                            "gateway_inflight": None,
+                            "gateway_tok_s": None,
+                            "routed_requests": _as_int((port_row.get("routed") or {}).get("requests")),
+                            "egress_ip": egress_ip,
+                            "tokens": list(info.get("tokens") or []),
+                            "detail": " · ".join(detail_parts),
+                        }
+                        self._traces.appendleft(trace_item)
+                        recorded.append(trace_item)
+                        if not explained:
+                            secops_events.append({
+                                "event_type": "direct_port_access",
+                                "decision": verdict,
+                                "ip_address": peer_ip,
+                                "resource": f"{host_name}:{port}",
+                                "timestamp": trace_item["timestamp"],
+                                "metadata": {
+                                    "host": host_name,
+                                    "port": port,
+                                    "server": server_name,
+                                    "models": models,
+                                    "hits_delta": hits_delta,
+                                    "total_hits": total_hits,
+                                    "active_connections": active_conns,
+                                    "recent_time_wait": tw_conns,
+                                    "reasons": reasons,
+                                    "trace_id": trace_item["trace_id"],
+                                },
+                            })
+
+            for finding in report.get("unattributed_gpu_load") or []:
+                if not isinstance(finding, dict):
+                    continue
+                host_name = str(finding.get("host") or "")
+                server_name = finding.get("server")
+                model_name = finding.get("model")
+                pids = sorted(_as_int(p) for p in (finding.get("pids") or []) if _as_int(p) > 0)
+                active_peers = [p for p in (finding.get("active_peers") or []) if isinstance(p, dict)]
+                active_peer_ips = sorted(
+                    str(p.get("ip") or "") for p in active_peers if p.get("ip")
+                )
+                util_pct = _as_float(finding.get("max_util_pct"))
+                gpu_key = (host_name, str(server_name or ""), str(model_name or ""))
+                prev = self._gpu_watermarks.get(gpu_key)
+
+                sig = (tuple(pids), tuple(active_peer_ips))
+                util_jump = (
+                    prev is not None
+                    and util_pct is not None
+                    and prev.get("util_pct") is not None
+                    and abs(util_pct - float(prev["util_pct"])) >= 5.0
+                )
+                cooled_down = prev is None or (ts - float(prev["ts"])) >= gpu_cooldown
+                if prev is not None and prev.get("sig") == sig and not util_jump and not cooled_down:
+                    continue
+
+                self._gpu_watermarks[gpu_key] = {
+                    "sig": sig,
+                    "util_pct": util_pct,
+                    "ts": ts,
+                }
+
+                matched_dep = next(
+                    (
+                        d
+                        for d in (report.get("deployed_servers") or [])
+                        if isinstance(d, dict) and server_name and d.get("server") == server_name
+                    ),
+                    None,
+                )
+                matched_host = next(
+                    (
+                        h
+                        for h in (report.get("hosts") or [])
+                        if isinstance(h, dict) and h.get("host") == host_name
+                    ),
+                    None,
+                )
+                models = [model_name] if model_name else list((matched_dep or {}).get("models") or [])
+                first_peer_ip = active_peer_ips[0] if active_peer_ips else None
+                trace_item = {
+                    "trace_id": uuid.uuid4().hex[:16],
+                    "timestamp": iso,
+                    "ts": ts,
+                    "event_type": "unattributed_gpu_load",
+                    "host": host_name,
+                    "host_url": (matched_host or {}).get("url"),
+                    "port": (matched_dep or {}).get("port"),
+                    "server": server_name,
+                    "models": models,
+                    "peer_ip": first_peer_ip,
+                    "verdict": "unattributed_gpu_load",
+                    "explained": False,
+                    "severity": "high",
+                    "access_mode": (matched_dep or {}).get("access_mode") or "gpu_process",
+                    "gateway_routed": False,
+                    "reasons": ["gpu_pegged_without_gateway_traffic"],
+                    "hits_delta": 0,
+                    "total_hits": 0,
+                    "active_connections": sum(
+                        _as_int(p.get("connections") if p.get("connections") is not None else p.get("count", 1))
+                        for p in active_peers
+                    ),
+                    "recent_time_wait": 0,
+                    "socket_states": ["GPU_ACTIVE"] + (["ESTABLISHED"] if active_peers else []),
+                    "worker_pids": pids,
+                    "gpu_indices": list(finding.get("gpu_indices") or []),
+                    "util_pct": util_pct,
+                    "power_w": _as_float(finding.get("avg_power_w")),
+                    "gateway_inflight": _as_int(finding.get("gateway_in_flight")),
+                    "gateway_tok_s": _as_float(finding.get("gateway_tok_s")),
+                    "routed_requests": _as_int(finding.get("routed_requests")),
+                    "egress_ip": (matched_host or {}).get("egress_ip"),
+                    "tokens": [],
+                    "detail": str(finding.get("reason") or "Unattributed GPU load"),
+                }
+                self._traces.appendleft(trace_item)
+                recorded.append(trace_item)
+                secops_events.append({
+                    "event_type": "unattributed_gpu_load",
+                    "decision": "unattributed_gpu_load",
+                    "ip_address": first_peer_ip,
+                    "resource": f"{host_name}:{server_name or model_name or 'gpu'}",
+                    "timestamp": iso,
+                    "metadata": {
+                        "host": host_name,
+                        "server": server_name,
+                        "model": model_name,
+                        "gpu_indices": trace_item["gpu_indices"],
+                        "util_pct": util_pct,
+                        "worker_pids": pids,
+                        "trace_id": trace_item["trace_id"],
+                    },
+                })
+
+        if recorded:
+            _schedule_trace_redis_push(recorded)
+        for ev in secops_events:
+            _emit_secops_trace_event(ev)
+        return recorded
+
+
+def _merge_port_peers(port_row: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Combine peer history, ESTABLISHED sockets and TIME_WAIT sockets per peer IP."""
+    merged: dict[str, dict[str, Any]] = {}
+
+    def _ensure(ip: str, raw: dict[str, Any]) -> dict[str, Any]:
+        slot = merged.get(ip)
+        if slot is None:
+            slot = {
+                "hits": 0,
+                "connections": 0,
+                "active_connections": 0,
+                "recent_time_wait": 0,
+                "verdict": raw.get("verdict") or VERDICT_UNEXPLAINED,
+                "explained": bool(raw.get("explained", True)),
+                "gateway_routed": bool(raw.get("gateway_routed")),
+                "reasons": list(raw.get("reasons") or []),
+                "last_seen": raw.get("last_seen"),
+                "tokens": list(raw.get("tokens") or []),
+            }
+            merged[ip] = slot
+        else:
+            if raw.get("verdict") == VERDICT_UNEXPLAINED or not raw.get("explained", True):
+                slot["verdict"] = raw.get("verdict") or VERDICT_UNEXPLAINED
+                slot["explained"] = False
+            if raw.get("gateway_routed"):
+                slot["gateway_routed"] = True
+            for r in raw.get("reasons") or []:
+                if r not in slot["reasons"]:
+                    slot["reasons"].append(r)
+            slot["last_seen"] = _latest(slot.get("last_seen"), raw.get("last_seen"))
+            if not slot["tokens"] and raw.get("tokens"):
+                slot["tokens"] = list(raw.get("tokens") or [])
+        return slot
+
+    for peer in port_row.get("peers") or []:
+        if not isinstance(peer, dict):
+            continue
+        ip = normalize_ip(str(peer.get("ip") or "")) or str(peer.get("ip") or "").strip()
+        if not ip:
+            continue
+        slot = _ensure(ip, peer)
+        slot["hits"] = max(slot["hits"], _as_int(peer.get("hits")))
+        slot["connections"] = max(slot["connections"], _as_int(peer.get("connections")))
+
+    for peer in port_row.get("active_peers") or []:
+        if not isinstance(peer, dict):
+            continue
+        ip = normalize_ip(str(peer.get("ip") or "")) or str(peer.get("ip") or "").strip()
+        if not ip:
+            continue
+        slot = _ensure(ip, peer)
+        count = _as_int(
+            peer.get("connections")
+            if peer.get("connections") is not None
+            else peer.get("count", peer.get("sockets", 1))
+        )
+        slot["active_connections"] += count
+
+    for peer in port_row.get("time_wait_peers") or []:
+        if not isinstance(peer, dict):
+            continue
+        ip = normalize_ip(str(peer.get("ip") or "")) or str(peer.get("ip") or "").strip()
+        if not ip:
+            continue
+        slot = _ensure(ip, peer)
+        count = _as_int(
+            peer.get("connections")
+            if peer.get("connections") is not None
+            else peer.get("count", peer.get("sockets", 1))
+        )
+        slot["recent_time_wait"] += count
+
+    return merged
+
+
+def _filter_trace_items(
+    items: list[dict[str, Any]],
+    *,
+    limit: int = 100,
+    host_filter: str = "",
+    unexplained_only: bool = False,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    cap = max(1, min(int(limit), MAX_DIRECT_TRACES))
+    for item in items:
+        if host_filter and str(item.get("host") or "").lower() != host_filter:
+            continue
+        if unexplained_only and bool(item.get("explained", True)):
+            continue
+        out.append(dict(item))
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _emit_secops_trace_event(ev: dict[str, Any]) -> None:
+    try:
+        from .secops_service import get_secops_engine
+
+        get_secops_engine().ingest_event(
+            event_type=str(ev["event_type"]),
+            decision=str(ev.get("decision") or ""),
+            owner_id="system",
+            identity="direct-port-access",
+            ip_address=ev.get("ip_address"),
+            resource=ev.get("resource"),
+            timestamp=ev.get("timestamp"),
+            metadata=ev.get("metadata") or {},
+        )
+    except Exception:
+        logger.debug("port_access: secops event emit skipped", exc_info=True)
+
+
+_direct_trace_store = DirectPortTraceStore()
+
+
+def get_direct_trace_store() -> DirectPortTraceStore:
+    """Return the process-wide direct port access trace store."""
+    return _direct_trace_store
+
+
+def record_traces_from_report(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Record any new direct port access or unattributed GPU load traces from a report."""
+    return _direct_trace_store.record_from_report(report)
+
+
+def get_direct_traces(
+    *,
+    limit: int = 100,
+    host: str | None = None,
+    unexplained_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Read recently recorded direct port access traces from memory."""
+    return _direct_trace_store.list_traces(
+        limit=limit,
+        host=host,
+        unexplained_only=unexplained_only,
+    )
+
+
+async def aget_direct_traces(
+    *,
+    limit: int = 100,
+    host: str | None = None,
+    unexplained_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Read recent direct traces, merging Redis across replicas when configured."""
+    local = _direct_trace_store.list_traces(
+        limit=MAX_DIRECT_TRACES,
+        host=host,
+        unexplained_only=unexplained_only,
+    )
+    client = _get_trace_redis()
+    if client is None:
+        return local[: max(1, min(int(limit), MAX_DIRECT_TRACES))]
+
+    merged_by_id: dict[str, dict[str, Any]] = {
+        str(item.get("trace_id") or ""): item for item in local if item.get("trace_id")
+    }
+    try:
+        raw_items = await client.lrange(_DIRECT_TRACES_REDIS_KEY, 0, MAX_DIRECT_TRACES - 1)
+        for raw in raw_items or []:
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            tid = str(parsed.get("trace_id") or "")
+            if tid and tid not in merged_by_id:
+                merged_by_id[tid] = parsed
+    except Exception:
+        logger.debug("port_access: redis trace read failed", exc_info=True)
+
+    sorted_items = sorted(
+        merged_by_id.values(),
+        key=lambda item: float(item.get("ts") or 0.0),
+        reverse=True,
+    )
+    return _filter_trace_items(
+        sorted_items,
+        limit=limit,
+        host_filter=(host or "").strip().lower(),
+        unexplained_only=unexplained_only,
+    )
+
+
+def _host_has_traceable_activity(host: dict[str, Any]) -> bool:
+    doc = host.get("port_access")
+    if isinstance(doc, dict):
+        totals = doc.get("totals") if isinstance(doc.get("totals"), dict) else {}
+        if (
+            _as_int(totals.get("hits_total")) > 0
+            or _as_int(totals.get("hits_unapproved")) > 0
+            or _as_int(totals.get("active_connections")) > 0
+            or _as_int(totals.get("time_wait_total")) > 0
+        ):
+            return True
+        for port_row in doc.get("ports") or []:
+            if not isinstance(port_row, dict):
+                continue
+            if (
+                _as_int(port_row.get("hits")) > 0
+                or _as_int(port_row.get("active_connections")) > 0
+                or _as_int(port_row.get("recent_time_wait")) > 0
+                or port_row.get("active_peers")
+                or port_row.get("time_wait_peers")
+            ):
+                return True
+            for peer in port_row.get("peers") or []:
+                if isinstance(peer, dict) and (
+                    _as_int(peer.get("hits")) > 0 or _as_int(peer.get("connections")) > 0
+                ):
+                    return True
+    for g in host.get("gpus") or []:
+        if isinstance(g, dict):
+            util = _as_float(g.get("util_pct"))
+            if util is not None and util >= GPU_PEGGED_UTIL_PCT:
+                return True
+    return False
+
+
+def record_background_snapshot(
+    gpu_hosts: list[dict[str, Any]],
+    servers: list[dict[str, Any]],
+    *,
+    clusters: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Background hook called from poller/ingest so direct hits record without UI polling."""
+    if not report_enabled() or not gpu_hosts:
+        return []
+    if not any(_host_has_traceable_activity(h) for h in gpu_hosts if isinstance(h, dict)):
+        return []
+    live_stats: list[dict[str, Any]] = []
+    try:
+        from ..observability.store import get_live_stats
+
+        live_stats = get_live_stats().snapshot()
+    except Exception:
+        live_stats = []
+    report = build_report(
+        {"gpu_hosts": gpu_hosts, "servers": servers, "clusters": clusters or []},
+        window=window_seconds(),
+        ledger=ledger_snapshot(),
+        live_stats=live_stats,
+    )
+    return record_traces_from_report(report)
+
+
+# --------------------------------------------------------------------------- #
 # Entry point used by the API
 # --------------------------------------------------------------------------- #
 _report_cache: TTLCache = TTLCache(ttl_seconds=10.0, max_size=8)
@@ -1631,7 +2276,14 @@ async def get_report(*, use_cache: bool = True, window: float | None = None) -> 
     if not report_enabled():
         return {
             "hosts": [],
-            "totals": {"hosts": 0, "ports_watched": 0, "hits": 0, "hits_unexplained": 0},
+            "traces": [],
+            "totals": {
+                "hosts": 0,
+                "ports_watched": 0,
+                "hits": 0,
+                "hits_unexplained": 0,
+                "direct_traces": 0,
+            },
             "severity": "disabled",
             "disabled": True,
             "allowlist": {"trusted_proxy_cidrs": [], "sources": []},
@@ -1642,7 +2294,10 @@ async def get_report(*, use_cache: bool = True, window: float | None = None) -> 
     if use_cache:
         hit, value = _cache_get(cache, key)
         if hit and isinstance(value, dict):
-            return {**value, "cached": True}
+            traces = await aget_direct_traces(limit=200)
+            totals = dict(value.get("totals") or {})
+            totals["direct_traces"] = len(traces)
+            return {**value, "totals": totals, "traces": traces, "cached": True}
 
     hosts: list[dict[str, Any]] = []
     servers: list[dict[str, Any]] = []
@@ -1700,10 +2355,23 @@ async def get_report(*, use_cache: bool = True, window: float | None = None) -> 
         report = await enrich_identities(report)
     except Exception:  # pragma: no cover
         logger.debug("port_access: identity enrichment failed", exc_info=True)
+    try:
+        record_traces_from_report(report)
+    except Exception:  # pragma: no cover
+        logger.debug("port_access: trace recording failed", exc_info=True)
+    traces = await aget_direct_traces(limit=200)
+    report["traces"] = traces
+    if isinstance(report.get("totals"), dict):
+        report["totals"]["direct_traces"] = len(traces)
     report["cached"] = False
     if cache_ttl() > 0:
         _cache_set(cache, key, report)
     return report
+
+
+def clear_traces() -> None:
+    """Drop recorded direct port access traces (used by tests)."""
+    _direct_trace_store.clear()
 
 
 def clear_cache() -> None:

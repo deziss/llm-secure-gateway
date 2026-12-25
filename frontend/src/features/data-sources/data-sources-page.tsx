@@ -7,9 +7,9 @@ import { obsSinksQuery } from "@/features/observability/api";
 import { GpuHostAdmin, K8sAdmin, NodeHostAdmin } from "@/features/observability/host-admin";
 import { LockedPanel } from "@/features/observability/locked";
 import { LockedInline } from "@/features/observability/pro-gate";
-import { PortAccessTab } from "@/features/observability/tab-alerts";
 import { IntegrationsTab } from "@/features/observability/tab-ops";
 import type { ObsPayload } from "@/features/observability/types";
+import { ConmanDataSourcePanel } from "@/features/observe/fleet-control/conman-panels";
 import { serversQuery } from "@/features/servers/api";
 import { atLeast, obsMode, useUIContext } from "@/features/session/api";
 
@@ -20,7 +20,6 @@ const DATA_SOURCE_TABS = [
   { value: "nodes", label: "Nodes" },
   { value: "clusters", label: "Clusters" },
   { value: "integrations", label: "Integrations" },
-  { value: "port-access", label: "Port access" },
 ] as const;
 
 export type DataSourcesTab = (typeof DATA_SOURCE_TABS)[number]["value"];
@@ -42,14 +41,15 @@ const EMPTY_OBS: ObsPayload = {
 export function DataSourcesPage() {
   const ctx = useUIContext();
   const isAdmin = atLeast(ctx, "admin");
-  // "live" (Community) keeps GPU hosts and port access; nodes, clusters and export sinks are Pro.
+  // "live" (Community) keeps GPU hosts; nodes, clusters and export sinks are Pro.
   const mode = obsMode(ctx);
   const hasObs = mode === "full";
   const hasLive = mode !== "off";
   const gpuLimit = ctx.limits?.max_gpu_hosts;
   const gpuQuota =
     gpuLimit === undefined ? undefined : { used: ctx.usage?.gpu_hosts ?? 0, max: gpuLimit };
-  const { tab } = route.useSearch();
+  const { tab: rawTab } = route.useSearch();
+  const tab: DataSourcesTab = rawTab === "port-access" ? "gpu-hosts" : rawTab;
   const navigate = route.useNavigate();
 
   const servers = useQuery(serversQuery);
@@ -75,7 +75,7 @@ export function DataSourcesPage() {
     <Page>
       <PageHeader
         title="Data sources"
-        description="Configure GPU agents, node exporters, Kubernetes clusters, telemetry sinks and port access checks."
+        description="Configure GPU agents, node exporters, Kubernetes clusters and telemetry sinks."
         actions={!isAdmin && <Badge>Read-only · manager view</Badge>}
       />
 
@@ -101,13 +101,25 @@ export function DataSourcesPage() {
           ))}
         {tab === "clusters" &&
           (hasObs ? (
-            <K8sAdmin readOnly={!isAdmin} />
+            <div className="space-y-4">
+              <K8sAdmin readOnly={!isAdmin} />
+              <ConmanDataSourcePanel readOnly={!isAdmin} />
+            </div>
           ) : (
-            proOnly("Kubernetes clusters", "Cluster workloads need the Pro plan.")
+            <div className="space-y-4">
+              {proOnly("Kubernetes clusters", "Cluster workloads need the Pro plan.")}
+              <ConmanDataSourcePanel readOnly={!isAdmin} />
+            </div>
           ))}
         {tab === "integrations" &&
-          (hasLive ? <IntegrationsTab live={obsData} readOnly={!isAdmin} /> : locked)}
-        {tab === "port-access" && (hasLive ? <PortAccessTab /> : locked)}
+          (hasLive ? (
+            <div className="space-y-4">
+              <IntegrationsTab live={obsData} readOnly={!isAdmin} />
+              <ConmanDataSourcePanel readOnly={!isAdmin} />
+            </div>
+          ) : (
+            locked
+          ))}
       </div>
     </Page>
   );

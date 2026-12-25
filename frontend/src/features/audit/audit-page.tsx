@@ -10,9 +10,16 @@ import { EmptyState, Page, PageHeader } from "@/components/ui/page";
 import { Panel } from "@/components/ui/panel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusBadge } from "@/components/ui/status";
+import { Tabs } from "@/components/ui/tabs";
 import { ApiError } from "@/lib/errors";
 import { parseUtc } from "@/lib/format";
-import { type AuditEvent, auditEnabledQuery, auditEventTypesQuery, auditQuery } from "./api";
+import {
+  type AuditEvent,
+  auditEnabledQuery,
+  auditEventTypesQuery,
+  auditQuery,
+  secopsSummaryQuery,
+} from "./api";
 import {
   DECISION_OPTIONS,
   decisionHealth,
@@ -23,6 +30,7 @@ import {
   PAGE_SIZE,
   rangeLabel,
 } from "./audit-logic";
+import { SecOpsPanel } from "./secops-panel";
 
 const route = getRouteApi("/_admin/audit");
 const timeShort = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
@@ -51,9 +59,14 @@ export function AuditPage() {
     skip: search.page * PAGE_SIZE,
     limit: PAGE_SIZE,
   };
-  const list = useQuery({ ...auditQuery(filters), placeholderData: keepPreviousData });
-  const types = useQuery(auditEventTypesQuery);
-  const enabled = useQuery(auditEnabledQuery);
+  const list = useQuery({
+    ...auditQuery(filters),
+    placeholderData: keepPreviousData,
+    enabled: search.tab === "log",
+  });
+  const types = useQuery({ ...auditEventTypesQuery, enabled: search.tab === "log" });
+  const enabled = useQuery({ ...auditEnabledQuery, enabled: search.tab === "log" });
+  const secopsSummary = useQuery(secopsSummaryQuery(24));
 
   const set = (patch: Partial<typeof search>) =>
     navigate({ search: (prev) => ({ ...prev, ...patch }), replace: true });
@@ -131,181 +144,212 @@ export function AuditPage() {
   return (
     <Page>
       <PageHeader
-        title="Audit history"
-        description="Who did what, and what the gateway allowed or refused. Newest first."
+        title="Audit & SecOps"
+        description="Audit event trail and correlated AI security incident timelines."
         actions={
-          <Button onClick={() => list.refetch()} loading={list.isFetching && !list.isPending}>
-            <RefreshCw aria-hidden /> Refresh
-          </Button>
+          search.tab === "log" ? (
+            <Button onClick={() => list.refetch()} loading={list.isFetching && !list.isPending}>
+              <RefreshCw aria-hidden /> Refresh
+            </Button>
+          ) : undefined
         }
       />
 
-      {enabled.data === false && (
-        <div
-          role="status"
-          className="rounded-panel border border-warn/40 bg-warn-soft p-4 text-sm text-ink"
-        >
-          <p className="font-semibold">Audit logging is off</p>
-          <p className="mt-1 text-ink-muted">
-            Events are not being saved. Turn on ENABLE_AUDIT_DB under{" "}
-            <a href="/settings?tab=compliance" className="font-medium text-accent-fg underline">
-              Settings, Compliance
-            </a>
-            .
-          </p>
-        </div>
-      )}
+      <Tabs
+        value={search.tab}
+        onValueChange={(tab) => set({ tab })}
+        tabs={[
+          { value: "log" as const, label: "Audit log" },
+          {
+            value: "secops" as const,
+            label: "SecOps incidents",
+            count: secopsSummary.data?.open_incidents,
+          },
+        ]}
+        label="Audit sections"
+      />
 
-      <Panel>
-        <form
-          aria-label="Filter audit events"
-          onSubmit={(e) => e.preventDefault()}
-          className="grid gap-3 border-b border-hairline p-4 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))] md:items-start"
-        >
-          <Field label="Search" hint="Identity, resource or IP.">
-            {(p) => (
-              <Input
-                {...p}
-                type="search"
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                maxLength={200}
-                placeholder="Search events"
+      {search.tab === "secops" ? (
+        <div role="tabpanel" aria-label="SecOps incidents">
+          <SecOpsPanel />
+        </div>
+      ) : (
+        <div role="tabpanel" aria-label="Audit log" className="space-y-4">
+          {enabled.data === false && (
+            <div
+              role="status"
+              className="rounded-panel border border-warn/40 bg-warn-soft p-4 text-sm text-ink"
+            >
+              <p className="font-semibold">Audit logging is off</p>
+              <p className="mt-1 text-ink-muted">
+                Events are not being saved. Turn on ENABLE_AUDIT_DB under{" "}
+                <a href="/settings?tab=compliance" className="font-medium text-accent-fg underline">
+                  Settings, Compliance
+                </a>
+                .
+              </p>
+            </div>
+          )}
+
+          <Panel>
+            <form
+              aria-label="Filter audit events"
+              onSubmit={(e) => e.preventDefault()}
+              className="grid gap-3 border-b border-hairline p-4 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))] md:items-start"
+            >
+              <Field label="Search" hint="Identity, resource or IP.">
+                {(p) => (
+                  <Input
+                    {...p}
+                    type="search"
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    maxLength={200}
+                    placeholder="Search events"
+                  />
+                )}
+              </Field>
+              <Field label="Event">
+                {(p) => (
+                  <Select
+                    {...p}
+                    value={search.event}
+                    onChange={(e) => set({ event: e.target.value, page: 0 })}
+                  >
+                    <option value="">All events</option>
+                    {(types.data ?? []).map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                    {search.event && !(types.data ?? []).includes(search.event) && (
+                      <option value={search.event}>{search.event}</option>
+                    )}
+                  </Select>
+                )}
+              </Field>
+              <Field label="Decision">
+                {(p) => (
+                  <Select
+                    {...p}
+                    value={search.decision}
+                    onChange={(e) =>
+                      set({ decision: e.target.value as typeof search.decision, page: 0 })
+                    }
+                  >
+                    {DECISION_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
+              <Field label="Time">
+                {(p) => (
+                  <Select
+                    {...p}
+                    value={search.hours}
+                    onChange={(e) => set({ hours: e.target.value as typeof search.hours, page: 0 })}
+                  >
+                    {HOUR_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
+              <div className="flex items-center justify-between gap-3 md:col-span-4">
+                <Checkbox
+                  label="Include routine allowed requests"
+                  checked={search.routine}
+                  onChange={(e) => set({ routine: e.target.checked, page: 0 })}
+                />
+                {(search.q ||
+                  search.event ||
+                  search.decision ||
+                  search.routine ||
+                  search.hours !== "24h") && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setText("");
+                      set({
+                        q: "",
+                        event: "",
+                        decision: "",
+                        hours: "24h",
+                        routine: false,
+                        page: 0,
+                      });
+                    }}
+                  >
+                    Clear filters
+                  </Button>
+                )}
+              </div>
+            </form>
+
+            {failed ? (
+              <div role="alert" className="flex flex-wrap items-center gap-3 p-6 text-sm">
+                <TriangleAlert className="size-4 text-down" aria-hidden />
+                <span className="text-ink">
+                  Couldn't load audit events (
+                  {failed instanceof ApiError ? failed.message : "network error"}).
+                </span>
+                <Button size="sm" onClick={() => list.refetch()}>
+                  Try again
+                </Button>
+              </div>
+            ) : list.isPending ? (
+              <div className="grid gap-2 p-4">
+                <Skeleton className="h-8" />
+                <Skeleton className="h-8" />
+                <Skeleton className="h-8" />
+              </div>
+            ) : (
+              <DataTable
+                caption="Audit events"
+                rows={list.data?.items}
+                rowKey={(e) => String(e.id)}
+                columns={columns}
+                pageSize={PAGE_SIZE}
+                empty={
+                  <EmptyState title="No audit events match these filters.">
+                    Widen the time range, or tick "Include routine allowed requests".
+                  </EmptyState>
+                }
               />
             )}
-          </Field>
-          <Field label="Event">
-            {(p) => (
-              <Select
-                {...p}
-                value={search.event}
-                onChange={(e) => set({ event: e.target.value, page: 0 })}
-              >
-                <option value="">All events</option>
-                {(types.data ?? []).map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))}
-                {search.event && !(types.data ?? []).includes(search.event) && (
-                  <option value={search.event}>{search.event}</option>
-                )}
-              </Select>
-            )}
-          </Field>
-          <Field label="Decision">
-            {(p) => (
-              <Select
-                {...p}
-                value={search.decision}
-                onChange={(e) =>
-                  set({ decision: e.target.value as typeof search.decision, page: 0 })
-                }
-              >
-                {DECISION_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </Field>
-          <Field label="Time">
-            {(p) => (
-              <Select
-                {...p}
-                value={search.hours}
-                onChange={(e) => set({ hours: e.target.value as typeof search.hours, page: 0 })}
-              >
-                {HOUR_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </Field>
-          <div className="flex items-center justify-between gap-3 md:col-span-4">
-            <Checkbox
-              label="Include routine allowed requests"
-              checked={search.routine}
-              onChange={(e) => set({ routine: e.target.checked, page: 0 })}
-            />
-            {(search.q ||
-              search.event ||
-              search.decision ||
-              search.routine ||
-              search.hours !== "24h") && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setText("");
-                  set({ q: "", event: "", decision: "", hours: "24h", routine: false, page: 0 });
-                }}
-              >
-                Clear filters
-              </Button>
-            )}
-          </div>
-        </form>
 
-        {failed ? (
-          <div role="alert" className="flex flex-wrap items-center gap-3 p-6 text-sm">
-            <TriangleAlert className="size-4 text-down" aria-hidden />
-            <span className="text-ink">
-              Couldn't load audit events (
-              {failed instanceof ApiError ? failed.message : "network error"}).
-            </span>
-            <Button size="sm" onClick={() => list.refetch()}>
-              Try again
-            </Button>
-          </div>
-        ) : list.isPending ? (
-          <div className="grid gap-2 p-4">
-            <Skeleton className="h-8" />
-            <Skeleton className="h-8" />
-            <Skeleton className="h-8" />
-          </div>
-        ) : (
-          <DataTable
-            caption="Audit events"
-            rows={list.data?.items}
-            rowKey={(e) => String(e.id)}
-            columns={columns}
-            pageSize={PAGE_SIZE}
-            empty={
-              <EmptyState title="No audit events match these filters.">
-                Widen the time range, or tick "Include routine allowed requests".
-              </EmptyState>
-            }
-          />
-        )}
-
-        {!failed && total > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-4 py-2 text-caption text-ink-muted">
-            <span className="readout">{rangeLabel(search.page * PAGE_SIZE, shown, total)}</span>
-            <div className="flex gap-1">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={search.page <= 0}
-                onClick={() => set({ page: search.page - 1 })}
-              >
-                <ChevronLeft aria-hidden /> Newer
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={search.page >= pages - 1}
-                onClick={() => set({ page: search.page + 1 })}
-              >
-                Older <ChevronRight aria-hidden />
-              </Button>
-            </div>
-          </div>
-        )}
-      </Panel>
+            {!failed && total > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-4 py-2 text-caption text-ink-muted">
+                <span className="readout">{rangeLabel(search.page * PAGE_SIZE, shown, total)}</span>
+                <div className="flex gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={search.page <= 0}
+                    onClick={() => set({ page: search.page - 1 })}
+                  >
+                    <ChevronLeft aria-hidden /> Newer
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={search.page >= pages - 1}
+                    onClick={() => set({ page: search.page + 1 })}
+                  >
+                    Older <ChevronRight aria-hidden />
+                  </Button>
+                </div>
+              </div>
+            )}
+          </Panel>
+        </div>
+      )}
     </Page>
   );
 }

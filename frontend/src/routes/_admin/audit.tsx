@@ -4,6 +4,7 @@ import { AuditPage } from "@/features/audit/audit-page";
 import { atLeast, uiContextQuery } from "@/features/session/api";
 
 const search = z.object({
+  tab: z.enum(["log", "secops"]).catch("log").default("log"),
   q: z.string().max(200).catch("").default(""),
   event: z.string().max(100).catch("").default(""),
   decision: z.enum(["", "allow", "deny", "error"]).catch("").default(""),

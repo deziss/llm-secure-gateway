@@ -83,6 +83,12 @@ services:
     # (entrypoint leaves --loop unset so uvicorn's "auto" picks uvloop).
     - GATEWAY_SERVER=${GATEWAY_SERVER:-granian}
     - GATEWAY_WORKERS=${GATEWAY_WORKERS:-}
+    - CONMAN_URL=${CONMAN_URL:-}
+    - CONMAN_API_KEY=${CONMAN_API_KEY:-}
+    - CONMAN_MASTER_KEY=${CONMAN_MASTER_KEY:-}
+    - CONMAN_TIMEOUT_S=${CONMAN_TIMEOUT_S:-5.0}
+    - CONMAN_AUTO_REMEDIATE_ENABLED=${CONMAN_AUTO_REMEDIATE_ENABLED:-false}
+    - CONMAN_REMEDIATE_COOLDOWN_S=${CONMAN_REMEDIATE_COOLDOWN_S:-300}
     - DATABASE_URL=postgresql+asyncpg://gateway:password@postgres:5432/gateway_db
     # Optional DB scaling knobs (docs/SCALING.md); defaults suit one replica.
     - DATABASE_READ_URL=${DATABASE_READ_URL:-}

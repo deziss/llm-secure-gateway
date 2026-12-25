@@ -42,12 +42,15 @@ export function resolveTab(requested: ObsTab, visible: ObsTab[]): ObsTab {
 /** Maps legacy `/observability?tab=...` queries to the split Observe / Data sources routes. */
 export function legacyObservabilityTarget(tab: string | undefined):
   | { to: "/observe/models"; search?: { view: "models" | "groups" } }
-  | { to: "/observe/infrastructure"; search: { tab: "gpus" | "nodes" | "deployments" | "gateway" } }
+  | {
+      to: "/observe/infrastructure";
+      search: { tab: "gpus" | "nodes" | "deployments" | "gateway" | "port-access" };
+    }
   | { to: "/observe/traces"; search: { tab: "live" | "agents" } }
   | { to: "/observe/alerts"; search: { tab: "incidents" | "rules" | "inbox" } }
   | {
       to: "/data-sources";
-      search: { tab: "gpu-hosts" | "nodes" | "clusters" | "integrations" | "port-access" };
+      search: { tab: "gpu-hosts" | "nodes" | "clusters" | "integrations" };
     } {
   switch (tab) {
     case "groups":
@@ -71,7 +74,7 @@ export function legacyObservabilityTarget(tab: string | undefined):
     case "integrations":
       return { to: "/data-sources", search: { tab: "integrations" } };
     case "port-access":
-      return { to: "/data-sources", search: { tab: "port-access" } };
+      return { to: "/observe/infrastructure", search: { tab: "port-access" } };
     default:
       return { to: "/observe/models" };
   }

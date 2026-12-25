@@ -11,6 +11,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { gpuHistoryQuery } from "@/features/observability/api";
 import { LockedPanel } from "@/features/observability/locked";
 import { LockedInline, ProBadge } from "@/features/observability/pro-gate";
+import { PortAccessTab } from "@/features/observability/tab-alerts";
 import { DeploymentsTab } from "@/features/observability/tab-deployments";
 import { GatewayTab } from "@/features/observability/tab-gateway";
 import { GpusTab, InfrastructureTab } from "@/features/observability/tab-hardware";
@@ -28,6 +29,7 @@ const INFRA_TABS = [
   { value: "nodes", label: "Nodes" },
   { value: "deployments", label: "Deployments" },
   { value: "gateway", label: "Gateway" },
+  { value: "port-access", label: "Port direct access traces" },
 ] as const;
 
 export type InfraTab = (typeof INFRA_TABS)[number]["value"];
@@ -134,7 +136,7 @@ export function InfrastructurePage() {
     <Page>
       <PageHeader
         title="Infrastructure"
-        description="GPU hosts, compute nodes, inference deployments and gateway internals."
+        description="GPU hosts, compute nodes, inference deployments, gateway internals and direct port access traces."
         actions={
           <>
             {data && <Badge>{data.scope === "cluster" ? "cluster" : "replica"}</Badge>}
@@ -171,6 +173,10 @@ export function InfrastructurePage() {
       {tab === "fleet" ? (
         <div role="tabpanel" aria-label={INFRA_TABS.find((t) => t.value === tab)?.label}>
           <FleetControlTab />
+        </div>
+      ) : tab === "port-access" ? (
+        <div role="tabpanel" aria-label={INFRA_TABS.find((t) => t.value === tab)?.label}>
+          <PortAccessTab />
         </div>
       ) : tabLocked ? (
         <div role="tabpanel" aria-label={INFRA_TABS.find((t) => t.value === tab)?.label}>

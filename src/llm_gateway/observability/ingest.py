@@ -490,6 +490,15 @@ async def ingest_agent_push(
                 gpu_mod.publish_deploy_flags(poller._targets, list(poller._servers.values()))
         poller._revision += 1
         _record_hw_samples(host_name, samples_with_gpus)
+        try:
+            from ..services import port_access_service
+
+            port_access_service.record_background_snapshot(
+                list(poller._hosts.values()),
+                list(poller._servers.values()),
+            )
+        except Exception:
+            logger.debug("ingest: port_access background trace recording skipped", exc_info=True)
         await _publish_push_host(host_name, host_state)
 
     with _ack_lock:

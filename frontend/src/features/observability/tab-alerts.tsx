@@ -25,6 +25,7 @@ import { severityHealth, sortIncidents } from "./logic";
 import type {
   AlertRule,
   Incident,
+  PortAccessTrace,
   PortHost,
   PortPeer,
   PortReport,
@@ -547,10 +548,199 @@ function UnattributedGpuLoadPanel({ items }: { items: UnattributedGpuLoad[] }) {
   );
 }
 
+function traceVerdictBadge(trace: PortAccessTrace): {
+  health: "ok" | "warn" | "down" | "idle" | "unknown";
+  label: string;
+} {
+  if (trace.verdict === "unattributed_gpu_load") {
+    return { health: "warn", label: "unattributed GPU" };
+  }
+  const mapped = PEER_VERDICT[trace.verdict];
+  if (mapped) return mapped;
+  return {
+    health: trace.explained ? "idle" : "down",
+    label: trace.verdict.replaceAll("_", " "),
+  };
+}
+
+function DirectPortTracesPanel({ traces }: { traces: PortAccessTrace[] }) {
+  const [onlyUnexplained, setOnlyUnexplained] = useState(false);
+  const [search, setSearch] = useState("");
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return traces.filter((t) => {
+      if (onlyUnexplained && t.explained) return false;
+      if (!q) return true;
+      const hay = [
+        t.host,
+        t.port != null ? String(t.port) : "",
+        t.server ?? "",
+        t.peer_ip ?? "",
+        t.verdict,
+        t.detail ?? "",
+        ...(t.models ?? []),
+        ...(t.worker_pids ?? []).map(String),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [traces, onlyUnexplained, search]);
+
+  const cols: Column<PortAccessTrace>[] = [
+    {
+      id: "time",
+      header: "Time",
+      sortValue: (t) => parseUtc(t.timestamp)?.getTime() ?? 0,
+      cell: (t) => (
+        <div className="whitespace-nowrap">
+          <div className="readout text-sm text-ink">{fmtAge(t.timestamp)}</div>
+          <div className="text-caption text-ink-muted">{when(t.timestamp)}</div>
+        </div>
+      ),
+    },
+    {
+      id: "target",
+      header: "Host : Port",
+      sortValue: (t) => `${t.host}:${t.port ?? 0}`,
+      cell: (t) => (
+        <div className="min-w-36 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-ink">{t.host || "—"}</span>
+            {t.port != null && <span className="readout text-ink-muted">:{t.port}</span>}
+            {t.server && <span className="readout text-caption text-ink-muted">({t.server})</span>}
+          </div>
+          {t.models && t.models.length > 0 && (
+            <div className="readout text-caption text-ink-muted">{t.models.join(", ")}</div>
+          )}
+        </div>
+      ),
+    },
+    {
+      id: "caller",
+      header: "Direct caller / PIDs",
+      sortValue: (t) => t.peer_ip ?? (t.worker_pids ?? []).join(","),
+      cell: (t) => (
+        <div className="space-y-0.5 text-caption">
+          <div className="readout text-sm text-ink">
+            {t.peer_ip ??
+              (t.worker_pids && t.worker_pids.length > 0
+                ? `PIDs ${t.worker_pids.join(", ")}`
+                : "direct host traffic")}
+          </div>
+          <div className="text-ink-muted">
+            {t.access_mode ?? "direct"}
+            {t.egress_ip ? ` · gw egress ${t.egress_ip}` : ""}
+          </div>
+        </div>
+      ),
+    },
+    {
+      id: "verdict",
+      header: "Verdict",
+      sortValue: (t) => t.verdict,
+      cell: (t) => {
+        const badge = traceVerdictBadge(t);
+        return (
+          <div className="space-y-1">
+            <StatusBadge health={badge.health} label={badge.label} />
+            {t.reasons && t.reasons.length > 0 && (
+              <div className="text-caption text-ink-muted">{t.reasons.join(", ")}</div>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      id: "activity",
+      header: "Activity",
+      sortValue: (t) => (t.hits_delta ?? 0) + (t.active_connections ?? 0) + (t.util_pct ?? 0),
+      cell: (t) => (
+        <div className="readout space-y-0.5 text-caption text-ink-muted">
+          {(t.hits_delta ?? 0) > 0 || (t.total_hits ?? 0) > 0 ? (
+            <div className="text-ink">
+              {(t.hits_delta ?? 0) > 0 ? `+${t.hits_delta} hits · ` : ""}
+              {t.total_hits ?? 0} total
+            </div>
+          ) : null}
+          {(t.active_connections ?? 0) > 0 || (t.recent_time_wait ?? 0) > 0 ? (
+            <div>
+              {t.active_connections ?? 0} ESTABLISHED · {t.recent_time_wait ?? 0} TIME_WAIT
+            </div>
+          ) : null}
+          {t.util_pct != null && (
+            <div className="text-warn">
+              {Math.round(t.util_pct)}% GPU util
+              {t.gpu_indices && t.gpu_indices.length > 0
+                ? ` (GPU${t.gpu_indices.join(", GPU")})`
+                : ""}
+            </div>
+          )}
+        </div>
+      ),
+    },
+    {
+      id: "detail",
+      header: "Trace details",
+      cell: (t) => (
+        <div className="max-w-sm space-y-0.5 text-caption text-ink-muted">
+          <p className="text-ink">{t.detail ?? "—"}</p>
+          {t.worker_pids && t.worker_pids.length > 0 && t.peer_ip && (
+            <p className="readout">PIDs: {t.worker_pids.join(", ")}</p>
+          )}
+        </div>
+      ),
+    },
+  ];
+
+  return (
+    <Panel>
+      <PanelHeader
+        title="Recorded direct port access traces"
+        description="Trace events recorded when connections hit host model ports outside the gateway or GPUs run without matching gateway traffic."
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              aria-label="Filter direct access traces"
+              placeholder="Filter host, IP, model, PID…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="h-8 w-52 text-xs"
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant={onlyUnexplained ? "primary" : "secondary"}
+              onClick={() => setOnlyUnexplained((v) => !v)}
+            >
+              {onlyUnexplained ? "Unexplained only" : "All direct traces"}
+            </Button>
+          </div>
+        }
+      />
+      <DataTable
+        caption="Recorded direct port access traces"
+        rows={filtered}
+        columns={cols}
+        rowKey={(t) => t.trace_id}
+        empty={
+          <EmptyState title="No direct port access traces recorded yet">
+            When a caller hits a host model port directly without going through this gateway, trace
+            details (timestamp, host, port, peer IP, socket state, models and worker PIDs) appear
+            here.
+          </EmptyState>
+        }
+      />
+    </Panel>
+  );
+}
+
 export function PortAccessTab() {
   const q = useQuery(portAccessQuery);
   const qc = useQueryClient();
   const report: PortReport | undefined = q.data;
+  const traces = report?.traces ?? [];
   const refresh = async () => {
     qc.setQueryData(
       portAccessQuery.queryKey,
@@ -581,7 +771,7 @@ export function PortAccessTab() {
         </div>
       </div>
       {report && (
-        <dl className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
           <Stat
             label="Ports watched"
             value={`${report.totals.ports_watched} (${report.totals.ports_listening} listening)`}
@@ -589,11 +779,13 @@ export function PortAccessTab() {
           <Stat label="Hits" value={report.totals.hits} />
           <Stat label="Unexplained hits" value={report.totals.hits_unexplained} />
           <Stat label="Gateway-routed" value={report.totals.routed_requests} />
+          <Stat label="Recorded traces" value={report.totals.direct_traces ?? traces.length} />
         </dl>
       )}
       {report && (report.unattributed_gpu_load?.length ?? 0) > 0 && (
         <UnattributedGpuLoadPanel items={report.unattributed_gpu_load ?? []} />
       )}
+      {report && <DirectPortTracesPanel traces={traces} />}
       {report && (report.deployed_servers?.length ?? 0) > 0 && (
         <DeployedServersPortPanel servers={report.deployed_servers ?? []} />
       )}

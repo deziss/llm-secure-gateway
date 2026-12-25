@@ -569,6 +569,16 @@ async def poll_once(
     # Attribution is pure (no I/O). It mutates the process dicts shared with _hosts.
     gpu_mod.attribute_processes(targets, list(_hosts.values()))
     gpu_mod.publish_deploy_flags(targets, list(_servers.values()))
+    if "gpu" in want:
+        try:
+            from ...services import port_access_service
+
+            port_access_service.record_background_snapshot(
+                list(_hosts.values()),
+                list(_servers.values()),
+            )
+        except Exception:
+            logger.debug("port_access background trace recording skipped", exc_info=True)
     if "server" in want:
         record_poll_metrics()
     if is_ldr and mode == "full" and ("gpu" in want or "node" in want):

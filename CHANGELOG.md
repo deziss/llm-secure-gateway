@@ -1,3 +1,13 @@
+## [3.2.0] - 2026-12-25
+
+Release Notes: **`v3.2.0`** introduces the **AI SecOps Incident Correlation Timeline** (`/admin/secops/*`), **Port Direct Access Traces** (`DirectPortTraceStore` moved into **Observe › Infrastructure › Port direct access traces** with background recording and Redis replication), and **Conman (`deziss/conman`) Docker / Swarm / Kubernetes Infrastructure Orchestration** (`/admin/conman/*`, encrypted DB config, container logs/inspect, stacks, K8s workload scale/rollout restart/pod logs, and guarded remediation). No database migration is required.
+
+### ✨ Added
+
+- **AI SecOps Incident Correlation (`services/secops_service.py`, `routers/secops.py`, `audit.py`):** Non-blocking tenant-scoped correlation engine (`(owner_id, run_id|identity|ip)`) grouping prompt injections, guardrail blocks, PII/secret detections, MCP denials/pin mismatches, direct port access, unattributed GPU load, and auth failures into chronological `SecurityIncident` timelines under **System › Audit history**.
+- **Port Direct Access Traces (`services/port_access_service.py`, `observability/collect/poller.py`, `observability/ingest.py`):** Moved the **Port access** view from **Data sources** into **Observe › Infrastructure › Port direct access traces** (`/observe/infrastructure?tab=port-access` with `/data-sources?tab=port-access` redirect compatibility). Added `DirectPortTraceStore` (`MAX_DIRECT_TRACES=500`, `gw:port_access:traces` Redis mirroring), background snapshot recording, `GET /admin/observability/port-access/traces`, and filterable UI trace table.
+- **Conman (`deziss/conman`) Container & Kubernetes Control (`services/conman_client.py`, `routers/conman.py`, `docker-compose*.yml`, `.env.example`):** Added SSRF-hardened Conman integration with Fernet-encrypted DB runtime configuration (`PUT /admin/conman/config`, `POST /admin/conman/test`), container start/stop/restart/logs/inspect, Compose stacks lifecycle, K8s scope detail, pod logs, Deployment/StatefulSet scale & rollout restart, Swarm replica scaling, **Deployments** cross-linking, and cooldown-guarded remediation (`CONMAN_AUTO_REMEDIATE_ENABLED`).
+
 ## [3.1.0] - 2026-12-25
 
 Release Notes: **`v3.1.0`** adds the unified **AI Infrastructure Control Center**, **Cost & Capacity `"auto"` Model Optimizer** (`X-Gateway-Optimizer`), **End-to-End Agent Execution Waterfall** (`POST /v1/agents/steps`), **10-Scenario Automated Failure-Injection Suite**, and **Official Python (`0.2.0`) & TypeScript (`0.1.0`) SDKs** ([docs/SDK.md](docs/SDK.md)). No database migration is required (`alembic_version` stays at `035_throttle_policy`).

@@ -4,7 +4,10 @@ import { InfrastructurePage } from "@/features/observe/infrastructure/infrastruc
 import { atLeast, uiContextQuery } from "@/features/session/api";
 
 const search = z.object({
-  tab: z.enum(["fleet", "gpus", "nodes", "deployments", "gateway"]).catch("fleet").default("fleet"),
+  tab: z
+    .enum(["fleet", "gpus", "nodes", "deployments", "gateway", "port-access"])
+    .catch("fleet")
+    .default("fleet"),
   range: z.enum(["1h", "6h", "24h", "7d", "30d"]).catch("1h").default("1h"),
 });
 

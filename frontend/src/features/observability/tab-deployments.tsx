@@ -1,5 +1,8 @@
-import { Search } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { FileText, RotateCw, Search } from "lucide-react";
 import { useMemo, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm";
 import {
   type Column,
   compareSortValues,
@@ -20,6 +23,12 @@ import type {
   ObsHostModel,
   ObsWorkload,
 } from "@/features/dashboard/fleet";
+import {
+  type ConmanFleetLink,
+  conmanLinksQuery,
+  useConmanContainerAction,
+} from "@/features/observe/fleet-control/api";
+import { ContainerLogsDialog } from "@/features/observe/fleet-control/conman-panels";
 import { atLeast, useUIContext } from "@/features/session/api";
 import { fmtAge } from "@/lib/format";
 import { dashOr, fmtFixed, fmtPctOr } from "./fmt";
@@ -66,6 +75,27 @@ export function DeploymentsTab({
 }) {
   const isAdmin = atLeast(useUIContext(), "admin");
   const d = live.deployments;
+  const confirm = useConfirm();
+  const linksQ = useQuery({ ...conmanLinksQuery, enabled: isAdmin });
+  const containerAction = useConmanContainerAction();
+  const [logTarget, setLogTarget] = useState<{
+    agentId: string;
+    containerId: string;
+    label?: string;
+  } | null>(null);
+
+  const linkByContainer = useMemo(() => {
+    const map = new Map<string, ConmanFleetLink>();
+    for (const lnk of linksQ.data?.links ?? []) {
+      if (lnk.container_name) {
+        map.set(lnk.container_name.toLowerCase(), lnk);
+      }
+      if (lnk.gpu_host && lnk.container_name) {
+        map.set(`${lnk.gpu_host.toLowerCase()}/${lnk.container_name.toLowerCase()}`, lnk);
+      }
+    }
+    return map;
+  }, [linksQ.data]);
 
   const [engineQuery, setEngineQuery] = useState("");
   const [engineKindFilter, setEngineKindFilter] = useState("");
@@ -240,6 +270,58 @@ export function DeploymentsTab({
         </span>
       ),
     },
+    ...(linksQ.data?.configured
+      ? ([
+          {
+            id: "conman",
+            header: "Conman",
+            cell: (c: ObsContainer) => {
+              const lnk =
+                linkByContainer.get(`${c.host.toLowerCase()}/${c.name.toLowerCase()}`) ??
+                linkByContainer.get(c.name.toLowerCase());
+              if (!lnk?.agent_id || !lnk?.container_id) {
+                return <span className="text-caption text-ink-faint">—</span>;
+              }
+              const aid = lnk.agent_id;
+              const cid = lnk.container_id;
+              return (
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setLogTarget({ agentId: aid, containerId: cid, label: c.name })}
+                  >
+                    <FileText className="size-3.5" aria-hidden /> Logs
+                  </Button>
+                  {isAdmin && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      loading={containerAction.isPending}
+                      onClick={() => {
+                        void confirm({
+                          title: `Restart ${c.name}?`,
+                          body: `Restart container ${c.name} on Conman agent ${aid}.`,
+                          confirmLabel: "Restart",
+                        }).then((ok) => {
+                          if (ok)
+                            containerAction.mutate({
+                              agentId: aid,
+                              containerId: cid,
+                              action: "restart",
+                            });
+                        });
+                      }}
+                    >
+                      <RotateCw className="size-3.5" aria-hidden /> Restart
+                    </Button>
+                  )}
+                </div>
+              );
+            },
+          },
+        ] satisfies Column<ObsContainer>[])
+      : []),
   ];
 
   const onSortEngine = (id: string) => setEngineSort((prev) => toggleSort(prev, id));
@@ -550,6 +632,7 @@ export function DeploymentsTab({
         )}
       </Panel>
       {showAdmin && isAdmin && <K8sAdmin />}
+      <ContainerLogsDialog target={logTarget} onClose={() => setLogTarget(null)} />
     </div>
   );
 }

@@ -199,7 +199,7 @@ test("legacy /observability?tab=x redirects to split Observe and Data sources ro
     search: { tab: "integrations" },
   });
   expect(legacyObservabilityTarget("port-access")).toEqual({
-    to: "/data-sources",
+    to: "/observe/infrastructure",
     search: { tab: "port-access" },
   });
   expect(legacyObservabilityTarget(undefined)).toEqual({ to: "/observe/models" });

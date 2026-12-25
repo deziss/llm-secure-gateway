@@ -192,9 +192,17 @@ services:
     # Dynamic routing across multi-backend pools: prefix_aware preserves vLLM KV
     # prefix caches while spilling over to least-loaded hosts via gpu_aware.
     - ROUTING_STRATEGY=${ROUTING_STRATEGY:-prefix_aware}
-    # Predictive GPU-aware throttling (off | observe | throttle | throttle_and_fallback).
+    # Predictive GPU-aware throttling: off | observe | throttle | throttle_and_fallback
     # Defaults to observe so production records decisions without blocking traffic.
     - THROTTLE_MODE=${THROTTLE_MODE:-observe}
+    # Optional Conman (deziss/conman) Docker/Swarm/K8s fleet orchestrator.
+    # Leave CONMAN_URL empty to keep inert; also configurable at runtime in UI.
+    - CONMAN_URL=${CONMAN_URL:-}
+    - CONMAN_API_KEY=${CONMAN_API_KEY:-}
+    - CONMAN_MASTER_KEY=${CONMAN_MASTER_KEY:-}
+    - CONMAN_TIMEOUT_S=${CONMAN_TIMEOUT_S:-5.0}
+    - CONMAN_AUTO_REMEDIATE_ENABLED=${CONMAN_AUTO_REMEDIATE_ENABLED:-false}
+    - CONMAN_REMEDIATE_COOLDOWN_S=${CONMAN_REMEDIATE_COOLDOWN_S:-300}
     - REDIS_URL=${REDIS_URL:-}
     # The admin UI is served by the `frontend` service; the gateway serves API only.
     # Set SERVE_UI=true to have the gateways serve it again (no frontend service needed).

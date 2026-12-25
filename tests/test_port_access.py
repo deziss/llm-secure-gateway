@@ -579,3 +579,209 @@ def test_deployed_servers_map_nginx_direct_and_docker_crosscheck():
     assert unverified_row["access_mode"] == "direct"
     assert unverified_row["docker_match"] is None
     assert unverified_row["cross_check_status"] == "unverified"
+
+
+def test_direct_port_trace_recording_dedupe_and_delta(monkeypatch):
+    svc.clear_traces()
+    monkeypatch.setenv("PORT_ACCESS_TRACE_COOLDOWN_S", "60")
+    try:
+        snapshot = {
+            "servers": [
+                {
+                    "name": "160",
+                    "url": "http://10.7.10.26:13313/v1",
+                    "server_type": "vllm",
+                    "status": "serving",
+                    "loaded_models": ["qwen3.8-flash-next"],
+                }
+            ],
+            "gpu_hosts": [
+                {
+                    "name": "Neysa160",
+                    "url": "http://10.7.10.26:9835",
+                    "port_access": {
+                        "observed_at": "2026-12-24T12:00:00+00:00",
+                        "trusted_ips": ["10.7.10.25/32"],
+                        "totals": {"hits_total": 4, "hits_unapproved": 4, "approved_configured": True},
+                        "ports": [
+                            {
+                                "port": 13313,
+                                "kind": "vllm",
+                                "engines": ["vllm"],
+                                "models": ["qwen3.8-flash-next"],
+                                "listening": True,
+                                "hits": 4,
+                                "hits_unapproved": 4,
+                                "peers": [
+                                    {
+                                        "ip": "10.7.10.99",
+                                        "hits": 4,
+                                        "connections": 4,
+                                        "trusted": False,
+                                        "last_seen": "2026-12-24T12:00:00+00:00",
+                                    }
+                                ],
+                                "active_peers": [
+                                    {"ip": "10.7.10.99", "connections": 2, "last_seen": "2026-12-24T12:00:00+00:00"}
+                                ],
+                                "time_wait_peers": [
+                                    {"ip": "10.7.10.99", "connections": 1, "last_seen": "2026-12-24T12:00:00+00:00"}
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+            "clusters": [],
+        }
+
+        report = _report(snapshot=snapshot)
+        recorded = svc.record_traces_from_report(report)
+        assert len(recorded) == 1
+        t = recorded[0]
+        assert t["host"] == "Neysa160"
+        assert t["port"] == 13313
+        assert t["server"] == "160"
+        assert t["models"] == ["qwen3.8-flash-next"]
+        assert t["peer_ip"] == "10.7.10.99"
+        assert t["verdict"] == svc.VERDICT_UNEXPLAINED
+        assert t["explained"] is False
+        assert t["hits_delta"] == 4
+        assert t["total_hits"] == 4
+        assert t["active_connections"] == 2
+        assert t["recent_time_wait"] == 1
+
+        # Unchanged poll within cooldown should not duplicate the trace.
+        assert svc.record_traces_from_report(report) == []
+
+        # Increasing hits records a new delta trace.
+        snapshot["gpu_hosts"][0]["port_access"]["ports"][0]["hits"] = 7
+        snapshot["gpu_hosts"][0]["port_access"]["ports"][0]["peers"][0]["hits"] = 7
+        report2 = _report(snapshot=snapshot)
+        recorded2 = svc.record_traces_from_report(report2)
+        assert len(recorded2) == 1
+        assert recorded2[0]["hits_delta"] == 3
+        assert recorded2[0]["total_hits"] == 7
+        assert len(svc.get_direct_traces()) == 2
+    finally:
+        svc.clear_traces()
+
+
+def test_direct_port_trace_records_unattributed_gpu_load_background():
+    svc.clear_traces()
+    try:
+        gpu_hosts = [
+            {
+                "name": "Neysa160",
+                "url": "http://10.7.10.26:9835",
+                "gpus": [
+                    {
+                        "index": 0,
+                        "util_pct": 99.0,
+                        "power_w": 293.0,
+                        "processes": [
+                            {"pid": 2798020, "model": "qwen3.8-flash-next", "server": "160"}
+                        ],
+                    }
+                ],
+                "port_access": {
+                    "observed_at": "2026-12-24T12:00:00+00:00",
+                    "trusted_ips": [],
+                    "totals": {"hits_total": 0},
+                    "ports": [
+                        {
+                            "port": 13313,
+                            "models": ["qwen3.8-flash-next"],
+                            "listening": True,
+                            "hits": 0,
+                            "peers": [],
+                            "active_peers": [{"ip": "127.0.0.1", "connections": 1}],
+                        }
+                    ],
+                },
+            }
+        ]
+        servers = [
+            {
+                "name": "160",
+                "url": "http://10.7.10.26:13313/v1",
+                "models": ["qwen3.8-flash-next"],
+            }
+        ]
+        recorded = svc.record_background_snapshot(gpu_hosts, servers)
+        assert recorded
+        kinds = {r["event_type"] for r in svc.get_direct_traces()}
+        assert "unattributed_gpu_load" in kinds
+        assert "active_socket" in kinds
+        gpu_trace = next(r for r in svc.get_direct_traces() if r["event_type"] == "unattributed_gpu_load")
+        assert gpu_trace["worker_pids"] == [2798020]
+        assert gpu_trace["gpu_indices"] == [0]
+        assert gpu_trace["util_pct"] == 99.0
+    finally:
+        svc.clear_traces()
+
+
+@pytest.mark.asyncio
+async def test_port_access_traces_endpoint_and_filtering():
+    svc.clear_traces()
+    try:
+        report = {
+            "hosts": [
+                {
+                    "host": "Neysa160",
+                    "url": "http://10.7.10.26:9835",
+                    "reporting": True,
+                    "egress_ip": "192.168.48.6",
+                    "ports": [
+                        {
+                            "port": 13313,
+                            "models": ["qwen3.8-flash-next"],
+                            "gateway_routed": False,
+                            "routed": {"requests": 0},
+                            "peers": [
+                                {
+                                    "ip": "10.7.10.77",
+                                    "hits": 2,
+                                    "connections": 2,
+                                    "verdict": svc.VERDICT_UNEXPLAINED,
+                                    "explained": False,
+                                    "gateway_routed": False,
+                                    "reasons": ["no_rule_matched"],
+                                },
+                                {
+                                    "ip": "127.0.0.1",
+                                    "hits": 1,
+                                    "connections": 1,
+                                    "verdict": svc.VERDICT_LOCAL,
+                                    "explained": True,
+                                    "gateway_routed": False,
+                                    "reasons": ["local_interface"],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "deployed_servers": [],
+            "unattributed_gpu_load": [],
+        }
+        svc.record_traces_from_report(report)
+
+        async with AsyncClient(transport=ASGITransport(app=_app(Role.VIEWER)), base_url="http://test") as client:
+            assert (await client.get("/admin/observability/port-access/traces")).status_code == 403
+
+        async with AsyncClient(transport=ASGITransport(app=_app(Role.MANAGER)), base_url="http://test") as client:
+            all_resp = await client.get("/admin/observability/port-access/traces")
+            assert all_resp.status_code == 200
+            assert all_resp.json()["total"] == 2
+
+            unexp_resp = await client.get("/admin/observability/port-access/traces?unexplained_only=true")
+            assert unexp_resp.status_code == 200
+            assert unexp_resp.json()["total"] == 1
+            assert unexp_resp.json()["traces"][0]["peer_ip"] == "10.7.10.77"
+
+            other_host = await client.get("/admin/observability/port-access/traces?host=OtherHost")
+            assert other_host.status_code == 200
+            assert other_host.json()["total"] == 0
+    finally:
+        svc.clear_traces()

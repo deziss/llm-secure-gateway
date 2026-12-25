@@ -71,6 +71,30 @@ class AuditLogger:
         # Always write to stdout
         self._log.info(json.dumps(entry))
 
+        # Non-blocking SecOps correlation feed (skip security_incident to prevent recursion)
+        if event_type != "security_incident":
+            try:
+                from .services.secops_service import ingest_audit_event
+
+                meta = metadata if isinstance(metadata, dict) else None
+                owner_id = getattr(user, "owner_id", None)
+                if not owner_id and meta is not None:
+                    owner_id = meta.get("owner_id") or meta.get("owner") or meta.get("tenant_id")
+                if not owner_id and isinstance(user, str) and user.strip():
+                    owner_id = user.strip()
+                ingest_audit_event(
+                    event_type=event_type,
+                    identity=identity,
+                    resource=resource,
+                    decision=decision,
+                    metadata=meta,
+                    ip_address=ip_address,
+                    owner_id=owner_id,
+                    timestamp=entry["timestamp"],
+                )
+            except Exception:
+                logger.debug("SecOps ingestion failed (non-fatal)", exc_info=True)
+
         # Batched DB persistence (if enabled): enqueue, the writer task flushes.
         try:
             loop = asyncio.get_running_loop()

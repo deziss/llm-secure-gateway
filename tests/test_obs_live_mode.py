@@ -87,6 +87,7 @@ ROUTE_CLASS: dict[tuple[str, str], str] = {
     ("PUT", "/servers/{name}/gpu"): LIVE,
     ("GET", "/fleet-control"): LIVE,
     ("GET", "/port-access"): LIVE,
+    ("GET", "/port-access/traces"): LIVE,
     ("POST", "/port-access/explain"): LIVE,
     ("GET", "/port-access/explain"): LIVE,
     # The catalog degrades to the (never gated) Prometheus card without the integrations capability.

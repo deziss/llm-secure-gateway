@@ -12,9 +12,16 @@ const search = z.object({
 
 export const Route = createFileRoute("/_admin/data-sources")({
   validateSearch: search,
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, search: s }) => {
     const ctx = await context.queryClient.ensureQueryData(uiContextQuery);
     if (!atLeast(ctx, "manager")) throw redirect({ to: "/" });
+    if (s.tab === "port-access") {
+      throw redirect({
+        to: "/observe/infrastructure",
+        search: { tab: "port-access", range: "1h" },
+        replace: true,
+      });
+    }
   },
   component: DataSourcesPage,
 });
