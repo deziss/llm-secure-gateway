@@ -240,6 +240,7 @@ async def test_quotas_and_gdpr_delete_tenant(db_session, monkeypatch):
     monkeypatch.setenv("CONTEXT_REDIS_URL", "redis://fake")
     monkeypatch.setattr(store_mod, "_redis_client", r)
     monkeypatch.setattr(store_mod, "_redis_url_used", "redis://fake")
+    monkeypatch.setattr(store_mod, "_redis_disabled_until", 0.0)
 
     await st.upsert_session_state(
         "tenant-a",

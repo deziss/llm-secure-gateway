@@ -625,8 +625,8 @@ class GpuForecaster:
                 _cfg_val(cfg, ("hard_kv_pct", "kv_hard_pct", "hard_kv_cache_pct", "kv_cache_hard_pct"), 90.0),
             ),
             "mem_pct": (
-                _cfg_val(cfg, ("mem_soft_pct", "soft_mem_pct", "soft_vram_pct", "vram_soft_pct"), 85.0),
-                _cfg_val(cfg, ("mem_hard_pct", "hard_mem_pct", "hard_vram_pct", "vram_hard_pct"), 95.0),
+                _cfg_val(cfg, ("mem_soft_pct", "soft_mem_pct", "soft_vram_pct", "vram_soft_pct"), 96.0),
+                _cfg_val(cfg, ("mem_hard_pct", "hard_mem_pct", "hard_vram_pct", "vram_hard_pct"), 99.5),
             ),
             "util_pct": (
                 _cfg_val(cfg, ("util_soft_pct", "soft_util_pct", "soft_gpu_util_pct", "gpu_util_soft_pct"), 85.0),

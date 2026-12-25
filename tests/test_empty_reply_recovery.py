@@ -448,3 +448,40 @@ async def test_reasoning_tokens_surfaced_in_502_error():
     msg = json.loads(await _read(res.response))["error"]["message"]
     assert "reasoning_tokens=200" in msg
     assert "raise max_tokens" in msg
+
+
+def test_default_peek_max_handles_slow_long_context_prefill(monkeypatch):
+    monkeypatch.delenv("EMPTY_REPLY_PEEK_MAX_S", raising=False)
+    assert er.peek_max_seconds() >= 90.0
+
+
+@pytest.mark.asyncio
+async def test_think_tag_only_stream_is_replayed_with_thinking_disabled():
+    assert er.message_is_empty({"choices": [{"message": {"role": "assistant", "content": "<think>only internal thoughts</think>"}}]})
+    assert not er.message_is_empty({"choices": [{"message": {"role": "assistant", "content": "<think>thoughts</think>\nSummary text"}}]})
+
+    vllm_backend = MagicMock()
+    vllm_backend.name = "neysa160"
+    vllm_backend.backend_type = MagicMock(value="vllm")
+
+    first = _sse({"role": "assistant"}, {"content": "<th"}, {"content": "ink>hidden reasoning</think>"})
+    fallback = AsyncMock(return_value=(_json_resp({
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Compacted summary"}, "finish_reason": "stop"}]
+    }), "u2", "c2"))
+
+    with patch("llm_gateway.proxy_helpers.try_backend_with_fallback", fallback):
+        res = await er.retry_if_empty(
+            client="c1",
+            r=_stream_resp(first),
+            used_url="u",
+            body=BODY,
+            path="v1/chat/completions",
+            model="qwen3-coder-next",
+            backend=vllm_backend,
+            headers={},
+        )
+    fallback.assert_awaited_once()
+    sent_body = json.loads(fallback.call_args.args[5])
+    assert sent_body["chat_template_kwargs"] == {"enable_thinking": False}
+    deltas = [c["delta"] for e in _events(await _read(res.response)) for c in e["choices"]]
+    assert {"content": "Compacted summary"} in deltas

@@ -1,6 +1,6 @@
 # LLM Secure Gateway
 
-[![Version](https://img.shields.io/badge/version-2.9.2-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-3.3.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.14+-3776AB.svg?logo=python&logoColor=white)](Dockerfile)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
@@ -66,7 +66,9 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 
 ### 🚀 High-Performance Multi-Backend Routing
 - **Universal Provider Support**: Route requests to Ollama, vLLM clusters, llama.cpp servers, OpenAI, Anthropic, Google Gemini, Groq, or custom self-hosted endpoints.
+- **Cost & Capacity `"auto"` Model Optimizer**: Requests targeting `model="auto"` (or `smart-route` / `auto-router`) are scored across cost, latency, quality, and capacity headroom (`balanced`, `cost_first`, `latency_first`, `quality_first`, `custom` presets plus per-project overrides) while enforcing context-window, tool-calling, vision, and tenant budget constraints (`/admin/optimizer/*`, **Aliases** page, `X-Gateway-Optimizer` header).
 - **Queue-Aware & Least-Busy Dynamic Routing**: Real-time traffic balancing across model replicas factoring in in-flight request counts from `LiveStats`, capacity weights, and rolling latency.
+- **APC-Safe Context Compaction & 90s Empty-Reply Recovery**: In `compact` and `hybrid` modes, Redis Context Manager (`context/manager.py`) defers Tier-1 tool-result clearing until utilization reaches `CONTEXT_BG_SUMMARY_PCT` (`55%`, keeping `CONTEXT_KEEP_RECENT_TOOL_PAIRS=12` in `docker-compose.prod.yml`) so vLLM's Automatic Prefix Cache (APC) stays intact across normal turns. Streaming empty-reply recovery (`services/empty_reply_recovery.py`) peeks up to `EMPTY_REPLY_PEEK_MAX_S=90` s, extracts `<think>`-only blocks, and injects `chat_template_kwargs: {"enable_thinking": false}` on vLLM replays when reasoning produced no visible text.
 - **Native Anthropic Protocol**: Direct `/v1/messages` and `/messages` endpoint supporting Claude Code, Cursor, Cline, and Anthropic SDKs with bidirectional translation to OpenAI/vLLM backends.
 - **Protocol Translation**: Bidirectionally converts between OpenAI and Anthropic formats, including automatic `<think>` reasoning tag filtering.
 - **Images & Audio for Text-Only Models**: a vision model describes screenshots, a speech model transcribes `input_audio` and a TTS model speaks the answer (`message.audio`), so a text-only coding model works with agents that attach images or voice. If a text-only model rejects images, the gateway drops them and retries once instead of failing. Settings › Routing › Media bridges.
@@ -107,7 +109,10 @@ It speaks the **OpenAI** and **Ollama** wire protocols, so most clients need onl
 - **Engine-Aware Efficiency Tracking**: prefix-cache hit ratio and speculative-decoding acceptance scraped from each vLLM/vLLM-production-stack engine's own counters (live and historical), cross-checked against what the engine was *launched* with via the GPU agent's `deploy_flags` — so "no counters" distinguishes disabled-at-launch from version skew. Works across vLLM, Ollama, llama.cpp and Ray-served engines with per-engine attribution.
 - **Arize Phoenix Multi-Tenant Project Isolation**: OpenInference-compliant distributed tracing with decoupled root spans (`gateway-{tenant}-{provider}`) for both OpenAI and native Anthropic `/v1/messages`.
 - **Prometheus & Metrics**: Native `/metrics` endpoint tracking request latency, token throughput, cache hits, error rates, and active connections.
-- **Port Access — see traffic that bypasses the gateway (v1.0.0)**: the GPU agent counts every connection to model-serving ports (direct, nginx, or any proxy) with requester IP and time, and the gateway joins it with its own routing ledger to attribute each hit to an API key, owner and model — or mark it *unexplained*: traffic that reached the model without the gateway. Per-port workload provenance (Docker container, Kubernetes pod, host process) included.
+- **Fleet Control Center & Conman Orchestration**: **Observe › Infrastructure › Control center** (`GET /api/v1/observability/fleet-control`) unifies live GPU host telemetry, process-to-model VRAM attribution, KV-cache/queue metrics, Kubernetes inference workloads, active quarantines, circuit breakers, concurrent agent capacity heuristics (`estimated_max_concurrent_agents`), and deterministic recommendations. When `CONMAN_URL` is configured (via env or encrypted DB settings in the UI), optional **Conman (`deziss/conman`)** integration (`/admin/conman/*`) adds SSRF-guarded Docker/Podman container, Compose stack, Swarm scaling, Kubernetes scope/workload controls, log tailing, `kubectl` hints, and cooldown-guarded remediation.
+- **End-to-End Agent Execution Waterfall**: **Observe › Traces** (`GET /api/v1/observability/agent-runs/{run_id}/timeline`, `POST /v1/agents/steps`) stitches gateway LLM calls, MCP calls, SDK-reported spans (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`), and child subagent runs into a single execution waterfall and chronological event timeline.
+- **SecOps Incident Correlation Timeline**: `SecOpsEngine` (`services/secops_service.py`, `/admin/secops/*`, **System › Audit history**) correlates prompt injections, guardrail blocks, PII/secret detections, MCP tool denials/pin mismatches, direct port access, unattributed GPU load, and auth failures into tenant-scoped `SecurityIncident` timelines across `OWASP-LLM01`, `OWASP-LLM06`, `OWASP-LLM08`, `GOV-POLICY`, and `INFRA-ACCESS`.
+- **Port Access & Port Direct Access Traces (v1.0.0+)**: the GPU agent counts every connection to model-serving ports (direct, nginx, or any proxy) with requester IP and socket state (`ESTABLISHED`, `TIME_WAIT`), and the gateway joins it with its own routing ledger to attribute each hit to an API key, owner and model — or mark it *unexplained*. `DirectPortTraceStore` (`GET /api/v1/observability/port-access/traces`, **Observe › Infrastructure › Port direct access traces**) surfaces live direct/unexplained hits and unattributed GPU load findings (merged across replicas via Redis) and feeds SecOps correlation.
 - **Token-Level Streaming Telemetry**: High-frequency async parser computing real-time prompt, completion, and total token usage on chunked responses.
 - **Spend & Cost Governance**: Dynamic per-model token pricing (USD per 1M tokens), auto-detected provider costs when API keys are added (OpenAI, Anthropic, Gemini, Groq, DeepSeek), custom manual overrides, per-tenant budget ceilings, and monthly spend tracking.
 
@@ -242,6 +247,8 @@ The admin UI runs as its own container (`frontend`: the React build on nginx). I
 ---
 
 ## Client Usage Examples
+
+> **Official SDKs:** First-party Python (`llm-gateway-sdk` `0.2.0` / `deziss_gateway`) and zero-dependency TypeScript (`@deziss/gateway` `0.1.0`) SDKs with automatic `agent_run` waterfall headers, streaming SSE, retries, and typed exceptions are documented in **[docs/SDK.md](docs/SDK.md)**. Drop-in OpenAI and Anthropic SDK clients also work out of the box.
 
 ### Using OpenAI Python SDK
 Set `base_url` to the gateway and supply your Gateway API key:
@@ -450,6 +457,7 @@ The full symptom → cause → fix list lives in **[USER_GUIDE.md §10](USER_GUI
 | [USER_GUIDE.md](USER_GUIDE.md) | Step-by-step walkthrough for backends, spend quotas, failover & troubleshooting |
 | [docs/VLLM_API_SUPPORT.md](docs/VLLM_API_SUPPORT.md) | vLLM integration, supported endpoints, and connection/encoding troubleshooting |
 | [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Complete reference for all REST endpoints, request bodies, and responses |
+| [docs/SDK.md](docs/SDK.md) | Official Python (`llm-gateway-sdk` / `deziss_gateway`) and TypeScript (`@deziss/gateway`) SDKs, plus OpenAI/Anthropic drop-in usage |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | In-depth architectural designs, sequence diagrams, and security models |
 | [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) | Observability: admin page, `/metrics`, GPU agent, export presets and metric reference |
 | [docs/SCALING.md](docs/SCALING.md) | Scaling: gateway replicas + Redis, PgBouncer, streaming read replica, HA failover, pool sizing, verification |

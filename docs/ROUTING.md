@@ -151,3 +151,75 @@ The design follows the warn-then-block escalation that agent runtimes use, such 
 OpenRouter's doom-loop detection and OpenClaw's loop detection. The thresholds are
 more forgiving, because the gateway cannot tell an idempotent call from one the
 client retries on purpose.
+
+---
+
+## `"auto"` Model Optimizer (v3.2.0)
+
+When a client sends `"model": "auto"` (or `"smart-route"` / `"auto-router"`; `_AUTO_MODEL_ALIASES` in `src/llm_gateway/routing/model_optimizer.py` also covers `"optimizer"`, `"optimal"`, `""`, and `"*"`) without pinning an explicit `?provider=`, `resolve_auto_model(...)` invokes the **Intelligent Model Optimizer** whenever `OPTIMIZER_POLICY_JSON.enabled` is `true` (and falls back cleanly to heuristic `routing.complexity` routing if disabled or if no candidate qualifies).
+
+### How candidates are filtered and scored
+
+1. **Hard constraints** — enumerates permitted, healthy (`ok` / `unsupported` / `disabled`), non-quarantined `(backend, model)` pairs with closed circuit breakers, excluding any model blocked by `allowed_models` / `excluded_models` or exceeding:
+   - **Context window**: prompt token estimate (including multimodal parts) plus output token reservation (`max_completion_tokens` / `max_tokens`, default `512`) must fit `ModelMetadata.max_context_tokens` (or server `model_options.max_context`).
+   - **Capabilities**: `supports_tools` when `tools`/`functions`/tool calls are present; `supports_vision` when image content parts are present.
+   - **Cost & budget ceiling**: drops candidates exceeding `max_cost_per_request_usd`, and when `budget_ceiling_steering=true`, excludes paid options that would exceed `remaining_budget_usd` whenever cheaper or `$0.00` local options exist.
+2. **Multi-objective scoring** — normalizes each surviving candidate in `[0, 1]` across four dimensions and ranks by the weighted sum:
+   - **Cost** (`w_cost`): `routing.cost_aware` / `ModelPricing` catalog (local backends score `$0.00`).
+   - **Latency** (`w_latency`): `LiveStats` / backend EWMA latency.
+   - **Quality** (`w_quality`): alignment between request complexity tier (`routing.complexity.classify_complexity`) and `ModelMetadata.quality_tier` (1–5).
+   - **Capacity headroom** (`w_capacity`): live `kv_cache_pct` and queue depth.
+
+### Priority presets & policy API
+
+| Preset | `w_cost` | `w_latency` | `w_quality` | `w_capacity` | Focus |
+|---|---:|---:|---:|---:|---|
+| `balanced` (default) | `0.25` | `0.25` | `0.30` | `0.20` | General-purpose cost/latency/quality balance |
+| `cost_first` | `0.70` | `0.10` | `0.10` | `0.10` | Minimize spend (cost priority) |
+| `latency_first` | `0.10` | `0.70` | `0.10` | `0.10` | Minimize TTFT/response time (latency priority) |
+| `quality_first` | `0.10` | `0.10` | `0.70` | `0.10` | Prefer higher `quality_tier` models (quality priority) |
+| `custom` | user-defined | user-defined | user-defined | user-defined | Normalized custom weights |
+
+Global policy (`SystemSetting` `OPTIMIZER_POLICY_JSON`) and per-project `project_overrides` are managed via `GET /admin/optimizer/policy`, `PUT /admin/optimizer/policy` (admin-only, `cache_bus` invalidated), and dry-run tested with `POST /admin/optimizer/simulate`.
+
+### Diagnostic header (`X-Gateway-Optimizer`)
+
+When the optimizer selects a `(backend, model)` pair, `SpendBasisMiddleware` stamps `X-Gateway-Optimizer` on the response (including SSE streams):
+
+```
+X-Gateway-Optimizer: model=qwen3-30b-fp8; backend=vllm-prod; preset=balanced; complexity=medium; score=0.8420; cost=$0.000000
+```
+
+---
+
+## APC-Safe Context Clearing & Empty-Reply Compaction Recovery (v3.1.0–v3.3.0)
+
+### APC-safe Tier-1 clearing (`src/llm_gateway/context/manager.py`)
+
+In `compact` and `hybrid` Redis Context Manager (RCM) modes, Tier-1 reversible tool-result clearing (`clear_stale_tool_results`) no longer rewrites historical tool outputs on every turn. Instead, it is **gated at `bg_summary_pct`** (default `55%`, configurable `20–95` via `CONTEXT_BG_SUMMARY_PCT` or `PUT /admin/context/settings`):
+
+- **Below `bg_summary_pct`**: historical tool messages stay byte-identical so vLLM's Automatic Prefix Cache (APC) remains warm across multi-turn agent loops and coding agents do not re-read cleared files repeatedly. (`clear_tools` mode still clears immediately.)
+- **At or above `bg_summary_pct`**: large stale tool outputs (`>= blob_min_bytes`, default `2048`) outside the newest `CONTEXT_KEEP_RECENT_TOOL_PAIRS` window (code default `4`, bounded `1–64`; set to `12` in `docker-compose.prod.yml`) are archived and replaced with compact provenance stubs (`[archived ref=ctx_...]`).
+- In `hybrid` mode, Tier-3 retrieved memory blocks are tail-appended right before the final message (`build_epoch_prompt`), preserving the immutable system/conversation prefix for APC.
+
+### Empty-reply recovery & thinking-model handling (`src/llm_gateway/services/empty_reply_recovery.py`)
+
+When an upstream server (such as vLLM or SGLang) returns HTTP `200` with no usable text and no `tool_calls`, empty-reply recovery inspects the reply and replays once if needed (`EMPTY_REPLY_RETRY=true` by default):
+
+- **Extended streaming peek (`EMPTY_REPLY_PEEK_MAX_S=90`)**: holds undecided SSE streams up to `EMPTY_REPLY_HOLD_S` (default `2.0`s) in the request handler, then continues peeking inside `_GuardedStream` while sending `: gateway-keepalive` SSE comments every `EMPTY_REPLY_KEEPALIVE_S` (default `5.0`s) up to `EMPTY_REPLY_PEEK_MAX_S` (default `90.0`s) before releasing slow-thinking streams unchecked.
+- **`<think>`-only detection**: `_visible_outside_think`, `_extract_think_only`, and the streaming `_Peek._feed_content` state machine treat content consisting exclusively of `<think>...</think>` (or an unclosed `<think>` block) with no visible text outside as empty/reasoning-only, recording the inner thought text as reasoning.
+- **Truncated reasoning passthrough**: when `finish_reason == "length"` occurs inside reasoning (`truncated_in_reasoning`), the gateway passes the response/stream through without replaying and stamps `X-Gateway-Empty-Retry: truncated-reasoning`.
+- **Disabling thinking on retry**: when replaying against a `vllm` backend after an empty-reasoning attempt (`first.reasoning` non-empty or `first.reasoning_tokens > 0`) and `chat_template_kwargs` is not already set by the caller, `replay_body` injects `chat_template_kwargs: {"enable_thinking": False}` alongside a fresh `cache_salt` and `temperature >= 0.6` (`REPLAY_MIN_TEMPERATURE`) so the retry produces a direct answer or tool call.
+
+---
+
+## Static vLLM VRAM Threshold Tuning (v3.3.0)
+
+Static vLLM engines commonly pre-allocate 90–95% of physical GPU VRAM at startup via `--gpu-memory-utilization` for KV-cache pools. Earlier adaptive throttling defaults triggered false-positive throttling on idle vLLM hosts whose VRAM stayed above 80–90%.
+
+In `src/llm_gateway/services/throttle_service.py` (`ThrottleConfig`) and `src/llm_gateway/services/gpu_forecaster.py` (`compute_pressure`), the default VRAM pressure thresholds are tuned to:
+
+| Threshold | Env var | Default | Purpose |
+|---|---|---:|---|
+| `soft_vram_pct` | `THROTTLE_SOFT_VRAM_PCT` | `96.0` | Begin soft concurrency shrinking only above typical static vLLM pre-allocation |
+| `hard_vram_pct` | `THROTTLE_HARD_VRAM_PCT` | `99.5` | Engage hard overload protection just ahead of physical GPU OOM |

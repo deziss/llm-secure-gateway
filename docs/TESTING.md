@@ -69,8 +69,14 @@ pytest tests/ -v --tb=short \
 | | `TestAuthService` | SHA-256 hash consistency and uniqueness |
 | | `TestOwnerService` | Fernet encrypt/decrypt roundtrip, key generation |
 | `test_tracking.py` | `TestIPTracking` | Initially empty, recent IPs returned, old IPs filtered (>5 min), `last_seen_seconds_ago` accuracy, middleware dispatch records IP, middleware cleanup of stale IPs |
+| `test_fleet_control.py` | Fleet Control snapshot & API | GPU inventory + VRAM headroom, process-to-model VRAM allocations, model server/TTFT merges, capacity statuses & concurrent agent estimates, K8s replicas/quarantines/circuit breakers, deterministic recommendations, and Community-tier RBAC on `GET /admin/observability/fleet-control` |
+| `test_model_optimizer.py` | `"auto"` Model Optimizer | Prompt token estimation (text + multimodal), `balanced`/`cost_first`/`latency_first`/`quality_first`/`custom` presets, `LiveStats` latency scoring, context/tool/vision exclusions, budget-ceiling local steering, quarantine/permission filtering, policy persistence + `cache_bus` + project overrides, `/admin/optimizer/*` RBAC/CSRF/simulate, and `resolve_auto_model` + `X-Gateway-Optimizer` header |
+| `test_agent_timeline.py` | Agent Execution Waterfall | `normalize_span_kind`, multi-hop waterfall with `model_switch` milestones, `POST /v1/agents/steps` auth/validation & ingestion, partial-flush deduplication + child sub-agent linking, and Pro-gated `GET /admin/observability/agent-runs/{run_id}/timeline` |
+| `test_secops_correlation.py` | SecOps Correlation Engine | Event classification (`OWASP-LLM01`/`06`/`08`, `GOV-POLICY`, `INFRA-ACCESS`), multi-step chronological timeline correlation, window expiration, immediate high/critical incident opening, strict tenant isolation, `MAX_INCIDENTS` bound & thread safety, notification cooldown & escalation, `AuditLogger` integration, and `/admin/secops/*` RBAC/CSRF/audit |
+| `test_conman_integration.py` | Conman Integration | Unconfigured inert behavior, SSRF/cloud-metadata URL validation, `X-API-Key`/`X-Master-Key` header enforcement & secret redaction, fleet/kubectl-hints queries, RBAC/CSRF/audit enforcement, container logs/inspect/actions, Compose stacks, K8s scopes/logs/workloads, Swarm scale, fleet links, and cooldown-guarded remediation |
+| `test_failure_injection.py` | Production failure injection | 10 resilience scenarios: Redis-down rate-limit local fallback, Redis-down `url_ledger` fail-open, `CircuitBreaker` open/recovery, 429 per-model quarantine isolation, 500 quarantine & cooldown recovery, OOM/KV >= 90% `prefix_aware` spillover, stream cancellation `ThrottleController` slot release, DB failure `AsyncSpendWriter` event re-queue, offline license grace lease, and multi-tenant prefix/permission isolation |
 
-**Current count: 2577 unit tests passing (one skipped), collected with the command above.**
+Note: the suite grows with each release; run the pytest command above to see the current collected/passing count.
 
 ### Integration / Smoke Tests (require running gateway + database)
 
@@ -108,6 +114,46 @@ python tests/scripts/verify_gateway.py all
 ./tests/stress_test.sh
 ./tests/stress_test.sh 120 20   # 120s, 20 concurrent
 ```
+
+### SDK Test Suites
+
+#### Python SDK (`sdk/python`)
+
+Tests live in `sdk/python/tests/test_gateway_client.py` and verify `Gateway` / `AsyncGateway` (and `deziss_gateway` aliases), `agent_run` / `handoff` / `child` context propagation, `report_step` (`/v1/agents/steps`), SSE streaming, retries with `Retry-After`, and typed exceptions (`GatewayAuthError`, `GatewayRateLimitError`, `GatewayTimeoutError`, `GatewayError`).
+
+```bash
+pip install -e "./sdk/python[http]" pytest
+pytest sdk/python/tests/ -v
+```
+
+#### TypeScript SDK (`sdk/typescript`)
+
+Tests live in `sdk/typescript/tests/client.test.ts` and run via Node.js's built-in test runner (`node --test`, Node 20+), covering universal `Gateway`, Node `AsyncLocalStorage` helpers (`withAgentRun`, `currentRun`), `reportStep`, SSE streaming, retries, and typed errors.
+
+```bash
+cd sdk/typescript
+npm run typecheck
+npm test
+```
+
+### Frontend Unit & Component Tests (Vitest)
+
+The React admin UI (`frontend/`) uses **Vitest** (`vitest run`) with Testing Library and jsdom (`frontend/vite.config.ts`).
+
+```bash
+cd frontend
+pnpm test
+# Or run a single file:
+pnpm vitest run tests/fleet-control-secops.test.tsx
+```
+
+Recent v3.x observability & infrastructure suites in `frontend/tests/`:
+
+| File | Components / Flows Covered |
+|---|---|
+| `fleet-control-secops.test.tsx` | `FleetControlTab` (KPIs, recommendations, model matrix, GPU inventory, unconfigured Conman state) and `SecOpsPanel` (summary KPIs, incident list, timeline inspection, status transitions) |
+| `port-direct-access-traces.test.tsx` | `PortAccessTab` (`Observe -> Infrastructure -> Port direct access traces`, recorded trace table, unexplained filtering, unattributed GPU load panels, and `totals.direct_traces`) |
+| `conman-panels.test.tsx` | `ConmanDataSourcePanel`, `ConmanConfigDialog` (create/edit/SSRF/remediation toggle), `ContainerLogsDialog`, and `ScopeDetailModal` |
 
 ---
 

@@ -458,3 +458,34 @@ async def test_prepare_context_modes_and_redis_fail_open(db_session: AsyncSessio
     )
     assert p_down.body is not None and p_down.headers.get("X-Gateway-Context-Mode") == "clear_tools"
     assert await db_session.get(ContextBlob, (await store.list_blobs("owner-1", "s-e2e", db=db_session))[0]["ref_id"]) is not None
+
+
+@pytest.mark.asyncio
+async def test_compact_mode_preserves_prefix_below_bg_summary_pct(db_session: AsyncSession):
+    """Below bg_summary_pct, compact mode must not rewrite tool results so vLLM APC stays warm."""
+    store = ContextStore()
+    req = _DummyReq({"x-llm-gateway-session-id": "s-apc"})
+    big = "file contents line\n" * 200
+    body = {
+        "model": "qwen3-coder-next",
+        "messages": [
+            {"role": "system", "content": "System prompt."},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": big},
+            {"role": "user", "content": "Edit AnswerPanel.tsx"},
+        ],
+    }
+    plan = await prepare_context(
+        request=req,
+        body=body,
+        model="qwen3-coder-next",
+        backend=None,
+        session=db_session,
+        owner_id="owner-apc",
+        cfg=ContextConfig(mode="compact", blob_min_bytes=256, keep_recent_tool_pairs=0, bg_summary_pct=55, compact_trigger_pct=65),
+        store=store,
+        max_context_override=262000,
+    )
+    assert not plan.mutated
+    assert plan.body is body
+    assert plan.action == "observe"

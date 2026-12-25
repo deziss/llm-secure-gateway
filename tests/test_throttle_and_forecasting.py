@@ -305,3 +305,31 @@ async def test_admin_throttle_api_rbac_and_validation(db_session, monkeypatch):
     )
     assert p1_clr["effective"]["mode"] == "observe"
     assert p1_clr["sources"]["mode"] == "global"
+
+
+def test_static_vllm_vram_preallocation_does_not_trip_default_hard_throttle():
+    fc = GpuForecaster()
+    cfg = ThrottleConfig(mode="queue")
+    assert cfg.hard_vram_pct >= 99.0
+    fc.ingest_snapshot(
+        {
+            "servers": [{"name": "160", "kv_cache_pct": 12.0, "waiting": 0}],
+            "gpu_hosts": [
+                {
+                    "name": "Neysa160",
+                    "gpus": [
+                        {
+                            "index": 4,
+                            "util_pct": 15.0,
+                            "mem_used_mib": 97900,
+                            "mem_total_mib": 100000,
+                            "temp_c": 45.0,
+                        }
+                    ],
+                }
+            ],
+        },
+        now=100.0,
+    )
+    reading = fc.get_pressure("160", "qwen3-coder-next", gpu_host="Neysa160", cfg=cfg)
+    assert reading.hard_tripped is False

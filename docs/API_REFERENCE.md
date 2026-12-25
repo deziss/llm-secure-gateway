@@ -806,6 +806,215 @@ The live payload (`GET /admin/observability/live`, `/stream`) carries a `deploym
 (per cluster: status, warnings, CRDs found, `workloads` with replicas, restarts, problems, pods and
 engine `metrics`). See [OBSERVABILITY.md](OBSERVABILITY.md#inference-engines-docker-and-kubernetes-deployments).
 
+---
+
+## Observability: Fleet Control, Agent Waterfall & Port Access (v3.1.0–v3.3.0)
+
+### `GET /admin/observability/fleet-control`
+Unified AI Infrastructure Control Center snapshot (manager+ role; available in Community live mode without a Pro license gate). Merges GPU host inventory, process-to-model VRAM allocations, model server health/capacity metrics, Kubernetes workload replicas, active model quarantines, and per-backend circuit-breaker states.
+
+**Response `200`**
+- `generated_at` — UTC ISO 8601 timestamp
+- `summary` — fleet-wide GPU/VRAM totals, `servers_total`, `servers_healthy`, `models_total`, `models_saturated`, `active_quarantines`, `open_circuits`, `total_tok_s`, `total_waiting`, `total_running`
+- `gpu_hosts` — per-host GPU device metrics, temperature, power, XID errors, and headroom
+- `process_allocations` — GPU PIDs attributed to models and servers
+- `models` — per-model matrix including `servers`, `replicas`, `healthy_replicas`, `degraded_replicas`, `kv_cache_pct`, `waiting`, `running`, `queue_depth`, `ttft_p50_ms`, `ttft_p95_ms`, `tok_s`, `tps`, `rps`, `vram_allocated_mb`, `quarantined`, `k8s_ready_replicas`, `k8s_desired_replicas`, `estimated_max_concurrent_agents`, `headroom_pct`, and `capacity_status` (`optimal` | `constrained` | `saturated` | `degraded`)
+- `servers` — per-server status, `circuit_state` (`closed` | `half_open` | `open`), `gpu_host`, queue depth, KV cache %, and `tok_s`
+- `recommendations` — sorted operational findings (`kv_cache_saturated`, `high_queue_depth`, `consolidation_candidate`, `circuit_breaker_open`, `model_quarantined`, `gpu_xid_error`, `gpu_high_temperature`, `high_unattributed_gpu_load`)
+
+### `GET /admin/observability/agent-runs/{run_id}/timeline`
+Execution waterfall for an agent run (manager+ role; requires Pro/Enterprise observability license). `run_id` is truncated to 64 characters; returns `404` for unknown runs.
+
+**Response `200`**
+- `run` — parent `AgentRun` metadata (`run_id`, `agent`, `parent_agent`, `session_key`, `owner_id`, `status`, `requests`, `errors`, `tokens_in`, `tokens_out`, `cost_usd`, `first_ts`, `last_ts`, `handoffs`)
+- `children` — child sub-agent runs linked by `parent_agent` and `session_key`, with `duration_ms`
+- `timeline` — chronological spans (`seq`, `ts`, `offset_ms`, `dur_ms`, `pct_of_total`, `kind`, `agent`, `model`, `server`, `tool`, `status`, `ttft_ms`, `tokens_in`, `tokens_out`, `error`, `model_switched_from`)
+- `events` — milestone markers (`model_switch`, `compaction`, `handoff`, `error`) ordered by `offset_ms`
+- `summary` — aggregated `total_steps`, `total_duration_ms`, `llm_ms`, `mcp_ms`, `tool_ms`, `db_ms`, `other_ms`, `llm_calls`, `mcp_calls`, `tool_calls`, `model_switches`, `errors`, `tokens_in`, `tokens_out`, `cost_usd`, `models_used`
+
+### `POST /v1/agents/steps`
+Ingest a client-side or SDK-reported non-LLM/agent span (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`) into Agent Intelligence. Requires API key authentication (`401` when unauthenticated; `422` when both `name` and `tool` are omitted).
+
+Headers `x-llm-gateway-run-id`, `x-llm-gateway-agent`, `x-llm-gateway-parent-agent`, and `x-llm-gateway-session-id` (or legacy `x-deziss-*` equivalents) take precedence over matching body fields. When `run_id` is omitted, it is derived deterministically from `(owner_id, agent, session_id)` if `session_id` and `agent` are set, or generated as `step-<hex>`.
+
+**Request** (`202 Accepted`)
+```json
+{
+  "name": "search_kb",
+  "kind": "tool",
+  "duration_ms": 42.5,
+  "status": "ok",
+  "run_id": "run-123",
+  "agent": "researcher",
+  "session_id": "chat-42",
+  "model": "llama-3.1-8b",
+  "error": null
+}
+```
+Also accepts `tool` as an alias for `name` and `dur_ms` as an alias for `duration_ms`.
+
+**Response `202`**
+```json
+{ "accepted": true, "run_id": "run-123", "kind": "tool" }
+```
+
+### `GET /admin/observability/port-access`
+Direct and reverse-proxy hits observed by GPU agents on model-serving ports, joined with the gateway's URL ledger (`?refresh=true` bypasses the `PORT_ACCESS_CACHE_TTL` report cache). Requires manager+ role.
+
+The response includes:
+- `hosts` — per-host watched ports, peer IPs, socket counts (`ESTABLISHED`, `TIME_WAIT`), and verdicts (`gateway`, `trusted_proxy`, `trusted_by_agent`, `local`, `unexplained`)
+- `deployed_servers` — ports extracted from registered model servers and classified (`nginx_proxy` vs `direct`) with Docker/Kubernetes cross-checks
+- `unattributed_gpu_load` — GPU workloads showing >= 80% utilization with zero in-flight gateway requests, `< 5` tok/s, and no URL ledger hits in the window
+- `traces` — up to 200 recent direct port access and unattributed GPU load traces from `DirectPortTraceStore` (merged with Redis `gw:port_access:traces` across replicas)
+- `totals` — aggregate counts including `hosts`, `hosts_reporting`, `ports_watched`, `ports_listening`, `hits`, `hits_unapproved`, `hits_unexplained`, `routed_requests`, `unattributed_gpu_load`, `direct_traces`, `by_verdict`, and `hits_cumulative`
+- `allowlist`, `ledger`, `severity`, `explanation`, `cached`
+
+### `GET /admin/observability/port-access/traces`
+Return recently recorded direct port access and unattributed GPU load traces from `DirectPortTraceStore` (merged across replicas via Redis `gw:port_access:traces` when `REDIS_URL` is configured). Requires manager+ role.
+
+| Query parameter | Type | Default | Description |
+|---|---|---|---|
+| `limit` | int | `100` | Maximum traces to return (`1`–`500`) |
+| `host` | string | `null` | Filter by GPU host name (case-insensitive) |
+| `unexplained_only` | bool | `false` | When `true`, return only unexplained / unattributed traces (`explained=false`) |
+
+**Response `200`**
+```json
+{
+  "traces": [
+    {
+      "trace_id": "a1b2c3d4e5f60718",
+      "timestamp": "2026-12-24T12:00:00+00:00",
+      "event_type": "direct_port_hit",
+      "host": "gpu-node-1",
+      "port": 8000,
+      "server": "vllm-prod",
+      "models": ["qwen3-30b-fp8"],
+      "peer_ip": "10.7.10.99",
+      "verdict": "unexplained",
+      "explained": false,
+      "severity": "high",
+      "hits_delta": 4,
+      "total_hits": 4,
+      "active_connections": 2,
+      "recent_time_wait": 1,
+      "socket_states": ["ESTABLISHED", "TIME_WAIT"],
+      "worker_pids": [],
+      "detail": "10.7.10.99 -> gpu-node-1:8000 · +4 hits (total 4) · 2 ESTABLISHED · 1 TIME_WAIT · verdict=unexplained"
+    }
+  ],
+  "total": 1
+}
+```
+
+### `POST /admin/observability/port-access/explain`
+Map a raw API key (`{"key": "sk-gateway-..."}`) to its SHA-256 `key_hash` for correlating token entries in port-access reports (manager+ role). Keeps keys out of URLs and access logs (`GET /admin/observability/port-access/explain?key=...` is kept for compatibility and marked deprecated).
+
+---
+
+## Intelligent Model Optimizer (`/admin/optimizer`)
+
+Routes in `src/llm_gateway/routers/optimizer.py` configure and dry-run `"auto"` / `"smart-route"` / `"auto-router"` multi-objective model selection ([ROUTING.md](ROUTING.md#auto-model-optimizer-v320)).
+
+### `GET /admin/optimizer/policy`
+Return the active global `OptimizerPolicy`, `effective_weights`, and built-in `presets` (`balanced`, `cost_first`, `latency_first`, `quality_first`). Requires manager+ role. Passing `?owner_id=<project_id>` resolves any per-project override for that owner (non-admins must own the project, else `403`) and includes `owner_id` and `global_policy`.
+
+### `PUT /admin/optimizer/policy`
+Validate, persist (`SystemSetting` key `OPTIMIZER_POLICY_JSON`), broadcast cache invalidation across replicas, and audit (`optimizer_policy_updated`) the optimizer policy. Requires **admin** role.
+
+**Request** (partial update)
+```json
+{
+  "enabled": true,
+  "preset": "cost_first",
+  "budget_ceiling_steering": true,
+  "max_cost_per_request_usd": 0.05,
+  "allowed_models": ["qwen3-30b-fp8", "gpt-4o-mini"],
+  "excluded_models": [],
+  "model_metadata": {
+    "qwen3-30b-fp8": { "quality_tier": 4, "max_context_tokens": 32768, "supports_tools": true, "supports_vision": false }
+  },
+  "project_overrides": {
+    "team:ml": { "preset": "quality_first" }
+  }
+}
+```
+Supplying `weights` (`{w_cost, w_latency, w_quality, w_capacity}`) or flat weight fields (`w_cost`, `w_latency`, `w_quality`, `w_capacity`) sets `preset` to `"custom"` unless a preset is specified explicitly (`422` when `preset="custom"` has no weights).
+
+### `POST /admin/optimizer/simulate`
+Dry-run candidate filtering and multi-objective ranking without dispatching an upstream LLM request. Requires manager+ role (non-admins are scoped to their owned projects when `owner_id` is provided).
+
+**Request**
+```json
+{
+  "messages": [{ "role": "user", "content": "Refactor this SQL query." }],
+  "model": "auto",
+  "tools": [],
+  "max_tokens": 512,
+  "owner_id": "team:ml",
+  "preset": "balanced",
+  "remaining_budget_usd": 2.5,
+  "restrict_to_requested_model": false
+}
+```
+
+**Response `200`**
+Returns `selected` (`backend`, `model`, `total_score`, `scores`, `estimated_cost_usd`, `header` matching `X-Gateway-Optimizer`), `preset`, `weights`, `complexity_tier`, `estimated_prompt_tokens`, `requires_tools`, `requires_vision`, `remaining_budget_usd`, `reason`, `candidates`, and `excluded` (with `exclusion_reason`).
+
+---
+
+## SecOps Incident Correlation (`/admin/secops`)
+
+Routes in `src/llm_gateway/routers/secops.py` expose correlated security incident timelines built by `SecOpsEngine` (`src/llm_gateway/services/secops_service.py`). Requires manager+ role.
+
+### `GET /admin/secops/summary`
+Return SecOps incident counts over a lookback window (`?hours=24`, range `1`–`8760`).
+
+### `GET /admin/secops/incidents`
+List correlated security incidents with optional filtering and pagination:
+
+| Query parameter | Type | Default | Description |
+|---|---|---|---|
+| `status` | string | `null` | `open` \| `acknowledged` \| `resolved` \| `false_positive` |
+| `severity` | string | `null` | `low` \| `medium` \| `high` \| `critical` |
+| `category` | string | `null` | e.g. `OWASP-LLM01`, `OWASP-LLM06`, `OWASP-LLM08`, `GOV-POLICY`, `INFRA-ACCESS` |
+| `owner_id` | string | `null` | Filter by tenant / owner ID |
+| `limit` | int | `50` | `1`–`500` |
+| `offset` | int | `0` | `>= 0` |
+
+### `GET /admin/secops/incidents/{incident_id}`
+Retrieve a single incident (`404` if not found), including its chronological `timeline` events, `categories`, `correlation_key`, `notes`, and acknowledgment/resolution metadata.
+
+### `PATCH /admin/secops/incidents/{incident_id}`
+Transition an incident's status (`open` | `acknowledged` | `resolved` | `false_positive`) and optionally attach a `note` (max 2000 chars). Enforces double-submit `X-CSRF-Token` for cookie-authenticated callers and records a `security_incident` audit log entry.
+
+---
+
+## Conman Fleet & Kubernetes Controls (`/admin/conman`)
+
+Optional integration with `deziss/conman` (`src/llm_gateway/routers/conman.py` and `src/llm_gateway/services/conman_client.py`). Inert when `CONMAN_URL` is unset. Mutating endpoints require **admin** role, CSRF token when using cookies, and write audit records (`conman.*`). Read endpoints require **manager+** role.
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `GET /admin/conman/config` | manager+ | Effective DB/env configuration (`configured`, `url`, `has_api_key`, `has_master_key`, `timeout_s`, `auto_remediate_enabled`, `remediate_cooldown_s`, `source`); secrets are never returned |
+| `PUT /admin/conman/config` | admin | Persist runtime config (`url`, `api_key`, `master_key`, `timeout_s` `0.1`–`60.0`, `auto_remediate_enabled`, `remediate_cooldown_s` `60`–`86400`, or `clear: true`); validates `url` against cloud-metadata/SSRF rules and Fernet-encrypts keys |
+| `POST /admin/conman/test` | admin | Probe Conman `GET /api/v1/health` using effective config |
+| `GET /admin/conman/status` | manager+ | Returns `{configured, reachable, health}` |
+| `GET /admin/conman/fleet` | manager+ | Returns `{configured, agents, scopes, replica_groups}` |
+| `GET /admin/conman/links` | manager+ | Cross-links gateway model servers and GPU hosts with Conman agents, containers, and Kubernetes scopes (`{configured, links}`) |
+| `GET /admin/conman/stacks?agent_id=` | manager+ | List Compose/runtime stacks (`{configured, supported, stacks}`); degrades cleanly when upstream Conman lacks `/stacks` |
+| `POST /admin/conman/agents/{agent_id}/stacks/{stack_name}/{action}` | admin | Execute stack lifecycle `action` (`up`, `start`, `stop`, `restart`, `down`) |
+| `GET /admin/conman/agents/{agent_id}/containers` | manager+ | List containers reported by a Conman agent |
+| `GET /admin/conman/agents/{agent_id}/containers/{container_id}/logs?tail=200&since=` | manager+ | Tail bounded container stdout/stderr (`tail` `1`–`2000`) with Conman keys/tokens scrubbed |
+| `GET /admin/conman/agents/{agent_id}/containers/{container_id}/inspect` | manager+ | Runtime inspection details for a container |
+| `POST /admin/conman/agents/{agent_id}/containers/{container_id}/{action}` | admin | Execute container `action` (`start`, `stop`, `restart`) |
+| `GET /admin/conman/scopes/detail?key=` | manager+ | Full Kubernetes scope and workload details |
+| `GET /admin/conman/scopes/logs?key=&pod=&tail=200&container=` | manager+ | Tail bounded Kubernetes pod logs (`tail` `1`–`2000`) with secret scrubbing |
+| `GET /admin/conman/scopes/kubectl-hints?key=&pod=&workload=` | manager+ | Fetch `kubectl` diagnostic hints for a scope/pod/workload |
+| `POST /admin/conman/scopes/workloads/{action}` | admin | Run Kubernetes workload `action` (`scale`, `restart`, `delete_pod`); body `{key, workload, replicas?}` (`replicas` `0`–`100` for `scale`) |
+| `POST /admin/conman/swarm/clusters/{cluster_id}/services/{service_id}/scale` | admin | Scale a Docker Swarm service; body `{"replicas": 0..100}` |
+| `POST /admin/conman/remediate` | admin | Cooldown-guarded restart for a failing inference container or Kubernetes workload; body `{target_key, agent_id?, container_id?, scope_key?, workload?, reason?}` |
+
 
 ## Guardrails, prompt validation & key rotation (v0.20.0)
 

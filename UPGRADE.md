@@ -1,5 +1,30 @@
 # Upgrade Guide
 
+## Upgrading to `3.3.0`: APC-Safe Compaction, 90s Empty-Reply Recovery & VRAM Thresholds
+
+No database migration required (`alembic_version` remains at `035_throttle_policy`). Pull/rebuild `gateway` and `frontend` and restart both.
+
+- **APC-safe Context Compaction (`context/manager.py`)**: In `compact` and `hybrid` modes, Tier-1 tool-result clearing now waits until context utilization reaches `CONTEXT_BG_SUMMARY_PCT` (`55%`), preserving vLLM's Automatic Prefix Cache (APC) across normal turns. `docker-compose.prod.yml` raises `CONTEXT_KEEP_RECENT_TOOL_PAIRS=12` (code default in `config.py` remains `4`).
+- **90s Empty-Reply Recovery (`services/empty_reply_recovery.py`)**: `EMPTY_REPLY_PEEK_MAX_S` defaults to `90` (`90.0` seconds) before releasing held streaming bytes unchecked. Inline `<think>...</think>` reasoning-only `content` is extracted cleanly, and vLLM replays after reasoning-only responses inject `chat_template_kwargs: {"enable_thinking": false}` (when not already set).
+- **Adaptive Throttling VRAM Thresholds (`services/throttle_service.py`, `services/gpu_forecaster.py`)**: Default `ThrottleConfig` thresholds raise `hard_vram_pct=99.5` (from `97.0`) and `soft_vram_pct=96.0` (from `85.0`) to reduce false-positive VRAM throttling on tightly packed inference hosts.
+
+## Upgrading to `3.2.0`: SecOps Timeline, Port Direct Access Traces & Conman Orchestration
+
+No database migration required. Pull/rebuild `gateway` and `frontend` and restart both.
+
+- **Conman (`deziss/conman`) Integration (`services/conman_client.py`, `routers/conman.py`)**: Disabled and inert when `CONMAN_URL` is unset. Configure either via `CONMAN_*` environment variables (`CONMAN_URL`, `CONMAN_API_KEY`, `CONMAN_MASTER_KEY`, `CONMAN_TIMEOUT_S=5.0`, `CONMAN_AUTO_REMEDIATE_ENABLED=false`, `CONMAN_REMEDIATE_COOLDOWN_S=300`) or at runtime from **Observe › Infrastructure › Control center** (`PUT /admin/conman/config`), which encrypts `CONMAN_API_KEY` and `CONMAN_MASTER_KEY` at rest in `SystemSetting` using `ENCRYPTION_KEY`/`GATEWAY_SECRET_KEY`.
+- **SecOps Incident Correlation Timeline (`services/secops_service.py`, `routers/secops.py`)**: Automatically correlates high-signal audit events (prompt injections, guardrail blocks, PII/secret detections, MCP denials/pin mismatches, direct port access, unattributed GPU load, auth failures) into tenant-scoped `SecurityIncident` timelines under **System › Audit history** (`/admin/secops/*`).
+- **Port Direct Access Traces (`DirectPortTraceStore`)**: Exposed at `GET /api/v1/observability/port-access/traces` and **Observe › Infrastructure › Port direct access traces**, with Redis multi-replica trace merging when `REDIS_URL` is set.
+
+## Upgrading to `3.1.0`: Fleet Control Center, Model Optimizer, Agent Waterfall & Official SDKs
+
+No database migration required. Pull/rebuild `gateway` and `frontend` and restart both.
+
+- **Fleet Control Center (`observability/fleet_control.py`, `GET /api/v1/observability/fleet-control`)**: Enabled in **Observe › Infrastructure › Control center** (available in Community live mode) combining GPU/VRAM process attribution, KV/queue telemetry, K8s workloads, quarantines, circuit breakers, and concurrent agent capacity heuristics (`estimated_max_concurrent_agents`).
+- **Cost & Capacity `"auto"` Model Optimizer (`routing/model_optimizer.py`, `/admin/optimizer/*`)**: `model="auto"` / `"smart-route"` / `"auto-router"` now routes via multi-objective optimization (`balanced` preset by default, persisted in `SystemSetting` key `OPTIMIZER_POLICY_JSON`, editable on **Aliases**) with automatic fallback to complexity tier routing if no candidate qualifies.
+- **End-to-End Agent Execution Waterfall (`GET /api/v1/observability/agent-runs/{run_id}/timeline`, `POST /v1/agents/steps`)**: Correlates gateway LLM calls, MCP calls, SDK-reported spans (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`), and child subagent runs under **Observe › Traces**.
+- **Official Python & TypeScript SDKs ([docs/SDK.md](docs/SDK.md))**: Added `llm-gateway-sdk` (`0.2.0`, `llm_gateway_sdk` / `deziss_gateway`) in `sdk/python/` and `@deziss/gateway` (`0.1.0`) in `sdk/typescript/`.
+
 ## Upgrading to `3.0.0`: Rust Default Stack, PostgreSQL 19 & Verified Benchmarks
 
 `v3.0.0` promotes the Rust-backed default runtime (**Granian `2.8.10` + compiled `llm_gateway_core`**), **PostgreSQL 19** (`postgres:19-alpine`), the optional **`--profile rust-proxy`** standalone data plane (`16.8 MB`), zero-sync-SQL hot path (`SPEND_ASYNC_FLUSH`), and dual-licensing docs to GA.

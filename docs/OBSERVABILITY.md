@@ -213,10 +213,11 @@ Observability is split into the **Observe** group (manager+; Alerts requires adm
 |---|---|---|
 | **Observe › Models** (`/observe/models`) | Fleet KPIs, per-model board (worst first) with Groups toggle, click-through to `/observe/models/<server>/<model>` multi-chart drill-down (TTFT, ITL, KV%, queue, tok/s across `1s / 1h / 6h / 24h / 7d / 30d`) | none |
 | **Observe › Reports** (`/reports`) | Server / model / GPU / node tables for `1h`, `24h`, `7d`, `30d` or a custom date-and-time window, a MiB / GB / GiB memory toggle, and a PDF download narrated by a model you pick from the configured generators (falls back to tables-only). See [API_REFERENCE.md § Reports](API_REFERENCE.md#reports-v210) | none (read-only) |
-| **Observe › Infrastructure** (`/observe/infrastructure`) | GPUs (with 1h–30d history), Nodes (with CPU/RAM/disk/net history), Deployments (engines, Docker, K8s), Gateway process metrics | tracemalloc toggle |
-| **Observe › Traces** (`/observe/traces`) | Live in-memory request waterfall + Agent intelligence runs & anomaly comparisons | none |
+| **Observe › Infrastructure** (`/observe/infrastructure`) | Control center (`fleet`), GPUs (with 1h–30d history), Nodes (with CPU/RAM/disk/net history), Deployments (engines, Docker, K8s + Conman links), Gateway process metrics, Port direct access traces (`port-access`) | tracemalloc toggle; Conman actions (admin) |
+| **Observe › Traces** (`/observe/traces`) | Live in-memory request waterfall + Agent intelligence runs, execution waterfall & anomaly comparisons | none |
 | **Observe › Alerts** (`/observe/alerts`) | Firing/resolved incidents, alert rule editor & dry-run test, Com0 notification inbox | rules, Com0 settings, ack, inbox ops |
-| **System › Data sources** (`/data-sources`) | GPU hosts (`pull`/`push` mode + per-host token minting), Node hosts, Kubernetes clusters, Export integrations, Port access | host/cluster/integration CRUD |
+| **Audit › SecOps** (`/audit?tab=secops`) | Correlated AI security incident timelines, severity/status filters, status transitions & notes | incident status updates (manager+) |
+| **System › Data sources** (`/data-sources`) | GPU hosts (`pull`/`push` mode + per-host token minting), Node hosts, Kubernetes clusters, Export integrations, Conman orchestrator config (`/data-sources?tab=port-access` redirects to `/observe/infrastructure?tab=port-access`) | host/cluster/integration/Conman CRUD |
 
 Every percentage appears with its absolute value. A missing value is shown as `—`.
 
@@ -518,7 +519,9 @@ Three default rules (Alerts tab, editable): **Model deployment unhealthy** (k8s 
 degraded, Ray Serve deployment `UNHEALTHY`/`DEPLOY_FAILED`, Docker container restarting, unhealthy or
 exited non-zero, for 2 minutes), **Model deployment restarting**, and **Model container OOMKilled**.
 
-## Port Access (v1.0.0)
+## Port Access & Direct Traces (v1.0.0–v3.3.0)
+
+> **UI location:** **Observe › Infrastructure › Port direct access traces** (`/observe/infrastructure?tab=port-access`). The legacy `/data-sources?tab=port-access` route automatically redirects here (`range=1h`) for backward compatibility.
 
 A model-serving port is a plain HTTP endpoint on the network: anyone who can open
 a TCP connection to it gets the model with no auth, no budget and no audit —
@@ -534,13 +537,31 @@ How it works:
    See `agent/README.md` for the flags and workload provenance
    (container/pod/host detection).
 2. The gateway keeps an in-memory **URL ledger**: every upstream URL it routed
-   to, tagged with the calling key hash, owner, model and the client IP it saw.
+   to, tagged with the calling key hash, owner, model and the client IP it saw
+   (shared across replicas via Redis `gw:url_ledger` when `REDIS_URL` is set).
 3. `/admin/observability/port-access` (manager or admin) joins the two. Each
    requester IP on each watched port gets a verdict — `gateway`,
    `trusted_proxy`, `trusted_by_agent`, `local`, or `unexplained` — with token
    details (key prefix, owner, model, count, last seen) attached by IP match, or
    labelled as port-level candidates when no IP match exists. The panel shows
-   the same, host by host.
+   the same, host by host, alongside a **Deployed model servers · Nginx & direct port map**
+   cross-checked against Docker and Kubernetes workloads.
+4. **Background & live trace recording (`DirectPortTraceStore`)**: `record_background_snapshot`
+   runs on every poller tick (`observability/collect/poller.py`) and agent push ingest
+   (`observability/ingest.py`), as well as during live `/admin/observability/port-access`
+   requests, so bypass traffic is captured even when no browser tab is open.
+   - New direct/unexplained peer hits (`direct_port_hit`, `active_socket`) and unattributed
+     GPU load events (`unattributed_gpu_load`, when GPU utilization is `>= 80%` with
+     `in_flight=0`, `tok/s < 5`, and no routed URL ledger hits in the window) are stored
+     in `DirectPortTraceStore` (thread-safe ring buffer, max `500` entries, deduplicated
+     with `PORT_ACCESS_TRACE_COOLDOWN_S`, default `15`s).
+   - When `REDIS_URL` is set, recorded traces are mirrored asynchronously to Redis list
+     `gw:port_access:traces` (`LPUSH` + `LTRIM 0 499`) and merged on read by
+     `GET /admin/observability/port-access/traces` and `GET /admin/observability/port-access`
+     (`traces` array + `totals.direct_traces`).
+   - Unexplained hits and unattributed GPU load events automatically emit `direct_port_access`
+     and `unattributed_gpu_load` events into the **SecOps** correlation engine (`INFRA-ACCESS`,
+     severity `high`).
 
 An **unexplained** hit is exactly what it says: the agent saw the connection and
 nothing — the ledger, `TRUSTED_PROXY_CIDRS` / `PORT_ACCESS_TRUSTED_PROXY_CIDRS`,
@@ -553,6 +574,7 @@ as evidence but never clears a hit on its own.
 | `PORT_ACCESS_ENABLED` | `true` | Turns the report endpoint and panel data off when false. |
 | `PORT_ACCESS_CACHE_TTL` | `10` | Seconds a built report is reused; `0` disables caching. |
 | `PORT_ACCESS_WINDOW_SECONDS` | `300` | How far back the ledger explains hits. |
+| `PORT_ACCESS_TRACE_COOLDOWN_S` | `15` | Minimum seconds between unchanged continuous direct-access trace records. |
 | `PORT_ACCESS_TRUSTED_PROXY_CIDRS` | — | Extra CIDRs treated as legitimate front-ends (adds to `TRUSTED_PROXY_CIDRS`). |
 
 A host card that says **"agent is not watching ports"** means that host's agent runs without
@@ -570,6 +592,38 @@ here is a correlation hint, not proof.
 Prometheus series: `llm_gpu_port_info`, `llm_gpu_port_hits`,
 `llm_gpu_port_hits_unapproved`, `llm_gpu_port_peer_hits` (labels: `host`,
 `port`, `engine`, `model`, and `ip` for the per-peer series).
+
+## Fleet Control Center (v3.1.0–v3.3.0)
+
+**Observe › Infrastructure › Control center** (`GET /admin/observability/fleet-control`) provides an operational control plane that is enabled in **Community live mode** as well as Pro/Enterprise.
+
+It merges live GPU host telemetry (`poller.get_snapshot()`), process-to-model VRAM allocations, model server metrics (`LiveStats`), Kubernetes workload replicas, active model quarantines, and per-backend circuit-breaker states (`src/llm_gateway/observability/fleet_control.py`):
+
+- **Model Capacity Matrix** — per-model `replicas`, `healthy_replicas`, `degraded_replicas`, `kv_cache_pct`, `waiting`/`running`/`queue_depth`, `ttft_p50_ms`/`ttft_p95_ms`, `tok_s`/`tps`, `rps`, `vram_allocated_mb`, Kubernetes `k8s_ready_replicas`/`k8s_desired_replicas`, `headroom_pct`, `capacity_status` (`optimal` | `constrained` | `saturated` | `degraded`), and `estimated_max_concurrent_agents` (computed from throughput and KV-cache headroom bounds).
+- **Deterministic Recommendations** — prioritized actionable alerts (`critical`, `warn`, `info`) for `kv_cache_saturated` (>= 88% / 95%), `high_queue_depth` (>= 4 / 12 waiting or unbalanced replicas), `consolidation_candidate` (idle models holding >= 4096 MiB VRAM with 0 RPS), `circuit_breaker_open`, `model_quarantined`, `gpu_xid_error`, `gpu_high_temperature` (>= 83 °C / 90 °C), and `high_unattributed_gpu_load`.
+
+## Agent Execution Waterfall (v3.2.0)
+
+Under **Observe › Traces**, expanding an agent run displays its **Execution Waterfall** (`GET /admin/observability/agent-runs/{run_id}/timeline`, Pro/Enterprise):
+
+- **Gantt Timeline & Span Kinds** — renders every recorded `AgentStep` with `offset_ms`, `dur_ms`, and `pct_of_total` across `llm`, `mcp`, `tool`, `db`, `compact`, `handoff`, and `cache` spans, plus linked `children` sub-agent runs.
+- **Milestone Events** — surfaces `model_switch` (with `from_model -> to_model`), `compaction`, `handoff`, and `error` markers along the timeline, along with per-kind timing totals (`llm_ms`, `mcp_ms`, `tool_ms`, `db_ms`, `other_ms`) and `models_used`.
+- **SDK Step Ingestion (`POST /v1/agents/steps`)** — Python (`Gateway.report_step` / `AsyncGateway.report_step`) and TypeScript (`gw.reportStep(...)`) SDKs—or any authenticated client—can post non-LLM tool, DB, MCP, compaction, cache, or handoff spans directly to `POST /v1/agents/steps` (`202 Accepted`) so local tool execution appears alongside gateway-proxied LLM calls in the waterfall.
+
+## SecOps Incident Correlation Timeline (v3.2.0–v3.3.0)
+
+**Audit › SecOps** (`/audit?tab=secops`) displays correlated multi-step security incidents built by `SecOpsEngine` (`src/llm_gateway/services/secops_service.py` and `src/llm_gateway/routers/secops.py`):
+
+- **Correlated Categories** — classifies audit and infrastructure events into `OWASP-LLM01` (`prompt_injection`, `guardrail_block`, `guardrail_flag`), `OWASP-LLM06` (`pii_detected`, `secret_detected`, `guardrail_output_block`), `OWASP-LLM08` (`mcp_tool_denied`, `mcp_tool_pin_mismatch`, `dangerous_tool_args`), `GOV-POLICY` (`policy_eval` denials), and `INFRA-ACCESS` (`direct_port_access`, `unattributed_gpu_load`, `auth_failed`).
+- **Tenant-Scoped Correlation** — groups events strictly per tenant using `(owner_id, run_id)`, `(owner_id, identity)`, and `(owner_id, ip_address)` keys within `SECOPS_CORRELATION_WINDOW_S` (default `300`s). Low/medium single events stage in a pending window until a second correlated event arrives; high/critical events (`secret_detected`, `guardrail_block`, `mcp_tool_pin_mismatch`, `direct_port_access`, `unattributed_gpu_load`) open an incident immediately. Cross-category chaining or 3+ correlated events escalate incident severity.
+- **Notifications & Lifecycle** — deduplicates admin alerts (`llm_gateway.secops.alerts` logger and `security_incident` webhook) per correlation key via `SECOPS_NOTIFICATION_COOLDOWN_S` (default `300`s), firing immediately on severity escalation. Operators can filter by status, severity, category, or tenant and transition incidents (`open` → `acknowledged` → `resolved` / `false_positive`) with notes, writing `security_incident` audit rows.
+
+## Conman Container & Kubernetes Fleet Controls (v3.3.0)
+
+Optional integration with `deziss/conman` (`src/llm_gateway/services/conman_client.py`, `src/llm_gateway/routers/conman.py`) adds container, Compose stack, Swarm, and Kubernetes operational controls inside **Observe › Infrastructure › Control center** and **Deployments**, configured from **System › Data sources**:
+
+- **Configuration & Security** — configured via DB settings (`PUT /admin/conman/config`, Fernet-encrypted secrets) or environment variables (`CONMAN_URL`, `CONMAN_API_KEY` sent via `X-API-Key`, `CONMAN_MASTER_KEY` sent via `X-Master-Key`, `CONMAN_TIMEOUT_S` default `5.0`, `CONMAN_AUTO_REMEDIATE_ENABLED` default `false`, `CONMAN_REMEDIATE_COOLDOWN_S` default `300.0` / min `60.0`). Completely inert when `CONMAN_URL` is unset; validates URLs against SSRF/cloud-metadata hosts and scrubs Conman keys/bearer tokens from error messages and tailed logs.
+- **Fleet Inspection & Lifecycle Actions** — inspects Conman agents, containers (logs, runtime inspect, `start`/`stop`/`restart`), Compose stacks (`up`/`start`/`stop`/`restart`/`down`), Kubernetes scopes (workload detail, bounded pod logs, `kubectl` hints, `scale`/`restart`/`delete_pod`), Docker Swarm service scaling, cross-linked gateway servers (`GET /admin/conman/links`), and cooldown-guarded remediation (`POST /admin/conman/remediate`). All mutating operations require **admin** role and emit `conman.*` audit events.
 
 ## Metric reference
 

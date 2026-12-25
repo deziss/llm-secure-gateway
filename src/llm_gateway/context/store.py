@@ -243,6 +243,12 @@ class ContextStore:
     def _redis(self) -> Any:
         return _get_redis_client(self._redis_url, self._injected_redis)
 
+    def _fail_redis(self, exc: Exception) -> None:
+        if self._injected_redis is None:
+            _mark_redis_failure(exc)
+        else:
+            logger.debug("context store: injected Redis op failed (%s)", exc)
+
     # ------------------------------------------------------------------ #
     # Session state
     # ------------------------------------------------------------------ #
@@ -287,7 +293,7 @@ class ContextStore:
                         "updated_at": data.get("updated_at") or None,
                     }
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
 
         if db is not None:
             row = (
@@ -372,7 +378,7 @@ class ContextStore:
                     saved_total = int(await r.hincrby(k["sess"], "tokens_saved_total", delta) or saved_total)
                 await r.expire(k["sess"], self._ttl_s)
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
 
         if db is not None:
             try:
@@ -468,7 +474,7 @@ class ContextStore:
                 new_total = int(await r.hincrby(k["sess"], "tokens_saved_total", inc) or 0)
                 await r.expire(k["sess"], self._ttl_s)
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
 
         if db is not None and inc > 0:
             try:
@@ -549,7 +555,7 @@ class ContextStore:
                 )
                 promoted = bool(int(res or 0))
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
                 if db is None:
                     return False
 
@@ -613,7 +619,7 @@ class ContextStore:
             ok = await r.set(k["lock"], token, ex=ttl_s, nx=True)
             return token if ok else None
         except Exception as exc:
-            _mark_redis_failure(exc)
+            self._fail_redis(exc)
             return None
 
     async def release_compaction_lock(self, owner_id: str, session_id: str, token: Optional[str]) -> None:
@@ -631,7 +637,7 @@ class ContextStore:
                 if cur == token:
                     await r.delete(k["lock"])
         except Exception as exc:
-            _mark_redis_failure(exc)
+            self._fail_redis(exc)
 
     # ------------------------------------------------------------------ #
     # Immutable event stream & audit events
@@ -655,7 +661,7 @@ class ContextStore:
         try:
             return await r.xadd(k["ev"], encoded, maxlen=maxlen, approximate=True)
         except Exception as exc:
-            _mark_redis_failure(exc)
+            self._fail_redis(exc)
             return None
 
     async def record_event(
@@ -746,7 +752,7 @@ class ContextStore:
                 }, ensure_ascii=False)
                 await r.set(_ref_key(owner_id, ref_id), _encode_redis_blob(envelope), ex=_BLOB_CACHE_TTL_S)
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
 
         if db is not None:
             try:
@@ -797,7 +803,7 @@ class ContextStore:
                             return doc
                         return None
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
 
         if db is not None:
             row = await db.get(ContextBlob, ref_id)
@@ -938,7 +944,7 @@ class ContextStore:
                         to_del.append(f"{k['epoch_prefix']}:{ep}")
                 redis_deleted = int(await r.delete(*to_del) or 0)
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
 
         db_deleted = 0
         if db is not None:
@@ -1024,7 +1030,7 @@ class ContextStore:
                 if keys_to_delete:
                     redis_deleted = int(await r.delete(*keys_to_delete) or 0)
             except Exception as exc:
-                _mark_redis_failure(exc)
+                self._fail_redis(exc)
 
         counts = {
             "events_deleted": 0,

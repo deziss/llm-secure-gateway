@@ -175,8 +175,15 @@ async def prepare_context(
         detail = rel.kind
 
         allow_retrieve_tool = has_context_retrieve_tool(tools)
-        # Tier 1: Reversible tool-result clearing (zero LLM call, APC-safe stub replacement)
-        should_clear = effective.mode in ("clear_tools", "compact", "hybrid")
+        # Tier 1: Reversible tool-result clearing (zero LLM call, APC-safe stub replacement).
+        # In compact / hybrid modes, wait until utilization reaches bg_summary_pct before
+        # rewriting historical tool outputs so vLLM's Automatic Prefix Cache (APC) stays
+        # intact across normal turns and coding agents do not re-read cleared files in loops.
+        should_clear = effective.mode == "clear_tools" or (
+            effective.mode in ("compact", "hybrid")
+            and util_pct is not None
+            and util_pct >= effective.bg_summary_pct
+        )
         if should_clear and sid:
             clear_res = clear_stale_tool_results(
                 out_messages,

@@ -1,3 +1,18 @@
+## [3.3.0] - 2026-12-25
+
+Release Notes: **`v3.3.0`** fixes long-context coding-agent slowdowns & `/compact` `422` failures and refreshes all documentation for `v3.1.0`–`v3.3.0`: **APC-safe Tier-1 tool clearing** (`context/manager.py` gates clearing on `bg_summary_pct` in `compact`/`hybrid` modes; `CONTEXT_KEEP_RECENT_TOOL_PAIRS=12` in `docker-compose.prod.yml`), **90s Empty-Reply & `<think>` recovery** (`EMPTY_REPLY_PEEK_MAX_S=90`, inline `<think>`-only empty detection, `enable_thinking=False` vLLM replay), **static vLLM VRAM threshold tuning** (`soft_vram_pct=96.0`, `hard_vram_pct=99.5`), Context Store test isolation fix, and full docs sync.
+
+### 🐛 Fixed
+
+- **APC-Safe Context Clearing & File Re-Read Loop Prevention (`context/manager.py`, `docker-compose.prod.yml`):** Gated Tier-1 `clear_stale_tool_results()` in `compact` and `hybrid` modes behind `util_pct >= bg_summary_pct` (leaving `clear_tools` immediate) and raised `CONTEXT_KEEP_RECENT_TOOL_PAIRS` default in `docker-compose.prod.yml` from `4` to `12`, keeping vLLM Automatic Prefix Cache intact below summary thresholds even when raising `max_context` / `compact_trigger_pct`.
+- **90s Empty-Reply & `/compact` `422` Recovery (`services/empty_reply_recovery.py`):** Increased `EMPTY_REPLY_PEEK_MAX_S` default from `20.0`s to `90.0`s for 100K+ prefill prompts, updated `message_is_empty` / `_Peek` / `_Empty` to detect inline `<think>...</think>` reasoning-only replies when visible content is empty, and passed `chat_template_kwargs: {"enable_thinking": false}` on vLLM empty-reasoning replays.
+- **Static vLLM VRAM Thresholds (`services/throttle_service.py`, `services/gpu_forecaster.py`):** Raised default `soft_vram_pct` (`85.0 → 96.0`) and `hard_vram_pct` (`97.0 / 95.0 → 99.5`) so vLLM's normal startup VRAM pre-allocation does not trigger `hard_breach` concurrency clamping.
+- **Context Store Redis Backoff Isolation (`context/store.py`):** Scoped `_fail_redis()` so injected test clients never set global `_redis_disabled_until`.
+
+### 📚 Docs
+
+- Updated `README.md`, `UPGRADE.md`, `docs/SDK.md`, `docs/API_REFERENCE.md`, `docs/OBSERVABILITY.md`, `docs/ROUTING.md`, `docs/ARCHITECTURE.md`, `docs/GATEWAY_COMPARISON.md`, and `docs/TESTING.md` for `v3.1.0`–`v3.3.0`.
+
 ## [3.2.0] - 2026-12-25
 
 Release Notes: **`v3.2.0`** introduces the **AI SecOps Incident Correlation Timeline** (`/admin/secops/*`), **Port Direct Access Traces** (`DirectPortTraceStore` moved into **Observe › Infrastructure › Port direct access traces** with background recording and Redis replication), and **Conman (`deziss/conman`) Docker / Swarm / Kubernetes Infrastructure Orchestration** (`/admin/conman/*`, encrypted DB config, container logs/inspect, stacks, K8s workload scale/rollout restart/pod logs, and guarded remediation). No database migration is required.

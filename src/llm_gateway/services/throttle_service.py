@@ -252,8 +252,8 @@ class ThrottleConfig:
     mode: str = "off"
     soft_kv_pct: float = 80.0
     hard_kv_pct: float = 95.0
-    soft_vram_pct: float = 85.0
-    hard_vram_pct: float = 97.0
+    soft_vram_pct: float = 96.0
+    hard_vram_pct: float = 99.5
     soft_util_pct: float = 90.0
     hard_util_pct: float = 99.0
     soft_temp_c: float = 80.0

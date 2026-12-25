@@ -160,11 +160,14 @@ The event loop runs on **uvloop**, and rate limiting / prompt caching use **redi
 
 ```
 services/
-├── config_service.py    ConfigService     — LLM backend CRUD, system settings read
-├── auth_service.py      AuthService       — API key creation, validation, revocation
-├── owner_service.py     OwnerService      — Owner CRUD, provider key encrypt/decrypt
-├── email_service.py     EmailService      — SMTP transactional email (welcome, reset, alerts)
-└── federation_service.py FederationService — Background loop: poll backends, update model lists
+├── config_service.py      ConfigService       — LLM backend CRUD, system settings read
+├── auth_service.py        AuthService         — API key creation, validation, revocation
+├── owner_service.py       OwnerService        — Owner CRUD, provider key encrypt/decrypt
+├── email_service.py       EmailService        — SMTP transactional email (welcome, reset, alerts)
+├── federation_service.py  FederationService   — Background loop: poll backends, update model lists
+├── secops_service.py      SecOpsEngine        — Tenant-scoped security event correlation & timelines
+├── conman_client.py       Conman client       — Optional SSRF-guarded Docker/Swarm/K8s orchestration
+└── port_access_service.py DirectPortTraceStore — Direct/unexplained port & unattributed GPU trace ring buffer
 ```
 
 All services are singletons instantiated at module import time and exposed via `get_*_service()` dependency functions. `OwnerService` raises `RuntimeError` at startup if `ENCRYPTION_KEY` is not set.
@@ -418,4 +421,46 @@ Three read-only sources feed **Observability → Deployments**:
 
 `observability/api.py::build_deployments` merges them into the live payload; gauges are in
 `export/server_gauges.py` and alert samples in `alerts/incidents.py::_add_deployment_samples`.
+
+---
+
+## v3.1–v3.3 Subsystems & Official SDKs
+
+### Cost & Capacity `"auto"` Model Optimizer (`routing/model_optimizer.py`, `routers/optimizer.py`)
+
+When a request targets `model="auto"` (or `smart-route`, `auto-router`, `optimizer`, `optimal`, `*`), `resolve_auto_model()` loads the cached `OptimizerPolicy` (`SystemSetting` key `OPTIMIZER_POLICY_JSON`, `cache_bus`-backed TTL cache `optimizer.policy`) merged with any per-project `ProjectOptimizerOverride`, and delegates to `select_optimal_model_and_backend()`:
+1. **Candidate Enumeration & Hard Constraints**: filters permitted, healthy, non-quarantined `(backend, model)` pairs against estimated context window capacity, tool-calling support, vision support, `max_cost_per_request_usd`, and remaining tenant budget (`budget_ceiling_steering`, preferring `$0.00` local models when budget is tight).
+2. **Multi-Objective Scoring**: scores survivors across normalized `[0, 1]` dimensions — cost (`log1p` scaling via `cost_aware`), latency (`LiveStats`/backend EWMA), quality (`quality_tier` 1–5 + `routing/complexity.py` tier), and capacity headroom (`kv_cache_pct` + queue depth) — using `balanced`, `cost_first`, `latency_first`, `quality_first`, or `custom` weights. Stamps `X-Gateway-Optimizer` on responses and falls back cleanly to heuristic `complexity` routing if disabled or no candidate qualifies.
+3. **Admin & Simulation API (`routers/optimizer.py`)**: `GET/PUT /admin/optimizer/policy` (validated, audited, cache-busted) and `POST /admin/optimizer/simulate` for dry-run candidate/exclusion breakdowns without dispatching upstream calls.
+
+### SecOps Incident Correlation (`services/secops_service.py`, `routers/secops.py`)
+
+`AuditLogger.log()` (`audit.py`) feeds events non-blockingly into `SecOpsEngine.ingest_audit_event()` (skipping `security_incident` to prevent recursion).
+- **Classification & Scoping**: maps events into `OWASP-LLM01` (`prompt_injection`, `guardrail_block`, `guardrail_flag`), `OWASP-LLM06` (`pii_detected`, `secret_detected`, `guardrail_output_block`), `OWASP-LLM08` (`mcp_tool_denied`, `mcp_tool_pin_mismatch`, `dangerous_tool_args`), `GOV-POLICY` (non-allow `policy_eval`), and `INFRA-ACCESS` (`unattributed_gpu_load`, `direct_port_access`, `auth_failed`). Correlation keys are strictly tenant-scoped (`(owner_id, run_id)`, `(owner_id, identity)`, `(owner_id, ip_address)`).
+- **Correlation & Lifecycle**: stages single low/medium events in a pending window (`SECOPS_CORRELATION_WINDOW_S`, default `300s`) and immediately opens a `SecurityIncident` on high/critical single events (`secret_detected`, `guardrail_block`, `mcp_tool_pin_mismatch`, `unattributed_gpu_load`, `direct_port_access`) or >= 2 correlated events, upgrading severity on cross-category chaining. Deduplicates webhook notifications (`security_incident`) by cooldown while escalating immediately on severity increases.
+- **API (`routers/secops.py`)**: `GET /admin/secops/summary`, `GET /admin/secops/incidents`, `GET /admin/secops/incidents/{incident_id}`, and CSRF-protected `PATCH /admin/secops/incidents/{incident_id}` (`open`, `acknowledged`, `resolved`, `false_positive`).
+
+### Fleet Control Center (`observability/fleet_control.py`, `observability/api.py`)
+
+`build_fleet_control_snapshot()` (served at `GET /api/v1/observability/fleet-control`, enabled in Community live mode) joins live `poller.get_snapshot()` data, `get_live_stats().snapshot()`, registered `ModelServer` rows, `k8s_mod.get_snapshot()`, `get_active_quarantines()`, and `get_circuit_breaker().get_status()`.
+- Computes per-model concurrent interactive agent capacity (`estimated_max_concurrent_agents`) from observed/baseline decode throughput (`DEFAULT_SINGLE_STREAM_TPS = 35.0`, `MIN_AGENT_TPS_RATIO = 0.5`, `MIN_AGENT_TPS = 10.0`, `BATCH_SCALE_FACTOR = 4.0`) bounded by KV-cache headroom (`max(0, 100 - kv_cache_pct) / 100`), returning `0` when `healthy_replicas == 0`.
+- Generates deterministic prioritized recommendations (`kv_cache_saturated`, `high_queue_depth`, `consolidation_candidate`, `circuit_breaker_open`, `model_quarantined`, `gpu_xid_error`, `gpu_high_temperature`, `high_unattributed_gpu_load`).
+
+### Conman Infrastructure Orchestration (`services/conman_client.py`, `routers/conman.py`)
+
+Optional integration with `deziss/conman` for live Docker/Podman, Compose stack, Docker Swarm, and Kubernetes scope/workload management (inert when `CONMAN_URL` is unset).
+- **Config & SSRF Security**: reads runtime overrides from `SystemSetting` (`CONMAN_URL`, `CONMAN_API_KEY`, `CONMAN_MASTER_KEY`, `CONMAN_TIMEOUT_S`, `CONMAN_AUTO_REMEDIATE_ENABLED`, `CONMAN_REMEDIATE_COOLDOWN_S`) loaded at startup in `main.py` with env fallbacks. API/master keys are Fernet-encrypted at rest via `secret_crypto.py` and sent via `X-API-Key` / `X-Master-Key` (never `Authorization: Bearer`). `CONMAN_URL` is validated against cloud-metadata hosts (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`) and disallowed IP ranges.
+- **Router (`routers/conman.py`, `/admin/conman/*`)**: manager-scoped reads (`/config`, `/status`, `/fleet`, `/links`, `/stacks`, `/agents/{agent_id}/containers`, container/pod logs & inspect, `/scopes/detail`, `/scopes/kubectl-hints`) and audited admin-only mutations (`PUT /config`, `POST /test`, container `start|stop|restart`, stack `up|start|stop|restart|down`, Swarm `scale`, K8s `scale|restart|delete_pod`, and cooldown-guarded `POST /remediate`).
+
+### Port Direct Access Traces (`DirectPortTraceStore`)
+
+`DirectPortTraceStore` in `services/port_access_service.py` maintains a thread-safe ring buffer (`MAX_DIRECT_TRACES`) fed by `record_from_report()` whenever port-access scans run.
+- Merges peer hit history with live `ESTABLISHED` (`active_peers`) and `TIME_WAIT` (`time_wait_peers`) sockets, recording non-gateway or unexplained direct connections plus `unattributed_gpu_load` findings with watermark/cooldown deduplication.
+- Mirrors recorded traces non-blockingly to Redis for cross-replica reads (`aget_direct_traces()`, served at `GET /api/v1/observability/port-access/traces`), and emits `direct_port_access` and `unattributed_gpu_load` events into `SecOpsEngine`.
+
+### Official SDKs & Agent Execution Waterfall (`sdk/python`, `sdk/typescript`, `routers/agent_steps.py`)
+
+- **Python (`sdk/python/`, package `llm-gateway-sdk` `0.2.0`, importable as `llm_gateway_sdk` or `deziss_gateway`)**: provides sync `Gateway` and async `AsyncGateway` clients (requiring optional `httpx`) alongside zero-dependency `agent_run`, `GatewayRun`, `run_headers`, and `current_run` helpers.
+- **TypeScript (`sdk/typescript/`, package `@deziss/gateway` `0.1.0`)**: zero-dependency Fetch/SSE client for Node 20+, Deno, Bun, Workers, and browsers, plus `@deziss/gateway/node` using `AsyncLocalStorage` (`withAgentRun`) to propagate `x-llm-gateway-run-id`, `x-llm-gateway-agent`, `x-llm-gateway-parent-agent`, and `x-llm-gateway-session-id` across async calls.
+- **Waterfall Correlation**: both SDKs emit run headers on `/v1/*` requests and report non-LLM spans (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`) via `POST /v1/agents/steps` (`routers/agent_steps.py` → `observability/agents.py::record_client_step`), which `GET /api/v1/observability/agent-runs/{run_id}/timeline` joins with gateway/MCP steps and child runs into an end-to-end waterfall. See [docs/SDK.md](SDK.md).
 

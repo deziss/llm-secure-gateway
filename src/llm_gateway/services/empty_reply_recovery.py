@@ -79,7 +79,7 @@ def keepalive_seconds() -> float:
 
 
 def peek_max_seconds() -> float:
-    return _env_float("EMPTY_REPLY_PEEK_MAX_S", 20.0)
+    return _env_float("EMPTY_REPLY_PEEK_MAX_S", 90.0)
 
 
 def enabled() -> bool:
@@ -91,11 +91,35 @@ def applies(path: str, body: Any, status: int) -> bool:
             and "chat/completions" in (path or "") and body.get("n", 1) in (1, None))
 
 
-def _has_text(v: Any) -> bool:
+_THINK_COMPLETE_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+_THINK_OPEN_RE = re.compile(r"<think>.*", re.S | re.I)
+
+
+def _visible_outside_think(text: str) -> str:
+    stripped = _THINK_COMPLETE_RE.sub("", text)
+    stripped = _THINK_OPEN_RE.sub("", stripped)
+    return stripped.strip()
+
+
+def _extract_think_only(text: str) -> str:
+    parts = [m.group(0)[7:-8] for m in _THINK_COMPLETE_RE.finditer(text)]
+    remainder = _THINK_COMPLETE_RE.sub("", text)
+    if "<think>" in remainder.lower():
+        idx = remainder.lower().find("<think>")
+        parts.append(remainder[idx + 7:])
+    return "".join(parts)
+
+
+def _has_text(v: Any, *, ignore_think_only: bool = False) -> bool:
     if isinstance(v, str):
+        if ignore_think_only and "<think>" in v.lower():
+            return bool(_visible_outside_think(v))
         return bool(v.strip())
     if isinstance(v, list):  # content parts
-        return any(_has_text(p.get("text") if isinstance(p, dict) else p) for p in v)
+        return any(
+            _has_text(p.get("text") if isinstance(p, dict) else p, ignore_think_only=ignore_think_only)
+            for p in v
+        )
     return False
 
 
@@ -108,7 +132,7 @@ def message_is_empty(data: Any) -> bool:
         return False
     for ch in choices:
         msg = (ch or {}).get("message") or {}
-        if _has_text(msg.get("content")) or msg.get("tool_calls") or msg.get("function_call"):
+        if _has_text(msg.get("content"), ignore_think_only=True) or msg.get("tool_calls") or msg.get("function_call"):
             return False
     return True
 
@@ -121,6 +145,48 @@ class _Peek:
         self.pending = b""
         self.usable = False
         self.reasoning = 0
+        self._in_think = False
+        self._think_buf = ""
+
+    def _feed_content(self, text: Any) -> None:
+        if not isinstance(text, str) or not text:
+            return
+        if "<" not in text and not self._in_think:
+            if text.strip():
+                self.usable = True
+            return
+        self._think_buf += text
+        while self._think_buf and not self.usable:
+            lower = self._think_buf.lower()
+            if not self._in_think:
+                idx = lower.find("<think>")
+                if idx == -1:
+                    # Wait only if a partial "<think>" prefix sits at the tail.
+                    tail = lower.lstrip()
+                    if tail and "<think>".startswith(tail):
+                        break
+                    if self._think_buf.strip():
+                        self.usable = True
+                    self._think_buf = ""
+                    break
+                before = self._think_buf[:idx]
+                if before.strip():
+                    self.usable = True
+                    self._think_buf = ""
+                    break
+                self._in_think = True
+                self._think_buf = self._think_buf[idx + 7:]
+            else:
+                idx = lower.find("</think>")
+                if idx == -1:
+                    safe = max(0, len(self._think_buf) - 8)
+                    if safe > 0:
+                        self.reasoning += safe
+                        self._think_buf = self._think_buf[safe:]
+                    break
+                self.reasoning += idx
+                self._in_think = False
+                self._think_buf = self._think_buf[idx + 8:]
 
     def feed(self, chunk: bytes) -> None:
         self.buf += chunk
@@ -143,9 +209,13 @@ class _Peek:
                 return
             for ch in ev.get("choices") or []:
                 d = (ch or {}).get("delta") or {}
-                if _has_text(d.get("content")) or d.get("tool_calls") or d.get("function_call"):
+                if d.get("tool_calls") or d.get("function_call"):
                     self.usable = True
                     return
+                if "content" in d:
+                    self._feed_content(d.get("content"))
+                    if self.usable:
+                        return
                 for k in ("reasoning_content", "reasoning"):
                     if isinstance(d.get(k), str):
                         self.reasoning += len(d[k])
@@ -196,11 +266,15 @@ class _Empty:
                 msg = ch.get("message") or {}
                 for k in ("reasoning_content", "reasoning"):
                     info._reason(msg.get(k))
+                raw_c = msg.get("content")
+                if isinstance(raw_c, str) and "<think>" in raw_c.lower() and not _visible_outside_think(raw_c):
+                    info._reason(_extract_think_only(raw_c))
         return info
 
     @classmethod
     def from_sse(cls, raw: bytes) -> "_Empty":
         info = cls()
+        raw_content_parts: list[str] = []
         for line in raw.split(b"\n"):
             line = line.strip()
             if not line.startswith(b"data:"):
@@ -218,6 +292,11 @@ class _Empty:
                 d = ch.get("delta") or {}
                 for k in ("reasoning_content", "reasoning"):
                     info._reason(d.get(k))
+                if isinstance(d.get("content"), str):
+                    raw_content_parts.append(d["content"])
+        joined_content = "".join(raw_content_parts)
+        if joined_content and "<think>" in joined_content.lower() and not _visible_outside_think(joined_content):
+            info._reason(_extract_think_only(joined_content))
         return info
 
     def describe(self) -> str:
@@ -515,6 +594,12 @@ def replay_body(body: dict, backend, first: "Optional[_Empty]" = None) -> dict:
     btype = getattr(getattr(backend, "backend_type", None), "value", getattr(backend, "backend_type", None))
     if str(btype or "").lower() == "vllm":
         rb["cache_salt"] = secrets.token_hex(16)
+        if (
+            first is not None
+            and (bool((first.reasoning or "").strip()) or (first.reasoning_tokens or 0) > 0)
+            and "chat_template_kwargs" not in rb
+        ):
+            rb["chat_template_kwargs"] = {"enable_thinking": False}
     t = rb.get("temperature")
     if not isinstance(t, (int, float)) or t < REPLAY_MIN_TEMPERATURE:
         rb["temperature"] = REPLAY_MIN_TEMPERATURE
