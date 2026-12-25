@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to `3.4.5`: System › Conman, Playgrounds Dropdown & Direct Port Filtering
+
+No database migration required (`alembic_version` remains at `036_permission_requests`). Rebuild/restart `gateway` and `frontend` (and restart `nginx` if using static upstreams).
+
+- **System › Conman (`/conman`)**: Conman moved out of **Observe › Infrastructure › Control center** into its own **System** sidebar entry with `Stacks`, `Servers & containers`, `Kubernetes & Swarm`, and `Configuration` tabs.
+- **Port Direct Access Traces & Dashboard `Direct` Badge**: Gateway self/egress traffic and registered-server GPU-load noise without external callers are excluded by default; external direct callers appear in **Dashboard › Edge connectivity** with a **`Direct`** badge.
+- **Playgrounds & Chat**: `Playgrounds` is now a collapsible sidebar dropdown. **Chat** remembers the last selected options across page switches, adds a **Project** selector, and adds a **Chat history** on/off switch.
+
 ## Upgrading to `3.4.0`: Permission Approval Gate & Upsert Race Safety
 
 Additive database migration **`036_permission_requests`** creates the `permission_request` table (idempotent — skipped if already created via `create_all`). Run `alembic upgrade head` (or let the `migrate` service run on restart), then rebuild/restart `gateway` and `frontend`.
@@ -19,7 +27,7 @@ No database migration required (`alembic_version` remains at `035_throttle_polic
 
 No database migration required. Pull/rebuild `gateway` and `frontend` and restart both.
 
-- **Conman (`deziss/conman`) Integration (`services/conman_client.py`, `routers/conman.py`)**: Disabled and inert when `CONMAN_URL` is unset. Configure either via `CONMAN_*` environment variables (`CONMAN_URL`, `CONMAN_API_KEY`, `CONMAN_MASTER_KEY`, `CONMAN_TIMEOUT_S=5.0`, `CONMAN_AUTO_REMEDIATE_ENABLED=false`, `CONMAN_REMEDIATE_COOLDOWN_S=300`) or at runtime from **Observe › Infrastructure › Control center** (`PUT /admin/conman/config`), which encrypts `CONMAN_API_KEY` and `CONMAN_MASTER_KEY` at rest in `SystemSetting` using `ENCRYPTION_KEY`/`GATEWAY_SECRET_KEY`.
+- **Conman (`deziss/conman`) Integration (`services/conman_client.py`, `routers/conman.py`)**: Disabled and inert when `CONMAN_URL` is unset. Configure either via `CONMAN_*` environment variables (`CONMAN_URL`, `CONMAN_API_KEY`, `CONMAN_MASTER_KEY`, `CONMAN_TIMEOUT_S=5.0`, `CONMAN_AUTO_REMEDIATE_ENABLED=false`, `CONMAN_REMEDIATE_COOLDOWN_S=300`) or at runtime from **System › Conman › Configuration** (`/conman?tab=config`, `PUT /admin/conman/config`), which encrypts `CONMAN_API_KEY` and `CONMAN_MASTER_KEY` at rest in `SystemSetting` using `ENCRYPTION_KEY`/`GATEWAY_SECRET_KEY`.
 - **SecOps Incident Correlation Timeline (`services/secops_service.py`, `routers/secops.py`)**: Automatically correlates high-signal audit events (prompt injections, guardrail blocks, PII/secret detections, MCP denials/pin mismatches, direct port access, unattributed GPU load, auth failures) into tenant-scoped `SecurityIncident` timelines under **System › Audit history** (`/admin/secops/*`).
 - **Port Direct Access Traces (`DirectPortTraceStore`)**: Exposed at `GET /api/v1/observability/port-access/traces` and **Observe › Infrastructure › Port direct access traces**, with Redis multi-replica trace merging when `REDIS_URL` is set.
 

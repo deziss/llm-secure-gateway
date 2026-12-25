@@ -1,3 +1,18 @@
+## [3.4.5] - 2026-12-25
+
+Release Notes: **`v3.4.5`** moves **Conman** into its own **System › Conman** (`/conman`) stack dashboard, turns **Playgrounds** into a collapsible sidebar dropdown with persistent **Chat** settings/history toggle/project selector, filters gateway self/egress traffic & registered-server noise out of **Port direct access traces**, surfaces external direct callers with a **`Direct`** badge in **Dashboard › Edge connectivity**, and removes the project initials avatar badge from **Projects & keys**. No database migration is required.
+
+### ✨ Added
+
+- **Dedicated `System › Conman` Stack Dashboard (`/conman`, `features/conman/conman-page.tsx`, `routes/_admin/conman.tsx`):** Moved Conman out of **Observe › Infrastructure › Control center** into its own **System** sidebar navigation entry (`minRole: "manager"`). Includes a live KPI summary strip (`Servers / agents`, `Active stacks`, `Containers`, `K8s & Swarm`), a **Stacks** dashboard with per-server filtering and lifecycle controls (`Start`, `Restart`, `Stop`, `Down`, `View on server`), **Servers & containers** (expandable container logs/inspect/start/stop/restart), **Kubernetes & Swarm** (scope details, pod logs, rollout restart, scaling, `kubectl` hints), and **Configuration**.
+- **Collapsible `Playgrounds` Sidebar Dropdown & Chat Persistence (`app/shell/nav.ts`, `app/shell/app-shell.tsx`, `features/playground/chat/chat-page.tsx`):** Combined `Playgrounds` (`API tester`, `Chat`, `Embeddings`, `Compare models`) into a collapsible sidebar dropdown (persisted in `localStorage`, auto-expanded on `/playground*` routes). **Chat** now remembers the last selected `provider`, `model`, `projectId`, `system`, `temperature`, `maxTokens`, `streaming`, `vision`, and `historyEnabled` across page switches, adds a **Project** selector (scoping saved history per project), and adds a **Chat history** on/off switch (on: persisted locally and sent as multi-turn context; off: stateless single-turn without saving).
+- **Dashboard `Direct` Caller Badge (`services/port_access_service.py`, `tracking.py`, `features/dashboard/panels.tsx`):** Added `get_direct_caller_ips()` and merged external direct-port callers into `tracking.get_active_ips()` with `direct: true`, displaying a **`Direct`** badge in **Dashboard › Edge connectivity**.
+
+### 🐛 Fixed
+
+- **Exclude Gateway Self/Egress & Registered-Server Noise from Port Direct Access Traces (`services/port_access_service.py`):** `DirectPortTraceStore` now excludes gateway self/egress (`egress_ip`, `verdict == "gateway"`, `"self"` reason) and registered-server `unattributed_gpu_load` entries without external caller IPs by default (both on recording and in `list_traces()`).
+- **Projects & Keys Row Cleanup (`features/projects/projects-page.tsx`):** Removed the initials avatar badge displayed before each project name.
+
 ## [3.4.0] - 2026-12-25
 
 Release Notes: **`v3.4.0`** adds the **Model Permission Approval Gate** (users request model server access with allowed models and justification comments; admins approve, reject, or revoke from **Projects & keys** with optional review notes and audit events) and hardens **backend upsert & concurrent `IntegrityError` race safety** across 7 persistence paths (`OwnerPermission`, `ProviderKey`, `ModelPricing`, `auto_seed_pricing_for_provider`, `McpServer`, `McpOAuthConsent`, and `SystemSetting`). Includes additive migration `036_permission_requests`.

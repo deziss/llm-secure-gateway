@@ -207,15 +207,20 @@ class IPTrackingMiddleware:
 
 
 def get_active_ips() -> list[dict]:
-    """Return all IPs seen within the last 5 minutes, with requester detail."""
+    """Return all IPs seen within the last 5 minutes, with requester detail.
+
+    Also merges external direct-port callers detected by the GPU agent
+    (excluding gateway self/egress traffic) flagged with ``direct: True``.
+    """
     now = time.time()
     cutoff = now - _ACTIVE_WINDOW
     result = []
+    by_display_ip: dict[str, dict] = {}
     for ip, rec in _active_ips.items():
         if rec.last_seen < cutoff:
             continue
         real_ip = rec.real_ip or None
-        result.append({
+        entry = {
             "ip": ip,
             "last_seen_seconds_ago": int(now - rec.last_seen),
             "real_ip": real_ip,
@@ -226,7 +231,25 @@ def get_active_ips() -> list[dict]:
             "last_method": rec.last_method,
             "last_path": rec.last_path,
             "models": list(rec.models),
-        })
+            "direct": False,
+        }
+        result.append(entry)
+        by_display_ip[entry["ip_display"]] = entry
+    try:
+        from .services.port_access_service import get_direct_caller_ips
+
+        for direct_entry in get_direct_caller_ips(window_seconds=int(_ACTIVE_WINDOW)):
+            existing = by_display_ip.get(direct_entry["ip_display"])
+            if existing is not None:
+                existing["direct"] = True
+                for m in direct_entry.get("models") or []:
+                    if m not in existing["models"]:
+                        existing["models"].append(m)
+            else:
+                result.append(direct_entry)
+                by_display_ip[direct_entry["ip_display"]] = direct_entry
+    except Exception:
+        pass
     return result
 
 

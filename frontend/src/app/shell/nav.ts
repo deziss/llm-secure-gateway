@@ -40,6 +40,8 @@ export interface NavItem {
 export interface NavGroup {
   label?: string;
   items: NavItem[];
+  /** Render the group header as a collapsible dropdown in the sidebar. */
+  collapsible?: boolean;
 }
 
 export const NAV: NavGroup[] = [
@@ -99,6 +101,7 @@ export const NAV: NavGroup[] = [
   },
   {
     label: "Playgrounds",
+    collapsible: true,
     items: [
       { label: "API tester", icon: FlaskConical, to: "/playground" },
       { label: "Chat", icon: MessageSquare, to: "/playground/chat" },
@@ -109,6 +112,7 @@ export const NAV: NavGroup[] = [
   {
     label: "System",
     items: [
+      { label: "Conman", icon: Boxes, to: "/conman", minRole: "manager" },
       { label: "Data sources", icon: Database, to: "/data-sources", minRole: "manager" },
       { label: "Users", icon: Users, to: "/users", minRole: "manager" },
       { label: "Audit history", icon: History, to: "/audit", minRole: "manager" },

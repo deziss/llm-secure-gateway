@@ -74,6 +74,7 @@ pytest tests/ -v --tb=short \
 | `test_agent_timeline.py` | Agent Execution Waterfall | `normalize_span_kind`, multi-hop waterfall with `model_switch` milestones, `POST /v1/agents/steps` auth/validation & ingestion, partial-flush deduplication + child sub-agent linking, and Pro-gated `GET /admin/observability/agent-runs/{run_id}/timeline` |
 | `test_secops_correlation.py` | SecOps Correlation Engine | Event classification (`OWASP-LLM01`/`06`/`08`, `GOV-POLICY`, `INFRA-ACCESS`), multi-step chronological timeline correlation, window expiration, immediate high/critical incident opening, strict tenant isolation, `MAX_INCIDENTS` bound & thread safety, notification cooldown & escalation, `AuditLogger` integration, and `/admin/secops/*` RBAC/CSRF/audit |
 | `test_conman_integration.py` | Conman Integration | Unconfigured inert behavior, SSRF/cloud-metadata URL validation, `X-API-Key`/`X-Master-Key` header enforcement & secret redaction, fleet/kubectl-hints queries, RBAC/CSRF/audit enforcement, container logs/inspect/actions, Compose stacks, K8s scopes/logs/workloads, Swarm scale, fleet links, and cooldown-guarded remediation |
+| `test_port_access_direct_filter.py` | Direct Port Access Filtering | Excludes gateway self/egress traffic and registered-server GPU-load noise without external callers; merges external direct caller IPs into `tracking.get_active_ips()` with `direct: true` |
 | `test_failure_injection.py` | Production failure injection | 10 resilience scenarios: Redis-down rate-limit local fallback, Redis-down `url_ledger` fail-open, `CircuitBreaker` open/recovery, 429 per-model quarantine isolation, 500 quarantine & cooldown recovery, OOM/KV >= 90% `prefix_aware` spillover, stream cancellation `ThrottleController` slot release, DB failure `AsyncSpendWriter` event re-queue, offline license grace lease, and multi-tenant prefix/permission isolation |
 
 Note: the suite grows with each release; run the pytest command above to see the current collected/passing count.
@@ -151,7 +152,7 @@ Recent v3.x observability & infrastructure suites in `frontend/tests/`:
 
 | File | Components / Flows Covered |
 |---|---|
-| `fleet-control-secops.test.tsx` | `FleetControlTab` (KPIs, recommendations, model matrix, GPU inventory, unconfigured Conman state) and `SecOpsPanel` (summary KPIs, incident list, timeline inspection, status transitions) |
+| `fleet-control-secops.test.tsx` | `FleetControlTab` (KPIs, recommendations, model matrix, GPU inventory; verifies Conman is not embedded) and `SecOpsPanel` (summary KPIs, incident list, timeline inspection, status transitions) |
 | `port-direct-access-traces.test.tsx` | `PortAccessTab` (`Observe -> Infrastructure -> Port direct access traces`, recorded trace table, unexplained filtering, unattributed GPU load panels, and `totals.direct_traces`) |
 | `conman-panels.test.tsx` | `ConmanDataSourcePanel`, `ConmanConfigDialog` (create/edit/SSRF/remediation toggle), `ContainerLogsDialog`, and `ScopeDetailModal` |
 

@@ -125,6 +125,8 @@ export interface ActiveIp {
   client_tool: string | null;
   request_count: number;
   models: string[];
+  /** True when the IP also/only accessed a host model port directly, bypassing the gateway. */
+  direct?: boolean;
 }
 
 export interface LiveTrafficPoint {

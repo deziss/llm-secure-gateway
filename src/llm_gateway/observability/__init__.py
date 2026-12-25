@@ -11,7 +11,7 @@ import socket
 
 #: Gateway version. main.py re-exports it as ``_VERSION``; kept here to avoid a
 #: circular import (main -> telemetry -> observability -> main).
-VERSION = "3.4.0"
+VERSION = "3.4.5"
 
 _INSTANCE_ID: str | None = None
 

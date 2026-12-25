@@ -18,6 +18,7 @@ import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as AdminIndexRouteImport } from './routes/_admin/index'
 import { Route as AdminAliasesRouteImport } from './routes/_admin/aliases'
 import { Route as AdminAuditRouteImport } from './routes/_admin/audit'
+import { Route as AdminConmanRouteImport } from './routes/_admin/conman'
 import { Route as AdminConnectedAppsRouteImport } from './routes/_admin/connected-apps'
 import { Route as AdminDataSourcesRouteImport } from './routes/_admin/data-sources'
 import { Route as AdminMcpClientsRouteImport } from './routes/_admin/mcp-clients'
@@ -83,6 +84,11 @@ const AdminAliasesRoute = AdminAliasesRouteImport.update({
 const AdminAuditRoute = AdminAuditRouteImport.update({
   id: '/audit',
   path: '/audit',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminConmanRoute = AdminConmanRouteImport.update({
+  id: '/conman',
+  path: '/conman',
   getParentRoute: () => AdminRoute,
 } as any)
 const AdminConnectedAppsRoute = AdminConnectedAppsRouteImport.update({
@@ -207,6 +213,7 @@ export interface FileRoutesByFullPath {
   '/reset-password': typeof ResetPasswordRoute
   '/aliases': typeof AdminAliasesRoute
   '/audit': typeof AdminAuditRoute
+  '/conman': typeof AdminConmanRoute
   '/connected-apps': typeof AdminConnectedAppsRoute
   '/data-sources': typeof AdminDataSourcesRoute
   '/mcp-clients': typeof AdminMcpClientsRoute
@@ -238,6 +245,7 @@ export interface FileRoutesByTo {
   '/reset-password': typeof ResetPasswordRoute
   '/aliases': typeof AdminAliasesRoute
   '/audit': typeof AdminAuditRoute
+  '/conman': typeof AdminConmanRoute
   '/connected-apps': typeof AdminConnectedAppsRoute
   '/data-sources': typeof AdminDataSourcesRoute
   '/mcp-clients': typeof AdminMcpClientsRoute
@@ -272,6 +280,7 @@ export interface FileRoutesById {
   '/reset-password': typeof ResetPasswordRoute
   '/_admin/aliases': typeof AdminAliasesRoute
   '/_admin/audit': typeof AdminAuditRoute
+  '/_admin/conman': typeof AdminConmanRoute
   '/_admin/connected-apps': typeof AdminConnectedAppsRoute
   '/_admin/data-sources': typeof AdminDataSourcesRoute
   '/_admin/mcp-clients': typeof AdminMcpClientsRoute
@@ -307,6 +316,7 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/aliases'
     | '/audit'
+    | '/conman'
     | '/connected-apps'
     | '/data-sources'
     | '/mcp-clients'
@@ -338,6 +348,7 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/aliases'
     | '/audit'
+    | '/conman'
     | '/connected-apps'
     | '/data-sources'
     | '/mcp-clients'
@@ -371,6 +382,7 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/_admin/aliases'
     | '/_admin/audit'
+    | '/_admin/conman'
     | '/_admin/connected-apps'
     | '/_admin/data-sources'
     | '/_admin/mcp-clients'
@@ -469,6 +481,13 @@ declare module '@tanstack/react-router' {
       path: '/audit'
       fullPath: '/audit'
       preLoaderRoute: typeof AdminAuditRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/_admin/conman': {
+      id: '/_admin/conman'
+      path: '/conman'
+      fullPath: '/conman'
+      preLoaderRoute: typeof AdminConmanRouteImport
       parentRoute: typeof AdminRoute
     }
     '/_admin/connected-apps': {
@@ -631,6 +650,7 @@ declare module '@tanstack/react-router' {
 interface AdminRouteChildren {
   AdminAliasesRoute: typeof AdminAliasesRoute
   AdminAuditRoute: typeof AdminAuditRoute
+  AdminConmanRoute: typeof AdminConmanRoute
   AdminConnectedAppsRoute: typeof AdminConnectedAppsRoute
   AdminDataSourcesRoute: typeof AdminDataSourcesRoute
   AdminMcpClientsRoute: typeof AdminMcpClientsRoute
@@ -658,6 +678,7 @@ interface AdminRouteChildren {
 const AdminRouteChildren: AdminRouteChildren = {
   AdminAliasesRoute: AdminAliasesRoute,
   AdminAuditRoute: AdminAuditRoute,
+  AdminConmanRoute: AdminConmanRoute,
   AdminConnectedAppsRoute: AdminConnectedAppsRoute,
   AdminDataSourcesRoute: AdminDataSourcesRoute,
   AdminMcpClientsRoute: AdminMcpClientsRoute,

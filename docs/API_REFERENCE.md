@@ -1003,7 +1003,7 @@ Transition an incident's status (`open` | `acknowledged` | `resolved` | `false_p
 
 ## Conman Fleet & Kubernetes Controls (`/admin/conman`)
 
-Optional integration with `deziss/conman` (`src/llm_gateway/routers/conman.py` and `src/llm_gateway/services/conman_client.py`). Inert when `CONMAN_URL` is unset. Mutating endpoints require **admin** role, CSRF token when using cookies, and write audit records (`conman.*`). Read endpoints require **manager+** role.
+Optional integration with `deziss/conman` (`src/llm_gateway/routers/conman.py` and `src/llm_gateway/services/conman_client.py`), surfaced in the UI under **System › Conman** (`/conman`). Inert when `CONMAN_URL` is unset. Mutating endpoints require **admin** role, CSRF token when using cookies, and write audit records (`conman.*`). Read endpoints require **manager+** role.
 
 | Method & path | Auth | Purpose |
 |---|---|---|

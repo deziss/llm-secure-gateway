@@ -296,14 +296,17 @@ export function EdgePanel({ ips }: { ips?: ActiveIp[] }) {
                   {shown.map((ip) => (
                     <tr key={ip.ip}>
                       <td className="px-5 py-2.5">
-                        <p
-                          className="font-mono text-accent-fg"
-                          title={
-                            ip.real_ip ? `Forwarded via ${ip.ip} (X-Forwarded-For)` : undefined
-                          }
-                        >
-                          {ip.ip_display}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p
+                            className="font-mono text-accent-fg"
+                            title={
+                              ip.real_ip ? `Forwarded via ${ip.ip} (X-Forwarded-For)` : undefined
+                            }
+                          >
+                            {ip.ip_display}
+                          </p>
+                          {ip.direct && <StatusBadge health="warn" label="Direct" />}
+                        </div>
                         <p className="truncate text-caption text-ink-muted">
                           {[ip.client_tool, ip.models.slice(0, 2).join(", ")]
                             .filter(Boolean)

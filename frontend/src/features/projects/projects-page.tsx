@@ -46,7 +46,7 @@ import { ContextConfigDialog } from "./context-config-dialog";
 import { KeyRevealDialog, KeysDialog } from "./keys-dialog";
 import { PermissionsDialog } from "./permissions-dialog";
 import { ProjectFormDialog } from "./project-form";
-import { initials, ownerLinkLabel, TYPE_LABEL } from "./projects-logic";
+import { ownerLinkLabel, TYPE_LABEL } from "./projects-logic";
 import { SnippetsDialog } from "./snippets-dialog";
 import { ThrottleConfigDialog } from "./throttle-config-dialog";
 
@@ -142,15 +142,10 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
       cell: (o) => {
         const link = ownerLinkLabel(o, ctx.user?.id, emailById);
         return (
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="grid size-8 shrink-0 place-items-center rounded-control bg-inset text-caption font-bold text-ink-muted">
-              {initials(o.name)}
-            </span>
-            <div className="min-w-0">
-              <p className="truncate font-medium text-ink">{o.name}</p>
-              <p className="readout truncate text-caption text-ink-faint">{o.id}</p>
-              {link && <p className="truncate text-micro text-ink-muted">{link}</p>}
-            </div>
+          <div className="min-w-0">
+            <p className="truncate font-medium text-ink">{o.name}</p>
+            <p className="readout truncate text-caption text-ink-faint">{o.id}</p>
+            {link && <p className="truncate text-micro text-ink-muted">{link}</p>}
           </div>
         );
       },

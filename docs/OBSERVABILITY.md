@@ -213,10 +213,11 @@ Observability is split into the **Observe** group (manager+; Alerts requires adm
 |---|---|---|
 | **Observe › Models** (`/observe/models`) | Fleet KPIs, per-model board (worst first) with Groups toggle, click-through to `/observe/models/<server>/<model>` multi-chart drill-down (TTFT, ITL, KV%, queue, tok/s across `1s / 1h / 6h / 24h / 7d / 30d`) | none |
 | **Observe › Reports** (`/reports`) | Server / model / GPU / node tables for `1h`, `24h`, `7d`, `30d` or a custom date-and-time window, a MiB / GB / GiB memory toggle, and a PDF download narrated by a model you pick from the configured generators (falls back to tables-only). See [API_REFERENCE.md § Reports](API_REFERENCE.md#reports-v210) | none (read-only) |
-| **Observe › Infrastructure** (`/observe/infrastructure`) | Control center (`fleet`), GPUs (with 1h–30d history), Nodes (with CPU/RAM/disk/net history), Deployments (engines, Docker, K8s + Conman links), Gateway process metrics, Port direct access traces (`port-access`) | tracemalloc toggle; Conman actions (admin) |
+| **Observe › Infrastructure** (`/observe/infrastructure`) | Control center (`fleet`), GPUs (with 1h–30d history), Nodes (with CPU/RAM/disk/net history), Deployments (engines, Docker, K8s + Conman links), Gateway process metrics, Port direct access traces (`port-access`, excludes gateway self/egress traffic & registered-server GPU noise by default) | tracemalloc toggle |
 | **Observe › Traces** (`/observe/traces`) | Live in-memory request waterfall + Agent intelligence runs, execution waterfall & anomaly comparisons | none |
 | **Observe › Alerts** (`/observe/alerts`) | Firing/resolved incidents, alert rule editor & dry-run test, Com0 notification inbox | rules, Com0 settings, ack, inbox ops |
 | **Audit › SecOps** (`/audit?tab=secops`) | Correlated AI security incident timelines, severity/status filters, status transitions & notes | incident status updates (manager+) |
+| **System › Conman** (`/conman`) | Dedicated Conman (`deziss/conman`) stack dashboard (`Stacks` with per-server filtering, `Servers & containers`, `Kubernetes & Swarm`, `Configuration`) | stack/container/K8s/Swarm/config actions (admin) |
 | **System › Data sources** (`/data-sources`) | GPU hosts (`pull`/`push` mode + per-host token minting), Node hosts, Kubernetes clusters, Export integrations, Conman orchestrator config (`/data-sources?tab=port-access` redirects to `/observe/infrastructure?tab=port-access`) | host/cluster/integration/Conman CRUD |
 
 Every percentage appears with its absolute value. A missing value is shown as `—`.

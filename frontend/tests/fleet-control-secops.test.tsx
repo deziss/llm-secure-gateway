@@ -166,12 +166,11 @@ describe("FleetControlTab", () => {
     expect(screen.getByText(/KV cache usage is 91\.2%/)).toBeInTheDocument();
     expect(screen.getByText(/Enable prefix_aware spill routing/)).toBeInTheDocument();
     expect(screen.getByText("gpu-host-1")).toBeInTheDocument();
-    expect(screen.getByText("Unconfigured")).toBeInTheDocument();
     expect(screen.getByText(/429 burst on vllm-a/)).toBeInTheDocument();
+    expect(screen.queryByText(/Conman containers/)).not.toBeInTheDocument();
   });
 
-  it("supports Conman host containers and admin actions when configured", async () => {
-    const user = userEvent.setup();
+  it("does not embed Conman inside FleetControlTab (moved to System › Conman)", async () => {
     apiMock.mockImplementation((path: string) => {
       if (path === "/admin/observability/fleet-control") {
         return Promise.resolve({
@@ -199,36 +198,13 @@ describe("FleetControlTab", () => {
           recommendations: [],
         });
       }
-      if (path === "/admin/conman/fleet") {
-        return Promise.resolve({
-          configured: true,
-          agents: [{ id: "agent-1", name: "node-a", status: "online" }],
-          scopes: [{ key: "prod/vllm", namespace: "llm", workload: "vllm-qwen", status: "ready" }],
-          replica_groups: [],
-        });
-      }
-      if (path === "/admin/conman/agents/agent-1/containers") {
-        return Promise.resolve({
-          agent_id: "agent-1",
-          containers: [{ id: "c1", name: "vllm-worker", state: "running" }],
-        });
-      }
       return Promise.resolve({ ok: true });
     });
 
     render(wrap(<FleetControlTab />));
 
-    expect(await screen.findByText("Connected")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Containers" }));
-    expect(await screen.findByText("vllm-worker")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Restart vllm-worker" }));
-    await waitFor(() => {
-      expect(apiMock).toHaveBeenCalledWith(
-        "/admin/conman/agents/agent-1/containers/c1/restart",
-        expect.objectContaining({ method: "POST" }),
-      );
-    });
+    expect(await screen.findByText("GPUs total")).toBeInTheDocument();
+    expect(apiMock).not.toHaveBeenCalledWith("/admin/conman/fleet");
   });
 });
 

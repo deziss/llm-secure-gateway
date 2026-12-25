@@ -65,6 +65,7 @@ describe("Navigation IA & AppShell", () => {
 
     const system = NAV.find((g) => g.label === "System");
     const tos = system?.items.map((i) => i.to) ?? [];
+    expect(tos).toContain("/conman");
     expect(tos).toContain("/data-sources");
     expect(tos).not.toContain("/observability");
   });

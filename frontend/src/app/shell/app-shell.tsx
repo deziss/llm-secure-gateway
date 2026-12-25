@@ -1,10 +1,10 @@
 import { Link, useMatchRoute } from "@tanstack/react-router";
-import { Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { ProBadge } from "@/features/observability/pro-gate";
 import { atLeast, hasCap, useUIContext } from "@/features/session/api";
 import { cn } from "@/lib/cn";
-import { BrandIcon, NAV, type NavItem } from "./nav";
+import { BrandIcon, NAV, type NavGroup, type NavItem } from "./nav";
 import { Topbar } from "./topbar";
 
 const baseItemClass =
@@ -56,6 +56,78 @@ function NavLink({
       <span className={cn(collapsed && "lg:hidden")}>{item.label}</span>
       {proOnly && <ProBadge className={cn("ml-auto", collapsed && "lg:hidden")} />}
     </Link>
+  );
+}
+
+function readGroupOpen(label: string, defaultOpen: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(`nav.group.${label}`);
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+  } catch {
+    /* ignore storage errors */
+  }
+  return defaultOpen;
+}
+
+function CollapsibleNavGroup({
+  group,
+  items,
+  collapsed,
+  onNavigate,
+}: {
+  group: NavGroup;
+  items: NavItem[];
+  collapsed: boolean;
+  onNavigate: () => void;
+}) {
+  const matchRoute = useMatchRoute();
+  const hasActiveChild = items.some((i) =>
+    Boolean(matchRoute({ to: i.to, fuzzy: !(i.to === "/" || i.to === "/playground") })),
+  );
+  const label = group.label ?? "Group";
+  const [groupOpen, setGroupOpen] = useState(() => readGroupOpen(label, hasActiveChild));
+  const expanded = collapsed || hasActiveChild || groupOpen;
+
+  const toggle = () => {
+    setGroupOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(`nav.group.${label}`, next ? "1" : "0");
+      } catch {
+        /* ignore storage errors */
+      }
+      return next;
+    });
+  };
+
+  return (
+    <div>
+      {!collapsed && group.label && (
+        <button
+          type="button"
+          onClick={toggle}
+          aria-expanded={expanded}
+          className="flex w-full items-center justify-between rounded-control px-3 py-1.5 text-micro font-medium text-ink-faint transition-colors hover:bg-inset hover:text-ink"
+        >
+          <span>{group.label}</span>
+          {expanded ? (
+            <ChevronDown className="size-3.5 shrink-0" aria-hidden />
+          ) : (
+            <ChevronRight className="size-3.5 shrink-0" aria-hidden />
+          )}
+        </button>
+      )}
+      {expanded && (
+        <ul className="mt-0.5 space-y-0.5">
+          {items.map((item) => (
+            <li key={item.label}>
+              <NavLink item={item} onNavigate={onNavigate} collapsed={collapsed} />
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -133,6 +205,17 @@ export function AppShell({ children }: { children: ReactNode }) {
           {NAV.map((group) => {
             const items = group.items.filter(visible);
             if (!items.length) return null;
+            if (group.collapsible) {
+              return (
+                <CollapsibleNavGroup
+                  key={group.label ?? "main"}
+                  group={group}
+                  items={items}
+                  collapsed={collapsed}
+                  onNavigate={() => setOpen(false)}
+                />
+              );
+            }
             return (
               <div key={group.label ?? "main"}>
                 {!collapsed && group.label && (

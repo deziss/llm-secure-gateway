@@ -8,6 +8,8 @@ import { Field, Select, Switch, Textarea } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Page, PageHeader } from "@/components/ui/page";
 import { type Health, StatusBadge } from "@/components/ui/status";
+import { ownersQuery } from "@/features/projects/api";
+import { hasCap, useUIContext } from "@/features/session/api";
 import { cn } from "@/lib/cn";
 import { fmtNumber } from "@/lib/format";
 import { usePlaygroundApiKey } from "@/lib/playground-key";
@@ -72,16 +74,103 @@ const readAsDataUrl = (file: File) =>
     reader.readAsDataURL(file);
   });
 
+const CHAT_PREFS_KEY = "playground.chat.prefs.v1";
+const CHAT_HISTORY_PREFIX = "playground.chat.history.v1:";
+
+interface ChatPrefs {
+  provider?: ChatProvider;
+  model?: string;
+  projectId?: string;
+  system?: string;
+  temperature?: number;
+  maxTokens?: number;
+  streaming?: boolean;
+  vision?: boolean;
+  historyEnabled?: boolean;
+}
+
+function loadChatPrefs(): ChatPrefs {
+  try {
+    const raw = localStorage.getItem(CHAT_PREFS_KEY);
+    return raw ? (JSON.parse(raw) as ChatPrefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveChatPrefs(prefs: ChatPrefs): void {
+  try {
+    localStorage.setItem(CHAT_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    /* ignore quota/private mode errors */
+  }
+}
+
+function historyStorageKey(projectId: string, model: string): string {
+  return `${CHAT_HISTORY_PREFIX}${projectId || "default"}:${model || "none"}`;
+}
+
+function loadStoredChat(
+  projectId: string,
+  model: string,
+): { turns: ChatTurn[]; history: HistoryMessage[] } {
+  try {
+    const raw = localStorage.getItem(historyStorageKey(projectId, model));
+    if (!raw) return { turns: [], history: [] };
+    const parsed = JSON.parse(raw) as { turns?: ChatTurn[]; history?: HistoryMessage[] };
+    const turns = Array.isArray(parsed.turns) ? parsed.turns : [];
+    const maxId = turns.reduce((m, t) => Math.max(m, t.id || 0), 0);
+    if (maxId >= nextId) nextId = maxId + 1;
+    return {
+      turns,
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+    };
+  } catch {
+    return { turns: [], history: [] };
+  }
+}
+
+function saveStoredChat(
+  projectId: string,
+  model: string,
+  turns: ChatTurn[],
+  history: HistoryMessage[],
+): void {
+  try {
+    const cleanTurns = turns.filter((t) => !t.pending).slice(-100);
+    const cleanHistory = history.slice(-100);
+    localStorage.setItem(
+      historyStorageKey(projectId, model),
+      JSON.stringify({ turns: cleanTurns, history: cleanHistory }),
+    );
+  } catch {
+    /* ignore quota/private mode errors */
+  }
+}
+
+function clearStoredChat(projectId: string, model: string): void {
+  try {
+    localStorage.removeItem(historyStorageKey(projectId, model));
+  } catch {
+    /* ignore */
+  }
+}
+
 export function ChatPage() {
-  const [provider, setProvider] = useState<ChatProvider>("ollama");
-  const [model, setModel] = useState("");
+  const ctx = useUIContext();
+  const canListProjects = hasCap(ctx, "projects");
+  const initialPrefs = useMemo(() => loadChatPrefs(), []);
+  const [provider, setProvider] = useState<ChatProvider>(initialPrefs.provider ?? "ollama");
+  const [model, setModel] = useState(initialPrefs.model ?? "");
+  const [projectId, setProjectId] = useState(initialPrefs.projectId ?? "");
   const { apiKey, setApiKey, shared: keyShared, setPlaygroundKeySharing } = usePlaygroundApiKey();
-  const [system, setSystem] = useState("You are a helpful assistant.");
-  const [temperature, setTemperature] = useState(0.7);
-  const [maxTokens, setMaxTokens] = useState(2048);
+  const [system, setSystem] = useState(initialPrefs.system ?? "You are a helpful assistant.");
+  const [temperature, setTemperature] = useState(initialPrefs.temperature ?? 0.7);
+  const [maxTokens, setMaxTokens] = useState(initialPrefs.maxTokens ?? 2048);
   const [contextWindow, setContextWindow] = useState("");
-  const [streaming, setStreaming] = useState(true);
-  const [vision, setVision] = useState(false);
+  const [streaming, setStreaming] = useState(initialPrefs.streaming ?? true);
+  const [vision, setVision] = useState(initialPrefs.vision ?? false);
+  const [historyEnabled, setHistoryEnabled] = useState(initialPrefs.historyEnabled ?? true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [input, setInput] = useState("");
   const [images, setImages] = useState<PendingImage[]>([]);
@@ -90,21 +179,72 @@ export function ChatPage() {
   const [status, setStatus] = useState<Status>({ health: "ok", label: "Ready" });
 
   const historyRef = useRef<HistoryMessage[]>([]);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const servers = useQuery(serversQuery);
+  const projects = useQuery({ ...ownersQuery, enabled: canListProjects });
   const models = useMemo(
     () => modelsOfType(servers.data ?? [], provider),
     [servers.data, provider],
   );
+  const activeProject = useMemo(
+    () => (projects.data ?? []).find((o) => o.id === projectId) ?? null,
+    [projects.data, projectId],
+  );
 
-  // Keep the selected model valid for the provider; the first model is picked by default.
+  // Persist user selections so switching pages restores the last choice.
   useEffect(() => {
+    saveChatPrefs({
+      provider,
+      model,
+      projectId,
+      system,
+      temperature,
+      maxTokens,
+      streaming,
+      vision,
+      historyEnabled,
+    });
+  }, [
+    provider,
+    model,
+    projectId,
+    system,
+    temperature,
+    maxTokens,
+    streaming,
+    vision,
+    historyEnabled,
+  ]);
+
+  // Keep the selected model valid for the provider once servers load; preserve saved selection while loading.
+  useEffect(() => {
+    if (!servers.data) return;
+    if (models.length === 0) {
+      if (model) setModel("");
+      return;
+    }
     if (!models.includes(model)) setModel(models[0] ?? "");
-  }, [models, model]);
+  }, [servers.data, models, model]);
+
+  // Restore saved chat history per (project, model) when history is enabled.
+  useEffect(() => {
+    if (!historyEnabled || !model || busyRef.current) return;
+    const restored = loadStoredChat(projectId, model);
+    historyRef.current = restored.history;
+    setTurns(restored.turns);
+  }, [historyEnabled, projectId, model]);
+
+  // Persist completed turns whenever history is enabled.
+  useEffect(() => {
+    if (!historyEnabled || !model || busy) return;
+    saveStoredChat(projectId, model, turns, historyRef.current);
+  }, [historyEnabled, projectId, model, turns, busy]);
 
   // The context window is remembered per model.
   useEffect(() => {
@@ -158,11 +298,12 @@ export function ChatPage() {
     setStatus({ health: "warn", label: "Sending" });
 
     const ctxWindow = parseContextWindow(contextWindow);
+    const reqHistory = historyEnabled ? historyRef.current : [userMsg];
     const req = buildChatRequest({
       provider,
       model,
       system,
-      history: historyRef.current,
+      history: reqHistory,
       streaming,
       temperature,
       maxTokens,
@@ -259,6 +400,7 @@ export function ChatPage() {
     if (busy) return;
     historyRef.current = [];
     setTurns([]);
+    clearStoredChat(projectId, model);
     setStatus({ health: "ok", label: "Ready" });
   };
 
@@ -339,6 +481,26 @@ export function ChatPage() {
             settingsOpen ? "flex max-h-[60%] border-b" : "hidden",
           )}
         >
+          {canListProjects && (
+            <Field label="Project" hint="Scopes saved chat history per project.">
+              {(p) => (
+                <Select
+                  {...p}
+                  value={projectId}
+                  onChange={(e) => setProjectId(e.target.value)}
+                  disabled={busy}
+                >
+                  <option value="">Default (no project)</option>
+                  {(projects.data ?? []).map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name} ({o.id})
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+          )}
+
           <Field label="Server type">
             {(p) => (
               <Select
@@ -463,6 +625,12 @@ export function ChatPage() {
           </Field>
 
           <div className="grid gap-3 border-t border-hairline pt-4">
+            <Switch
+              checked={historyEnabled}
+              onCheckedChange={setHistoryEnabled}
+              label="Chat history"
+              description="Save messages locally and send prior turns as context."
+            />
             <Switch checked={streaming} onCheckedChange={setStreaming} label="Streaming" />
             <Switch
               checked={vision}
@@ -480,6 +648,10 @@ export function ChatPage() {
                 {model || "No model selected"}
               </span>
               <span className="text-caption text-ink-muted">{provider}</span>
+              {activeProject && (
+                <span className="truncate text-caption text-ink-faint">· {activeProject.name}</span>
+              )}
+              {!historyEnabled && <span className="text-caption text-warn">· History off</span>}
             </div>
             <span className="readout text-caption text-ink-muted" aria-live="polite">
               {totals.turns > 0

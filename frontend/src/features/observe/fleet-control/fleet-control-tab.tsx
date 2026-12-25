@@ -2,58 +2,29 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   AlertTriangle,
-  Box,
   CheckCircle2,
   Cpu,
-  FileText,
-  Info,
-  Play,
   RefreshCw,
-  RotateCw,
   Server,
-  Settings,
   ShieldAlert,
-  Square,
-  Terminal,
 } from "lucide-react";
-import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { type Column, DataTable } from "@/components/ui/data-table";
-import { Input } from "@/components/ui/input";
 import { Badge, EmptyState, Stat } from "@/components/ui/page";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type Health, StatusBadge } from "@/components/ui/status";
-import { atLeast, useUIContext } from "@/features/session/api";
 import { cn } from "@/lib/cn";
 import { ApiError } from "@/lib/errors";
 import { fmtAge, fmtMs, fmtNumber, fmtPct } from "@/lib/format";
 import {
-  type ConmanAgent,
-  type ConmanContainer,
-  type ConmanFleetResponse,
-  type ConmanReplicaGroup,
-  type ConmanScope,
-  type ContainerAction,
-  conmanAgentContainersQuery,
-  conmanFleetQuery,
-  conmanKubectlHintsQuery,
   type FleetCapacityStatus,
   type FleetGpuDevice,
   type FleetGpuHost,
   type FleetModelRow,
   type FleetRecommendation,
   fleetControlQuery,
-  useConmanContainerAction,
-  useConmanSwarmScale,
 } from "./api";
-import {
-  ConmanConfigDialog,
-  ConmanStacksSection,
-  ContainerInspectDialog,
-  ContainerLogsDialog,
-  ScopeDetailModal,
-} from "./conman-panels";
 
 function capacityHealth(status: FleetCapacityStatus): Health {
   switch (status) {
@@ -83,24 +54,8 @@ function hasOpenCircuit(row: FleetModelRow): boolean {
   return row.servers.some((s) => s.circuit_state === "open" || s.circuit_state === "half_open");
 }
 
-function conmanItemHealth(rawStatus?: string): Health {
-  const s = (rawStatus ?? "").toLowerCase();
-  if (!s) return "unknown";
-  if (["ok", "online", "healthy", "running", "ready", "active"].some((w) => s.includes(w)))
-    return "ok";
-  if (["warn", "degraded", "starting", "restarting", "pending"].some((w) => s.includes(w)))
-    return "warn";
-  if (["down", "offline", "error", "unhealthy", "failed", "dead"].some((w) => s.includes(w)))
-    return "down";
-  if (["stopped", "exited", "idle", "paused"].some((w) => s.includes(w))) return "idle";
-  return "unknown";
-}
-
 export function FleetControlTab() {
-  const ctx = useUIContext();
-  const isAdmin = atLeast(ctx, "admin");
   const fleet = useQuery(fleetControlQuery);
-  const conman = useQuery(conmanFleetQuery);
 
   const data = fleet.data;
   const summary = data?.summary;
@@ -314,7 +269,6 @@ export function FleetControlTab() {
           size="sm"
           onClick={() => {
             void fleet.refetch();
-            void conman.refetch();
           }}
           loading={fleet.isFetching && !fleet.isPending}
         >
@@ -467,16 +421,6 @@ export function FleetControlTab() {
           </div>
         )}
       </Panel>
-
-      {/* Optional Conman Containers & Kubernetes Scopes */}
-      <ConmanSection
-        isAdmin={isAdmin}
-        data={conman.data}
-        isPending={conman.isPending}
-        isError={conman.isError}
-        error={conman.error}
-        onRetry={() => void conman.refetch()}
-      />
     </div>
   );
 }
@@ -555,404 +499,6 @@ function GpuDeviceChip({ gpu }: { gpu: FleetGpuDevice }) {
           </strong>
         </span>
       </div>
-    </div>
-  );
-}
-
-function ConmanSection({
-  isAdmin,
-  data,
-  isPending,
-  isError,
-  error,
-  onRetry,
-}: {
-  isAdmin: boolean;
-  data: ConmanFleetResponse | undefined;
-  isPending: boolean;
-  isError: boolean;
-  error: unknown;
-  onRetry: () => void;
-}) {
-  const [expandedAgentId, setExpandedAgentId] = useState<string | null>(null);
-  const [activeHintScope, setActiveHintScope] = useState<{ key: string; workload?: string } | null>(
-    null,
-  );
-  const [configOpen, setConfigOpen] = useState(false);
-  const [detailScope, setDetailScope] = useState<{ key: string; workload?: string } | null>(null);
-
-  return (
-    <Panel>
-      <PanelHeader
-        icon={<Box aria-hidden />}
-        title="Conman containers & Kubernetes scopes"
-        description="Optional container host control, replica-group scaling and Kubernetes kubectl diagnostics."
-        actions={
-          <div className="flex items-center gap-2">
-            {data?.configured ? (
-              <Badge tone="ok">Connected</Badge>
-            ) : data && !data.configured ? (
-              <Badge tone="neutral">Unconfigured</Badge>
-            ) : undefined}
-            {isAdmin && (
-              <Button size="sm" variant="secondary" onClick={() => setConfigOpen(true)}>
-                <Settings className="size-3.5" aria-hidden /> Configure
-              </Button>
-            )}
-          </div>
-        }
-      />
-
-      {isPending && !data ? (
-        <div className="p-4">
-          <Skeleton className="h-20" />
-        </div>
-      ) : isError ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 text-sm">
-          <span className="text-ink-muted">
-            Conman status unavailable (
-            {error instanceof ApiError ? error.message : "upstream unreachable"}).
-          </span>
-          <Button size="sm" onClick={onRetry}>
-            Retry
-          </Button>
-        </div>
-      ) : !data?.configured ? (
-        <div className="px-4 py-4 text-sm text-ink-muted">
-          Conman integration is not configured. Set{" "}
-          <code className="readout rounded bg-inset px-1.5 py-0.5 text-caption text-ink">
-            CONMAN_URL
-          </code>{" "}
-          on the gateway to manage host containers, inspect Kubernetes scopes, and scale Swarm
-          replica groups.
-        </div>
-      ) : (
-        <div className="divide-y divide-hairline">
-          {/* Hosts / Agents */}
-          <div className="p-4 space-y-3">
-            <h3 className="sign text-ink-muted">Conman hosts ({data.agents.length})</h3>
-            {data.agents.length === 0 ? (
-              <p className="text-caption text-ink-faint">No Conman agents registered.</p>
-            ) : (
-              <div className="space-y-2">
-                {data.agents.map((agent: ConmanAgent, idx) => {
-                  const agentId = String(agent.id ?? agent.agent_id ?? agent.name ?? idx);
-                  const label = String(agent.name ?? agent.hostname ?? agentId);
-                  const status = String(agent.status ?? agent.state ?? "unknown");
-                  const isOpen = expandedAgentId === agentId;
-                  return (
-                    <div
-                      key={agentId}
-                      className="rounded-control border border-hairline bg-inset/30 p-3 space-y-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          <span className="font-semibold text-ink">{label}</span>
-                          <span className="readout text-caption text-ink-faint">{agentId}</span>
-                          <StatusBadge health={conmanItemHealth(status)} label={status} />
-                          {agent.running_containers != null && (
-                            <Badge tone="neutral">{String(agent.running_containers)} running</Badge>
-                          )}
-                        </div>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => setExpandedAgentId(isOpen ? null : agentId)}
-                        >
-                          {isOpen ? "Hide containers" : "Containers"}
-                        </Button>
-                      </div>
-                      {isOpen && <AgentContainersPanel agentId={agentId} isAdmin={isAdmin} />}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Kubernetes / Workload Scopes */}
-          <div className="p-4 space-y-3">
-            <h3 className="sign text-ink-muted">
-              Kubernetes & workload scopes ({data.scopes.length})
-            </h3>
-            {data.scopes.length === 0 ? (
-              <p className="text-caption text-ink-faint">No scopes reported by Conman.</p>
-            ) : (
-              <div className="space-y-2">
-                {data.scopes.map((scope: ConmanScope, idx) => {
-                  const key = String(scope.key ?? scope.id ?? scope.name ?? idx);
-                  const workload = typeof scope.workload === "string" ? scope.workload : undefined;
-                  const showingHints =
-                    activeHintScope?.key === key && activeHintScope?.workload === workload;
-                  return (
-                    <div
-                      key={key}
-                      className="rounded-control border border-hairline bg-inset/30 p-3 space-y-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          <span className="readout font-semibold text-ink">
-                            {String(scope.name ?? workload ?? key)}
-                          </span>
-                          {scope.namespace && (
-                            <Badge tone="neutral">{String(scope.namespace)}</Badge>
-                          )}
-                          {scope.cluster && <Badge tone="neutral">{String(scope.cluster)}</Badge>}
-                          {scope.status && (
-                            <StatusBadge
-                              health={conmanItemHealth(String(scope.status))}
-                              label={String(scope.status)}
-                            />
-                          )}
-                          {(scope.ready_replicas != null || scope.desired_replicas != null) && (
-                            <span className="readout text-caption text-ink-muted">
-                              {scope.ready_replicas ?? 0}/{scope.desired_replicas ?? "?"} ready
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => setDetailScope({ key, workload })}
-                          >
-                            Pods & actions
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() =>
-                              setActiveHintScope(showingHints ? null : { key, workload })
-                            }
-                          >
-                            <Terminal className="size-3.5" aria-hidden />
-                            {showingHints ? "Hide kubectl hints" : "kubectl hints"}
-                          </Button>
-                        </div>
-                      </div>
-                      {showingHints && <KubectlHintsBox scopeKey={key} workload={workload} />}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Replica Groups / Swarm Scaling */}
-          {data.replica_groups.length > 0 && (
-            <div className="p-4 space-y-3">
-              <h3 className="sign text-ink-muted">Replica groups ({data.replica_groups.length})</h3>
-              <div className="grid gap-2 md:grid-cols-2">
-                {data.replica_groups.map((grp, idx) => (
-                  <ReplicaGroupCard
-                    key={String(grp.id ?? grp.name ?? idx)}
-                    group={grp}
-                    isAdmin={isAdmin}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Compose / Container Stacks */}
-          <ConmanStacksSection isAdmin={isAdmin} />
-        </div>
-      )}
-      <ConmanConfigDialog open={configOpen} onOpenChange={setConfigOpen} />
-      <ScopeDetailModal
-        target={detailScope}
-        isAdmin={isAdmin}
-        onClose={() => setDetailScope(null)}
-      />
-    </Panel>
-  );
-}
-
-function AgentContainersPanel({ agentId, isAdmin }: { agentId: string; isAdmin: boolean }) {
-  const containersQuery = useQuery(conmanAgentContainersQuery(agentId));
-  const actionMut = useConmanContainerAction();
-  const [pendingKey, setPendingKey] = useState<string | null>(null);
-  const [logTarget, setLogTarget] = useState<{
-    agentId: string;
-    containerId: string;
-    label?: string;
-  } | null>(null);
-  const [inspectTarget, setInspectTarget] = useState<{
-    agentId: string;
-    containerId: string;
-    label?: string;
-  } | null>(null);
-
-  if (containersQuery.isPending) {
-    return <Skeleton className="h-12" />;
-  }
-  if (containersQuery.isError) {
-    return (
-      <p className="text-caption text-down">
-        Failed to load containers:{" "}
-        {containersQuery.error instanceof ApiError
-          ? containersQuery.error.message
-          : "request error"}
-      </p>
-    );
-  }
-  const containers = containersQuery.data?.containers ?? [];
-  if (containers.length === 0) {
-    return <p className="text-caption text-ink-faint">No containers on this host.</p>;
-  }
-
-  const runAction = (containerId: string, action: ContainerAction) => {
-    const key = `${containerId}:${action}`;
-    setPendingKey(key);
-    actionMut.mutate({ agentId, containerId, action }, { onSettled: () => setPendingKey(null) });
-  };
-
-  return (
-    <div className="divide-y divide-hairline rounded-control border border-hairline bg-raised">
-      {containers.map((c: ConmanContainer, idx) => {
-        const cid = String(c.id ?? c.container_id ?? c.name ?? idx);
-        const state = String(c.state ?? c.status ?? "unknown");
-        return (
-          <div key={cid} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="readout text-sm font-medium text-ink">
-                  {String(c.name ?? cid)}
-                </span>
-                <StatusBadge health={conmanItemHealth(state)} label={state} />
-                {c.health && <Badge tone="neutral">{String(c.health)}</Badge>}
-              </div>
-              {c.image && (
-                <p className="readout truncate text-micro text-ink-faint">{String(c.image)}</p>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1">
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() =>
-                  setLogTarget({ agentId, containerId: cid, label: String(c.name ?? cid) })
-                }
-                aria-label={`Logs ${String(c.name ?? cid)}`}
-              >
-                <FileText className="size-3.5" aria-hidden /> Logs
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() =>
-                  setInspectTarget({ agentId, containerId: cid, label: String(c.name ?? cid) })
-                }
-                aria-label={`Inspect ${String(c.name ?? cid)}`}
-              >
-                <Info className="size-3.5" aria-hidden /> Inspect
-              </Button>
-              {isAdmin && (
-                <>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={actionMut.isPending}
-                    loading={pendingKey === `${cid}:start`}
-                    onClick={() => runAction(cid, "start")}
-                    aria-label={`Start ${String(c.name ?? cid)}`}
-                  >
-                    <Play className="size-3.5" aria-hidden /> Start
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={actionMut.isPending}
-                    loading={pendingKey === `${cid}:restart`}
-                    onClick={() => runAction(cid, "restart")}
-                    aria-label={`Restart ${String(c.name ?? cid)}`}
-                  >
-                    <RotateCw className="size-3.5" aria-hidden /> Restart
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={actionMut.isPending}
-                    loading={pendingKey === `${cid}:stop`}
-                    onClick={() => runAction(cid, "stop")}
-                    aria-label={`Stop ${String(c.name ?? cid)}`}
-                  >
-                    <Square className="size-3.5" aria-hidden /> Stop
-                  </Button>
-                </>
-              )}
-            </div>
-          </div>
-        );
-      })}
-      <ContainerLogsDialog target={logTarget} onClose={() => setLogTarget(null)} />
-      <ContainerInspectDialog target={inspectTarget} onClose={() => setInspectTarget(null)} />
-    </div>
-  );
-}
-
-function KubectlHintsBox({ scopeKey, workload }: { scopeKey: string; workload?: string }) {
-  const hints = useQuery(conmanKubectlHintsQuery(scopeKey, workload));
-  if (hints.isPending) return <Skeleton className="h-14" />;
-  if (hints.isError) {
-    return (
-      <p className="text-caption text-down">
-        Failed to fetch kubectl hints:{" "}
-        {hints.error instanceof ApiError ? hints.error.message : "request error"}
-      </p>
-    );
-  }
-  return (
-    <pre className="max-h-56 overflow-auto rounded-control bg-raised p-2.5 text-micro text-ink-muted whitespace-pre-wrap break-words border border-hairline">
-      {JSON.stringify(hints.data, null, 2)}
-    </pre>
-  );
-}
-
-function ReplicaGroupCard({ group, isAdmin }: { group: ConmanReplicaGroup; isAdmin: boolean }) {
-  const current = group.replicas ?? group.desired_replicas ?? group.ready_replicas ?? 1;
-  const [replicasInput, setReplicasInput] = useState(String(current));
-  const scaleMut = useConmanSwarmScale();
-
-  const clusterId = typeof group.cluster_id === "string" ? group.cluster_id : undefined;
-  const serviceId = typeof group.service_id === "string" ? group.service_id : undefined;
-  const canScale = isAdmin && Boolean(clusterId && serviceId);
-
-  return (
-    <div className="rounded-control border border-hairline bg-inset/30 p-3 flex flex-wrap items-center justify-between gap-2">
-      <div className="min-w-0">
-        <p className="font-semibold text-ink truncate">
-          {String(group.name ?? group.service ?? group.id ?? "Replica group")}
-        </p>
-        <p className="readout text-caption text-ink-muted">
-          ready {group.ready_replicas ?? group.running ?? "—"} / desired{" "}
-          {group.desired_replicas ?? group.replicas ?? "—"}
-        </p>
-      </div>
-      {canScale && clusterId && serviceId && (
-        <form
-          className="flex items-center gap-1.5"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const parsed = Number.parseInt(replicasInput, 10);
-            if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) return;
-            scaleMut.mutate({ clusterId, serviceId, replicas: parsed });
-          }}
-        >
-          <Input
-            type="number"
-            min={0}
-            max={100}
-            aria-label="Target replicas"
-            value={replicasInput}
-            onChange={(e) => setReplicasInput(e.target.value)}
-            className="h-8 w-20"
-          />
-          <Button size="sm" type="submit" loading={scaleMut.isPending}>
-            Scale
-          </Button>
-        </form>
-      )}
     </div>
   );
 }
