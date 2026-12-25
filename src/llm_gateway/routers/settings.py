@@ -210,8 +210,22 @@ async def update_setting(
         setting.value = update.value
         setting.updated_at = _utcnow()
         session.add(setting)
-    await session.commit()
-    await session.refresh(setting)
+    from sqlalchemy.exc import IntegrityError
+
+    try:
+        await session.commit()
+        await session.refresh(setting)
+    except IntegrityError:
+        await session.rollback()
+        retry = await session.execute(select(SystemSetting).where(SystemSetting.key == key))
+        setting = retry.scalar_one_or_none()
+        if setting is None:
+            raise
+        setting.value = update.value
+        setting.updated_at = _utcnow()
+        session.add(setting)
+        await session.commit()
+        await session.refresh(setting)
     # Other replicas hold their own copies of these caches; tell them too.
     from .. import cache_bus
     from ..services.config_service import _settings_cache

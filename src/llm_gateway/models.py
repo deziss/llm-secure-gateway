@@ -331,6 +331,26 @@ class OwnerPermission(SQLModel, table=True):
     # Back-reference
     owner: Optional[Owner] = Relationship(back_populates="permissions")
 
+
+class PermissionRequest(SQLModel, table=True):
+    """User-submitted request for model server access, gated by admin approval."""
+    __tablename__ = "permission_request"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    owner_id: str = Field(foreign_key="owner.id", index=True, description="Project requesting access")
+    backend_name: str = Field(foreign_key="model_server.name", index=True, description="Requested backend")
+    requested_models: List[str] = Field(default_factory=lambda: ["*"], sa_column=Column(JSON), description="Requested models, or ['*'] for all")
+    comment: Optional[str] = Field(default=None, description="Requester justification or comment")
+    status: str = Field(default="pending", index=True, description="pending | approved | rejected | revoked")
+    requested_by: str = Field(index=True, description="User ID who submitted the request")
+    requested_by_email: Optional[str] = Field(default=None, description="Email of requester")
+    reviewed_by: Optional[str] = Field(default=None, description="Admin user ID who approved, rejected, or revoked")
+    reviewed_by_email: Optional[str] = Field(default=None, description="Email of reviewing admin")
+    review_comment: Optional[str] = Field(default=None, description="Admin comment on review decision")
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+    reviewed_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+
+
 class SystemSetting(SQLModel, table=True):
     key: str = Field(primary_key=True, description="Configuration key (e.g., REQUIRE_INVITE)")
     value: str = Field(description="Configuration value")

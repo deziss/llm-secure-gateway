@@ -20,6 +20,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -480,8 +481,12 @@ async def create_mcp_server(body: ServerIn, session: AsyncSession = Depends(get_
     else:
         _apply_auth(server, body.auth_mode, body.header_name, body.secret, body.oauth)
     session.add(server)
-    await session.commit()
-    await session.refresh(server)
+    try:
+        await session.commit()
+        await session.refresh(server)
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=f"MCP server '{slug}' already exists")
     _audit(user, "mcp.server.created", f"mcp:{slug}", url=server.url, transport=server.transport, auth_mode=server.auth_mode)
     refresh_error = None
     if body.refresh and server.enabled:

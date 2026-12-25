@@ -372,7 +372,13 @@ async def auto_seed_pricing_for_provider(session: AsyncSession, provider: str) -
         seeded.append(new_entry)
 
     if seeded:
-        await session.commit()
-        logger.info("Auto-seeded %d model rates for provider: %s", len(seeded), p_clean)
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            await session.commit()
+            logger.info("Auto-seeded %d model rates for provider: %s", len(seeded), p_clean)
+        except IntegrityError:
+            await session.rollback()
+            logger.warning("Concurrent pricing seed detected for provider %s; skipping", p_clean)
 
     return seeded

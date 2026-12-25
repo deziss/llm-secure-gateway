@@ -715,9 +715,35 @@ async def upsert_model_pricing(
         created_at=now,
         updated_at=now,
     )
+    from sqlalchemy.exc import IntegrityError
+
     session.add(new_rule)
-    await session.commit()
-    await session.refresh(new_rule)
+    try:
+        await session.commit()
+        await session.refresh(new_rule)
+    except IntegrityError:
+        await session.rollback()
+        retry = await session.execute(
+            select(ModelPricing).where(
+                ModelPricing.model == m_clean,
+                ModelPricing.provider == p_clean,
+            )
+        )
+        existing = retry.scalars().first()
+        if not existing:
+            raise
+        existing.input_cost_per_1m = float(input_cost_per_1m)
+        existing.output_cost_per_1m = float(output_cost_per_1m)
+        existing.cached_input_cost_per_1m = (
+            float(cached_input_cost_per_1m) if cached_input_cost_per_1m is not None else None
+        )
+        existing.description = description
+        existing.source = "manual"
+        existing.updated_at = now
+        session.add(existing)
+        await session.commit()
+        await session.refresh(existing)
+        new_rule = existing
     invalidate_pricing()
     return new_rule
 

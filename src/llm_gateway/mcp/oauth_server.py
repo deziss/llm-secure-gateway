@@ -432,8 +432,25 @@ async def consent_decide(body: ConsentDecision, request: Request, session: Async
         consent.scopes = payload["scopes"]
         consent.updated_at = now
         consent.revoked_at = None
+        from sqlalchemy.exc import IntegrityError
+
         session.add(consent)
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            consent = (await session.execute(
+                select(McpOAuthConsent).where(McpOAuthConsent.user_id == user.id,
+                                              McpOAuthConsent.client_id == row.client_id,
+                                              McpOAuthConsent.resource == payload["resource"])
+            )).scalars().first()
+            if consent is None:
+                raise
+            consent.scopes = payload["scopes"]
+            consent.updated_at = now
+            consent.revoked_at = None
+            session.add(consent)
+            await session.commit()
         target = _with_params(redirect_uri, {"code": code, "state": payload.get("state"), "iss": tk.issuer()})
         _audit("mcp.oauth.consent", f"user:{user.id}", f"mcp-client:{row.client_id}", "allow", request,
                owner_id=owner_id, mcp_resource=payload["resource"])

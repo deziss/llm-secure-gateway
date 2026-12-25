@@ -1,5 +1,12 @@
 # Upgrade Guide
 
+## Upgrading to `3.4.0`: Permission Approval Gate & Upsert Race Safety
+
+Additive database migration **`036_permission_requests`** creates the `permission_request` table (idempotent — skipped if already created via `create_all`). Run `alembic upgrade head` (or let the `migrate` service run on restart), then rebuild/restart `gateway` and `frontend`.
+
+- **Model Permission Approval Gate**: Users can request model server access with specific models and a comment from **Projects & keys › Permissions**. Admins review pending requests in the **Permission approval gate** panel on **Projects & keys** (or inside the project's permissions dialog) to **Approve** (upserts `OwnerPermission`), **Reject**, or **Revoke** (removes `OwnerPermission`).
+- **Upsert & Race Safety**: Re-granting an existing `(owner_id, backend_name)` permission via `POST /admin/projects/{owner_id}/permissions` now updates `allowed_models` in place (`200`) instead of returning `500`. Concurrent `IntegrityError` handling is also added across `ProviderKey`, `ModelPricing`, `McpServer`, `McpOAuthConsent`, and `SystemSetting`.
+
 ## Upgrading to `3.3.0`: APC-Safe Compaction, 90s Empty-Reply Recovery & VRAM Thresholds
 
 No database migration required (`alembic_version` remains at `035_throttle_policy`). Pull/rebuild `gateway` and `frontend` and restart both.

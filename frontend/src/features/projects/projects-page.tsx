@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   Bot,
+  Check,
   Gauge,
   KeyRound,
   Layers,
@@ -9,7 +10,9 @@ import {
   Plug,
   Plus,
   ShieldCheck,
+  ShieldOff,
   Trash2,
+  X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -25,7 +28,19 @@ import { PermissionsDialog as McpPermissionsDialog } from "@/features/mcp/permis
 import { atLeast, hasCap, type UIContext, useUIContext } from "@/features/session/api";
 import { tierLabel } from "@/features/settings/logic";
 import { useApiMutation } from "@/lib/mutation";
-import { deleteProject, type IssuedKey, type Owner, ownersQuery, userEmailsQuery } from "./api";
+import {
+  allPermissionRequestsQuery,
+  approvePermissionRequest,
+  deleteProject,
+  type IssuedKey,
+  type Owner,
+  ownersQuery,
+  type PermissionRequest,
+  type PermissionRequestStatus,
+  rejectPermissionRequest,
+  revokePermissionRequest,
+  userEmailsQuery,
+} from "./api";
 import { ClientAgentsDialog } from "./client-agents-dialog";
 import { ContextConfigDialog } from "./context-config-dialog";
 import { KeyRevealDialog, KeysDialog } from "./keys-dialog";
@@ -353,6 +368,8 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
         />
       </Panel>
 
+      {isAdmin && <PermissionApprovalQueue />}
+
       <ProjectFormDialog
         owner={dialogs.kind === "form" ? dialogs.owner : null}
         onClose={() => setDialogs({ kind: "none" })}
@@ -405,5 +422,182 @@ function ProjectsList({ ctx }: { ctx: UIContext }) {
         onClose={() => setSnippets({ open: false, key: "" })}
       />
     </Page>
+  );
+}
+
+const REQ_HEALTH: Record<PermissionRequestStatus, "warn" | "ok" | "down" | "idle"> = {
+  pending: "warn",
+  approved: "ok",
+  rejected: "down",
+  revoked: "idle",
+};
+
+const REQ_LABEL: Record<PermissionRequestStatus, string> = {
+  pending: "Pending",
+  approved: "Approved",
+  rejected: "Rejected",
+  revoked: "Revoked",
+};
+
+function PermissionApprovalQueue() {
+  const [statusFilter, setStatusFilter] = useState<PermissionRequestStatus | "">("pending");
+  const requests = useQuery(allPermissionRequestsQuery(statusFilter));
+  const [notes, setNotes] = useState<Record<number, string>>({});
+
+  const invalidate = [
+    ["projects", "permission-requests"],
+    ["projects", "permissions"],
+    ownersQuery.queryKey,
+  ];
+  const approve = useApiMutation(
+    (r: PermissionRequest) => approvePermissionRequest(r.id, notes[r.id]),
+    { success: "Request approved and access granted.", invalidate },
+  );
+  const reject = useApiMutation(
+    (r: PermissionRequest) => rejectPermissionRequest(r.id, notes[r.id]),
+    { success: "Request rejected.", invalidate },
+  );
+  const revoke = useApiMutation(
+    (r: PermissionRequest) => revokePermissionRequest(r.id, notes[r.id]),
+    { success: "Access revoked.", invalidate },
+  );
+
+  const columns: Column<PermissionRequest>[] = [
+    {
+      id: "project",
+      header: "Project",
+      sortValue: (r) => r.owner_id,
+      cell: (r) => (
+        <div className="min-w-0">
+          <p className="readout truncate font-medium text-ink">{r.owner_id}</p>
+          <p className="truncate text-caption text-ink-muted">
+            {r.requested_by_email ?? r.requested_by}
+          </p>
+        </div>
+      ),
+    },
+    {
+      id: "backend",
+      header: "Server & models",
+      sortValue: (r) => r.backend_name,
+      cell: (r) => (
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="readout mr-1 font-semibold">{r.backend_name}</span>
+          {r.requested_models.map((m) => (
+            <Badge key={m} className="readout">
+              {m}
+            </Badge>
+          ))}
+        </div>
+      ),
+    },
+    {
+      id: "comment",
+      header: "Comment",
+      sortValue: (r) => r.comment ?? "",
+      cell: (r) => (
+        <div className="grid gap-0.5 text-caption">
+          <span className="text-ink-muted">{r.comment ?? "—"}</span>
+          {r.review_comment && <span className="text-ink-faint">Admin: {r.review_comment}</span>}
+        </div>
+      ),
+    },
+    {
+      id: "status",
+      header: "Status",
+      sortValue: (r) => r.status,
+      cell: (r) => <StatusBadge health={REQ_HEALTH[r.status]} label={REQ_LABEL[r.status]} />,
+    },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      align: "right",
+      cell: (r) =>
+        r.status === "pending" || r.status === "approved" ? (
+          <div className="flex items-center justify-end gap-1.5">
+            <input
+              aria-label={`Review note for request ${r.id}`}
+              value={notes[r.id] ?? ""}
+              onChange={(e) => setNotes((prev) => ({ ...prev, [r.id]: e.target.value }))}
+              placeholder="Note..."
+              className="h-7 w-32 rounded-control border border-hairline bg-surface px-2 text-xs text-ink placeholder:text-ink-faint"
+            />
+            {r.status === "pending" && (
+              <>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={approve.isPending}
+                  onClick={() => approve.mutate(r)}
+                >
+                  <Check aria-hidden /> Approve
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={reject.isPending}
+                  onClick={() => reject.mutate(r)}
+                >
+                  <X aria-hidden /> Reject
+                </Button>
+              </>
+            )}
+            {r.status === "approved" && (
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={revoke.isPending}
+                onClick={() => revoke.mutate(r)}
+              >
+                <ShieldOff aria-hidden /> Revoke
+              </Button>
+            )}
+          </div>
+        ) : (
+          <span className="text-caption text-ink-faint">
+            {r.reviewed_by_email ?? r.reviewed_by ?? "—"}
+          </span>
+        ),
+    },
+  ];
+
+  return (
+    <Panel>
+      <PanelHeader
+        title="Permission approval gate"
+        description="Review model access requests submitted by project members."
+        actions={
+          <Select
+            aria-label="Filter permission requests by status"
+            className="h-8 w-auto text-xs"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as PermissionRequestStatus | "")}
+          >
+            <option value="pending">Pending</option>
+            <option value="approved">Approved</option>
+            <option value="rejected">Rejected</option>
+            <option value="revoked">Revoked</option>
+            <option value="">All statuses</option>
+          </Select>
+        }
+      />
+      <DataTable
+        compact
+        caption="Permission requests"
+        rows={requests.data ?? []}
+        loading={requests.isPending}
+        rowKey={(r) => String(r.id)}
+        columns={columns}
+        searchText={(r) =>
+          `${r.owner_id} ${r.backend_name} ${r.requested_models.join(" ")} ${r.comment ?? ""} ${r.requested_by_email ?? ""}`
+        }
+        searchLabel="Filter requests"
+        empty={
+          statusFilter === "pending"
+            ? "No pending access requests."
+            : "No access requests match this filter."
+        }
+      />
+    </Panel>
   );
 }

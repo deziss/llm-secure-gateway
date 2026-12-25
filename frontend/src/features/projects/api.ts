@@ -59,6 +59,24 @@ export interface OwnerPermission {
   created_at: string;
 }
 
+export type PermissionRequestStatus = "pending" | "approved" | "rejected" | "revoked";
+
+export interface PermissionRequest {
+  id: number;
+  owner_id: string;
+  backend_name: string;
+  requested_models: string[];
+  comment: string | null;
+  status: PermissionRequestStatus;
+  requested_by: string;
+  requested_by_email: string | null;
+  reviewed_by: string | null;
+  reviewed_by_email: string | null;
+  review_comment: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
 export interface BackendName {
   name: string;
 }
@@ -206,3 +224,60 @@ export const addPermission = (ownerId: string, backend: string, models: string[]
 
 export const removePermission = (ownerId: string, permissionId: number) =>
   api(`/admin/projects/${enc(ownerId)}/permissions/${permissionId}`, { method: "DELETE" });
+
+export const ownerPermissionRequestsQuery = (ownerId: string) =>
+  queryOptions({
+    queryKey: ["projects", "permission-requests", ownerId],
+    queryFn: () =>
+      api<PermissionRequest[]>(`/admin/projects/${enc(ownerId)}/permission-requests?limit=200`),
+  });
+
+export const allPermissionRequestsQuery = (status?: PermissionRequestStatus | "") =>
+  queryOptions({
+    queryKey: ["projects", "permission-requests", "all", status || "all"],
+    queryFn: () => {
+      const qs = new URLSearchParams({ limit: "200" });
+      if (status) qs.set("status", status);
+      return api<PermissionRequest[]>(`/admin/permission-requests?${qs.toString()}`);
+    },
+  });
+
+export const createPermissionRequest = (
+  ownerId: string,
+  backend: string,
+  models: string[],
+  comment?: string,
+) =>
+  api<PermissionRequest>(`/admin/projects/${enc(ownerId)}/permission-requests`, {
+    method: "POST",
+    body: {
+      backend_name: backend,
+      requested_models: models,
+      comment: comment?.trim() || null,
+    },
+  });
+
+export const approvePermissionRequest = (
+  requestId: number,
+  reviewComment?: string,
+  allowedModels?: string[],
+) =>
+  api<PermissionRequest>(`/admin/permission-requests/${requestId}/approve`, {
+    method: "POST",
+    body: {
+      review_comment: reviewComment?.trim() || null,
+      ...(allowedModels ? { allowed_models: allowedModels } : {}),
+    },
+  });
+
+export const rejectPermissionRequest = (requestId: number, reviewComment?: string) =>
+  api<PermissionRequest>(`/admin/permission-requests/${requestId}/reject`, {
+    method: "POST",
+    body: { review_comment: reviewComment?.trim() || null },
+  });
+
+export const revokePermissionRequest = (requestId: number, reviewComment?: string) =>
+  api<PermissionRequest>(`/admin/permission-requests/${requestId}/revoke`, {
+    method: "POST",
+    body: { review_comment: reviewComment?.trim() || null },
+  });

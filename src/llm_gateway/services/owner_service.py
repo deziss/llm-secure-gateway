@@ -118,6 +118,8 @@ class OwnerService:
         return owner
 
     async def set_provider_key(self, session: AsyncSession, owner_id: str, provider: str, key: str) -> ProviderKey:
+        from sqlalchemy.exc import IntegrityError
+
         encrypted = self.encrypt(key)
         result = await session.execute(
             select(ProviderKey).where(ProviderKey.owner_id == owner_id, ProviderKey.provider_id == provider)
@@ -127,12 +129,29 @@ class OwnerService:
             existing.encrypted_key = encrypted
             session.add(existing)
             pk = existing
+            await session.commit()
+            await session.refresh(pk)
         else:
             pk = ProviderKey(owner_id=owner_id, provider_id=provider, encrypted_key=encrypted)
             session.add(pk)
-        
-        await session.commit()
-        await session.refresh(pk)
+            try:
+                await session.commit()
+                await session.refresh(pk)
+            except IntegrityError:
+                await session.rollback()
+                retry = await session.execute(
+                    select(ProviderKey).where(
+                        ProviderKey.owner_id == owner_id,
+                        ProviderKey.provider_id == provider,
+                    )
+                )
+                pk = retry.scalars().first()
+                if not pk:
+                    raise
+                pk.encrypted_key = encrypted
+                session.add(pk)
+                await session.commit()
+                await session.refresh(pk)
         invalidate_provider_key(owner_id, provider)
 
         # Auto-detect and populate provider model rates from catalog

@@ -1,3 +1,15 @@
+## [3.4.0] - 2026-12-25
+
+Release Notes: **`v3.4.0`** adds the **Model Permission Approval Gate** (users request model server access with allowed models and justification comments; admins approve, reject, or revoke from **Projects & keys** with optional review notes and audit events) and hardens **backend upsert & concurrent `IntegrityError` race safety** across 7 persistence paths (`OwnerPermission`, `ProviderKey`, `ModelPricing`, `auto_seed_pricing_for_provider`, `McpServer`, `McpOAuthConsent`, and `SystemSetting`). Includes additive migration `036_permission_requests`.
+
+### ✨ Added
+
+- **Model Permission Approval Gate (`models.py`, `alembic/versions/036_permission_requests.py`, `routers/owners.py`, `frontend/src/features/projects/`):** Added `PermissionRequest` (`permission_request` table) and endpoints `/admin/projects/{owner_id}/permission-requests` (`POST`/`GET`), `/admin/permission-requests` (`GET`, admin-only queue), and `/admin/permission-requests/{request_id}/{approve,reject,revoke}` (`POST`, admin-only). Approving upserts `OwnerPermission` (optionally narrowing `allowed_models`) and invalidates the permission cache; revoking deletes the matching `OwnerPermission` and invalidates the cache. All transitions emit audit events. Added **Request model access** form (non-admin users), **Access requests** list in the permissions dialog, and the **Permission approval gate** queue panel on **Projects & keys**.
+
+### 🐛 Fixed
+
+- **Backend Upsert & Concurrent Race Safety (`routers/owners.py`, `services/owner_service.py`, `services/spend_service.py`, `services/pricing_catalog.py`, `routers/mcp_admin.py`, `mcp/oauth_server.py`, `routers/settings.py`):** Fixed the `POST /admin/projects/{owner_id}/permissions` `500 Internal Server Error` when granting an already-permitted `(owner_id, backend_name)` pair by switching to safe upsert (`_upsert_owner_permission()`) with `IntegrityError` rollback/retry, and updated the dialog button label to **Update access** when already granted. Audited all `UniqueConstraint` / `unique=True` / primary-key insert paths and added `IntegrityError` rollback/retry (or `409 Conflict` for `create_mcp_server`) across `ProviderKey`, `ModelPricing`, `auto_seed_pricing_for_provider`, `McpServer`, `McpOAuthConsent`, and `SystemSetting`.
+
 ## [3.3.0] - 2026-12-25
 
 Release Notes: **`v3.3.0`** fixes long-context coding-agent slowdowns & `/compact` `422` failures and refreshes all documentation for `v3.1.0`–`v3.3.0`: **APC-safe Tier-1 tool clearing** (`context/manager.py` gates clearing on `bg_summary_pct` in `compact`/`hybrid` modes; `CONTEXT_KEEP_RECENT_TOOL_PAIRS=12` in `docker-compose.prod.yml`), **90s Empty-Reply & `<think>` recovery** (`EMPTY_REPLY_PEEK_MAX_S=90`, inline `<think>`-only empty detection, `enable_thinking=False` vLLM replay), **static vLLM VRAM threshold tuning** (`soft_vram_pct=96.0`, `hard_vram_pct=99.5`), Context Store test isolation fix, and full docs sync.

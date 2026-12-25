@@ -463,7 +463,7 @@ Store an encrypted provider API key for an owner.
 List provider key metadata (provider IDs only — keys are never returned).
 
 ### `POST /admin/owners/{owner_id}/permissions`
-Grant an owner access to a backend.
+Grant or update an owner's access to a backend (also served at `/admin/projects/{owner_id}/permissions`). Idempotent upsert on `(owner_id, backend_name)`: if a permission row already exists, `allowed_models` is updated in place and `200` is returned.
 
 **Request**
 ```json
@@ -482,8 +482,19 @@ Use `["*"]` to allow all models or endpoints. Use specific values to restrict:
 }
 ```
 
-### `DELETE /admin/owners/{owner_id}/permissions/{backend_name}`
-Revoke an owner's access to a backend.
+### `DELETE /admin/owners/{owner_id}/permissions/{permission_id}`
+Revoke an owner's access to a backend (also served at `/admin/projects/{owner_id}/permissions/{permission_id}`).
+
+### Permission Approval Gate
+
+Also mirrored under `/admin/projects/{owner_id}/permission-requests`.
+
+- **`POST /admin/owners/{owner_id}/permission-requests`** — Project owner, manager, or admin submits a request (`backend_name`, `requested_models`, optional `comment`). Created with `status: "pending"`.
+- **`GET /admin/owners/{owner_id}/permission-requests?status=`** — List requests for a project (newest first).
+- **`GET /admin/permission-requests?status=`** — Admin-only global approval queue across all projects.
+- **`POST /admin/permission-requests/{request_id}/approve`** — Admin-only. Optional body `{ "review_comment": "...", "allowed_models": [...] }`. Upserts `OwnerPermission`, invalidates permission cache, marks `approved`.
+- **`POST /admin/permission-requests/{request_id}/reject`** — Admin-only. Optional body `{ "review_comment": "..." }`. Marks `rejected`.
+- **`POST /admin/permission-requests/{request_id}/revoke`** — Admin-only. Optional body `{ "review_comment": "..." }`. Removes matching `OwnerPermission`, invalidates permission cache, marks `revoked`.
 
 ---
 

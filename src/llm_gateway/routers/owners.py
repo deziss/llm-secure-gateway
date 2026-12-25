@@ -5,8 +5,18 @@ from fastapi.routing import APIRoute
 from typing import List, Optional
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from datetime import datetime
-from ..models import APIKey, APIKeyCreate, Owner, OwnerResponse, ProviderKey, OwnerType, OwnerPermission, LLMBackend
+from datetime import datetime, timezone
+from ..models import (
+    APIKey,
+    APIKeyCreate,
+    LLMBackend,
+    Owner,
+    OwnerPermission,
+    OwnerResponse,
+    OwnerType,
+    PermissionRequest,
+    ProviderKey,
+)
 from ..services import AuthService, OwnerService, get_auth_service, get_owner_service
 from ..database import get_session
 from ..pagination import pagination_params
@@ -449,6 +459,62 @@ class OwnerPermissionCreate(BaseModel):
     allowed_models: List[str] = ["*"]
     allowed_endpoints: List[str] = ["*"]
 
+async def _upsert_owner_permission(
+    session: AsyncSession,
+    owner_id: str,
+    backend_name: str,
+    allowed_models: List[str],
+) -> OwnerPermission:
+    """Insert or update an OwnerPermission row on (owner_id, backend_name)."""
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    existing_res = await session.execute(
+        select(OwnerPermission).where(
+            OwnerPermission.owner_id == owner_id,
+            OwnerPermission.backend_name == backend_name,
+        )
+    )
+    perm = existing_res.scalars().first()
+    if perm:
+        perm.allowed_models = allowed_models
+        perm.allowed_endpoints = ["*"]
+        await session.commit()
+        await session.refresh(perm)
+        return perm
+
+    perm = OwnerPermission(
+        owner_id=owner_id,
+        backend_name=backend_name,
+        allowed_models=allowed_models,
+        allowed_endpoints=["*"],
+    )
+    session.add(perm)
+    try:
+        await session.commit()
+        await session.refresh(perm)
+        return perm
+    except IntegrityError:
+        await session.rollback()
+        retry_res = await session.execute(
+            select(OwnerPermission).where(
+                OwnerPermission.owner_id == owner_id,
+                OwnerPermission.backend_name == backend_name,
+            )
+        )
+        perm = retry_res.scalars().first()
+        if not perm:
+            raise HTTPException(
+                status_code=409,
+                detail="Permission for this project and backend already exists",
+            )
+        perm.allowed_models = allowed_models
+        perm.allowed_endpoints = ["*"]
+        await session.commit()
+        await session.refresh(perm)
+        return perm
+
+
 @router.post(
     "/owners/{owner_id}/permissions",
     response_model=OwnerPermission,
@@ -461,6 +527,7 @@ async def create_owner_permission(
     user = Depends(require_admin)
 ) -> OwnerPermission:
     from sqlalchemy import select
+
     res = await session.execute(select(LLMBackend).where(LLMBackend.name == perm_data.backend_name))
     if not res.scalars().first():
         raise HTTPException(status_code=404, detail="Backend not found")
@@ -470,19 +537,15 @@ async def create_owner_permission(
         raise HTTPException(status_code=404, detail="Owner not found")
     # allowed_endpoints is no longer enforced at the owner-permission level.
     # Endpoint-type auth is handled by API key scopes in PolicyMiddleware.
-    new_perm = OwnerPermission(
-        owner_id=owner_id,
-        backend_name=perm_data.backend_name,
-        allowed_models=perm_data.allowed_models,
-        allowed_endpoints=["*"],
+    # Upsert on (owner_id, backend_name) so re-granting updates allowed_models
+    # instead of raising an unhandled IntegrityError (500) on uq_owner_backend_perm.
+    perm = await _upsert_owner_permission(
+        session, owner_id, perm_data.backend_name, perm_data.allowed_models
     )
-    session.add(new_perm)
-    await session.commit()
-    await session.refresh(new_perm)
     from ..proxy_helpers import invalidate_owner_permissions
 
     invalidate_owner_permissions(owner_id)
-    return new_perm
+    return perm
 
 @router.get("/owners/{owner_id}/permissions", response_model=List[OwnerPermission])
 async def list_owner_permissions(
@@ -528,6 +591,276 @@ async def delete_owner_permission(
 
     invalidate_owner_permissions(owner_id)
     return {"status": "deleted"}
+
+
+# ── Permission Approval Gate ──────────────────────────────────────────────
+
+class PermissionRequestCreate(BaseModel):
+    backend_name: str
+    requested_models: List[str] = ["*"]
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
+
+class PermissionRequestReview(BaseModel):
+    review_comment: Optional[str] = Field(default=None, max_length=2000)
+    allowed_models: Optional[List[str]] = None
+
+
+def _valid_models(models: Optional[List[str]]) -> List[str]:
+    cleaned = [m.strip() for m in (models or []) if m and m.strip()]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Specify at least one model or '*'")
+    return cleaned
+
+
+async def _log_perm_audit(event_type: str, user, resource: str, decision: str, meta: dict) -> None:
+    try:
+        from ..audit import log_audit_event
+
+        identity = f"user:{getattr(user, 'email', None) or getattr(user, 'id', 'unknown')}"
+        await log_audit_event(
+            event_type=event_type,
+            identity=identity,
+            resource=resource,
+            decision=decision,
+            metadata=meta,
+        )
+    except Exception as exc:  # pragma: no cover - audit must not break review flow
+        logger.debug("permission request audit failed: %s", exc)
+
+
+@router.post(
+    "/owners/{owner_id}/permission-requests",
+    response_model=PermissionRequest,
+    dependencies=_projects_gate,
+)
+async def create_permission_request(
+    owner_id: str,
+    body: PermissionRequestCreate,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(current_active_user),
+) -> PermissionRequest:
+    from sqlalchemy import select
+
+    owner_res = await session.execute(select(Owner).where(Owner.id == owner_id))
+    owner = owner_res.scalars().first()
+    if not owner:
+        raise HTTPException(status_code=404, detail="Owner not found")
+    if not is_admin_or_manager(user) and owner.user_id != str(user.id):
+        raise HTTPException(status_code=403, detail="Not authorized to request access for this project")
+    backend_res = await session.execute(select(LLMBackend).where(LLMBackend.name == body.backend_name))
+    if not backend_res.scalars().first():
+        raise HTTPException(status_code=404, detail="Backend not found")
+
+    models = _valid_models(body.requested_models)
+    comment = body.comment.strip() if body.comment and body.comment.strip() else None
+    req = PermissionRequest(
+        owner_id=owner_id,
+        backend_name=body.backend_name,
+        requested_models=models,
+        comment=comment,
+        status="pending",
+        requested_by=str(user.id),
+        requested_by_email=getattr(user, "email", None),
+    )
+    session.add(req)
+    await session.commit()
+    await session.refresh(req)
+    await _log_perm_audit(
+        "permission_request_created",
+        user,
+        f"project:{owner_id}/backend:{body.backend_name}",
+        "pending",
+        {"request_id": req.id, "requested_models": models, "comment": comment},
+    )
+    return req
+
+
+@router.get(
+    "/owners/{owner_id}/permission-requests",
+    response_model=List[PermissionRequest],
+)
+async def list_owner_permission_requests(
+    owner_id: str,
+    status: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(current_active_user),
+    pagination: tuple = Depends(pagination_params),
+) -> list:
+    from sqlalchemy import select
+
+    skip, limit = pagination
+    if not is_admin_or_manager(user):
+        owner_res = await session.execute(select(Owner).where(Owner.id == owner_id))
+        owner_obj = owner_res.scalars().first()
+        if not owner_obj or owner_obj.user_id != str(user.id):
+            raise HTTPException(status_code=403, detail="Not authorized")
+    stmt = select(PermissionRequest).where(PermissionRequest.owner_id == owner_id)
+    if status:
+        stmt = stmt.where(PermissionRequest.status == status)
+    stmt = stmt.order_by(PermissionRequest.created_at.desc()).offset(skip).limit(limit)
+    result = await session.execute(stmt)
+    return result.scalars().all()
+
+
+@router.get(
+    "/permission-requests",
+    response_model=List[PermissionRequest],
+    tags=["admin-projects"],
+)
+async def list_all_permission_requests(
+    status: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_admin),
+    pagination: tuple = Depends(pagination_params),
+) -> list:
+    from sqlalchemy import select
+
+    skip, limit = pagination
+    stmt = select(PermissionRequest)
+    if status:
+        stmt = stmt.where(PermissionRequest.status == status)
+    stmt = stmt.order_by(PermissionRequest.created_at.desc()).offset(skip).limit(limit)
+    result = await session.execute(stmt)
+    return result.scalars().all()
+
+
+@router.post(
+    "/permission-requests/{request_id}/approve",
+    response_model=PermissionRequest,
+    dependencies=_projects_gate,
+    tags=["admin-projects"],
+)
+async def approve_permission_request(
+    request_id: int,
+    body: Optional[PermissionRequestReview] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_admin),
+) -> PermissionRequest:
+    from sqlalchemy import select
+
+    res = await session.execute(select(PermissionRequest).where(PermissionRequest.id == request_id))
+    req = res.scalars().first()
+    if not req:
+        raise HTTPException(status_code=404, detail="Permission request not found")
+    if req.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Cannot approve request with status '{req.status}'")
+
+    approved_models = _valid_models(body.allowed_models) if (body and body.allowed_models is not None) else req.requested_models
+    review_comment = body.review_comment.strip() if (body and body.review_comment and body.review_comment.strip()) else None
+
+    await _upsert_owner_permission(session, req.owner_id, req.backend_name, approved_models)
+    from ..proxy_helpers import invalidate_owner_permissions
+
+    invalidate_owner_permissions(req.owner_id)
+
+    req.status = "approved"
+    req.requested_models = approved_models
+    req.reviewed_by = str(user.id)
+    req.reviewed_by_email = getattr(user, "email", None)
+    req.review_comment = review_comment
+    req.reviewed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await session.commit()
+    await session.refresh(req)
+    await _log_perm_audit(
+        "permission_request_approved",
+        user,
+        f"project:{req.owner_id}/backend:{req.backend_name}",
+        "allow",
+        {"request_id": req.id, "allowed_models": approved_models, "review_comment": review_comment},
+    )
+    return req
+
+
+@router.post(
+    "/permission-requests/{request_id}/reject",
+    response_model=PermissionRequest,
+    dependencies=_projects_gate,
+    tags=["admin-projects"],
+)
+async def reject_permission_request(
+    request_id: int,
+    body: Optional[PermissionRequestReview] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_admin),
+) -> PermissionRequest:
+    from sqlalchemy import select
+
+    res = await session.execute(select(PermissionRequest).where(PermissionRequest.id == request_id))
+    req = res.scalars().first()
+    if not req:
+        raise HTTPException(status_code=404, detail="Permission request not found")
+    if req.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Cannot reject request with status '{req.status}'")
+
+    review_comment = body.review_comment.strip() if (body and body.review_comment and body.review_comment.strip()) else None
+    req.status = "rejected"
+    req.reviewed_by = str(user.id)
+    req.reviewed_by_email = getattr(user, "email", None)
+    req.review_comment = review_comment
+    req.reviewed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await session.commit()
+    await session.refresh(req)
+    await _log_perm_audit(
+        "permission_request_rejected",
+        user,
+        f"project:{req.owner_id}/backend:{req.backend_name}",
+        "deny",
+        {"request_id": req.id, "review_comment": review_comment},
+    )
+    return req
+
+
+@router.post(
+    "/permission-requests/{request_id}/revoke",
+    response_model=PermissionRequest,
+    dependencies=_projects_gate,
+    tags=["admin-projects"],
+)
+async def revoke_permission_request(
+    request_id: int,
+    body: Optional[PermissionRequestReview] = None,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_admin),
+) -> PermissionRequest:
+    from sqlalchemy import select
+
+    res = await session.execute(select(PermissionRequest).where(PermissionRequest.id == request_id))
+    req = res.scalars().first()
+    if not req:
+        raise HTTPException(status_code=404, detail="Permission request not found")
+    if req.status != "approved":
+        raise HTTPException(status_code=409, detail=f"Cannot revoke request with status '{req.status}'")
+
+    perm_res = await session.execute(
+        select(OwnerPermission).where(
+            OwnerPermission.owner_id == req.owner_id,
+            OwnerPermission.backend_name == req.backend_name,
+        )
+    )
+    perm = perm_res.scalars().first()
+    if perm:
+        await session.delete(perm)
+
+    review_comment = body.review_comment.strip() if (body and body.review_comment and body.review_comment.strip()) else None
+    req.status = "revoked"
+    req.reviewed_by = str(user.id)
+    req.reviewed_by_email = getattr(user, "email", None)
+    req.review_comment = review_comment
+    req.reviewed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await session.commit()
+    await session.refresh(req)
+    from ..proxy_helpers import invalidate_owner_permissions
+
+    invalidate_owner_permissions(req.owner_id)
+    await _log_perm_audit(
+        "permission_request_revoked",
+        user,
+        f"project:{req.owner_id}/backend:{req.backend_name}",
+        "deny",
+        {"request_id": req.id, "review_comment": review_comment},
+    )
+    return req
 
 
 # "Owners" are presented as "Projects" (a project holds API keys, a budget and
