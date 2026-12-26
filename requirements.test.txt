@@ -21,7 +21,7 @@ argon2-cffi==25.1.0
     # via pwdlib
 argon2-cffi-bindings==26.2.0
     # via argon2-cffi
-arize-phoenix-otel==0.17.3
+arize-phoenix-otel==0.17.4
     # via llm-gateway (pyproject.toml)
 asgiref==3.13.0
     # via opentelemetry-instrumentation-asgi
