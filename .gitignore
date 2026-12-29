@@ -148,3 +148,6 @@ frontend/playwright-report/
 # Retired Jinja/vanilla-JS admin UI, kept locally for reference only
 _legacy_ui/
 
+# Standalone Go deziss-agent (kept untracked locally for now)
+go-agent/
+

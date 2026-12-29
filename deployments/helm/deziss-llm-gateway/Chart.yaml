@@ -3,7 +3,7 @@ name: deziss-llm-gateway
 description: Production-grade Helm chart for Deziss LLM Secure Gateway (API proxy, admin UI, migrations, observability, and optional GPU agent)
 type: application
 version: 0.1.0
-appVersion: "3.5.0"
+appVersion: "3.6.0"
 home: https://github.com/deziss/llm-secure-gateway
 sources:
   - https://github.com/deziss/llm-secure-gateway

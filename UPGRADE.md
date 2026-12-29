@@ -1,5 +1,13 @@
 # Upgrade Guide
 
+## Upgrading to `3.6.0`: Inference Intelligence Agent, Context Integrity Engine & Transfer Lineage
+
+No database migration required (`alembic_version` remains at `037_context_2_hierarchy`). Rebuild/restart `gateway` and `llm-gpu-agent` (optional).
+
+- **Universal Inference Intelligence Agent**: `llm-gpu-agent` now exposes loopback-only engine/KV/prefix-cache telemetry at `GET /v1/inference` (disable with `GPU_AGENT_INFERENCE_METRICS=0`). Gateway exposes `/api/v1/inference/kv-cache/*` (`require_manager`) and `POST /api/v1/inference/kv-cache/ingest` (`require_admin`). `POST /snapshot` stays disabled (`403`) unless `INFERENCE_KV_SNAPSHOT_ENABLED=true`.
+- **Context Integrity Engine**: Shipped alongside existing `context/` (`src/llm_gateway/context_intelligence/`) without altering live hybrid compaction yet; validate workloads using `tests/context_intelligence/`.
+- **Agent Transfer Lineage**: Pure stdlib `observability/transfers.py` (`get_transfer_tracker()`) is ready for instrumentation with separated latencies and SHA-256 verification.
+
 ## Upgrading to `3.5.0`: Context 2.0, Trace Diagnostics, Theme Toggle & Kubernetes Helm
 
 Additive database migration **`037_context_2_hierarchy`** adds `user.context_config` and creates `agent_context_profile` (idempotent — skipped if already created via `create_all`). Run `alembic upgrade head` (or let the `migrate` service / Helm `pre-upgrade` Job run), then rebuild/restart `gateway` and `frontend`.

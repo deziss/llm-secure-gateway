@@ -1,0 +1,66 @@
+"""Context Integrity Engine for zero-corruption LLM context compaction."""
+from .atomic import (
+    AtomicCompactionCoordinator,
+    CompactionCommitResult,
+    IntegrityValidationError,
+    RollbackEntry,
+    VersionConflictError,
+)
+from .classifier import classify_messages, classify_text, default_strategy_for_segment
+from .fact_registry import ConflictRecord, FactRegistry, RegistrySnapshot
+from .types import (
+    CompactionStrategy,
+    ContextSegment,
+    FactRecord,
+    FactScope,
+    IntegrityReport,
+    SegmentType,
+    SourceRef,
+    ValidationCheckResult,
+    ValidationIssue,
+    ValidationSeverity,
+)
+from .validation import (
+    CalculationRule,
+    group_facts_by_entity,
+    multiply_rule,
+    sum_rule,
+    validate_calculation_integrity,
+    validate_compaction_integrity,
+    validate_numerical_integrity,
+    validate_referential_integrity,
+    validate_relationship_integrity,
+)
+
+__all__ = [
+    "AtomicCompactionCoordinator",
+    "CalculationRule",
+    "CompactionCommitResult",
+    "CompactionStrategy",
+    "ConflictRecord",
+    "ContextSegment",
+    "FactRecord",
+    "FactRegistry",
+    "FactScope",
+    "IntegrityReport",
+    "IntegrityValidationError",
+    "RegistrySnapshot",
+    "RollbackEntry",
+    "SegmentType",
+    "SourceRef",
+    "ValidationCheckResult",
+    "ValidationIssue",
+    "ValidationSeverity",
+    "VersionConflictError",
+    "classify_messages",
+    "classify_text",
+    "default_strategy_for_segment",
+    "group_facts_by_entity",
+    "multiply_rule",
+    "sum_rule",
+    "validate_calculation_integrity",
+    "validate_compaction_integrity",
+    "validate_numerical_integrity",
+    "validate_referential_integrity",
+    "validate_relationship_integrity",
+]

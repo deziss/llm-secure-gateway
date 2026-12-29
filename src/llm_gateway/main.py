@@ -458,6 +458,8 @@ from .routers.throttle import router as throttle_router
 app.include_router(throttle_router)
 from .routers.kv_events import router as kv_events_router
 app.include_router(kv_events_router)
+from .routers.inference_kv import router as inference_kv_router
+app.include_router(inference_kv_router)
 from .routers.provider_verify import router as provider_verify_router
 app.include_router(provider_verify_router)
 from .routers.dataplane import router as dataplane_router

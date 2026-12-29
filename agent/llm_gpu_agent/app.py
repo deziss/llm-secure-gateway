@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .collect import MIB, AmdCollector, NvidiaCollector
 from . import containers
+from . import inference
 from . import portwatch
 from . import workload
 from .engines import VLLM, Discovery, budget_from_env, interval_from_env
@@ -117,7 +118,8 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
                  lookup=None, proc_root: str = "/proc", engines=None,
                  port_watcher: Optional[portwatch.PortWatcher] = None,
                  workload_resolver: Optional[workload.WorkloadResolver] = None,
-                 docker=None) -> dict:
+                 docker=None,
+                 inference_collector=None) -> dict:
     """One snapshot. `engines` may be None (disabled), a Discovery, or a list of engine dicts.
 
     Engine discovery is disabled when `engines` is None so that a caller (or a test) asking for
@@ -176,6 +178,12 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
     }
     if port_access is not None:
         doc["port_access"] = port_access
+    if inference_collector is not None:
+        try:
+            doc["inference"] = inference_collector(engine_list, host)
+        except Exception:  # never cost the agent its GPU sample
+            logger.debug("inference snapshot failed", exc_info=True)
+            doc["inference"] = []
     return doc
 
 
@@ -439,7 +447,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/readyz":  # unauthenticated on purpose: a container HEALTHCHECK has no token
             ok, body = self.server.state.readiness()
             return self._send(200 if ok else 503, json.dumps(body).encode(), "application/json")
-        if path not in ("/v1/gpu", "/metrics"):
+        if path not in ("/v1/gpu", "/v1/inference", "/metrics"):
             return self._send(404, b'{"error": "not found"}', "application/json")
         if not self._authorized():
             return self._send(401, b'{"error": "unauthorized"}', "application/json",
@@ -447,6 +455,14 @@ class _Handler(BaseHTTPRequestHandler):
         doc = self.server.state.get()
         if path == "/v1/gpu":
             return self._send(200, json.dumps(doc).encode(), "application/json")
+        if path == "/v1/inference":
+            body = {
+                "host": doc.get("host"),
+                "agent_version": doc.get("agent_version"),
+                "generated_at": doc.get("generated_at"),
+                "snapshots": list(doc.get("inference") or []),
+            }
+            return self._send(200, json.dumps(body).encode(), "application/json")
         return self._send(200, metrics_text(doc).encode(), "text/plain; version=0.0.4; charset=utf-8")
 
 
@@ -533,10 +549,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                     [str(n) for n in watcher.trusted] or "none (all hits are unapproved)")
     state = AgentState(token, args.host_label, poll_interval=args.interval)
     resolver = workload.get_resolver() if watcher is not None else None
+    inf_collector = (
+        inference.collector.CachedInferenceCollector().collect
+        if inference.inference_metrics_enabled()
+        else None
+    )
     poller = _Poller(state,
                      lambda: collect_once(nvidia, amd, args.host_label, engines=engines,
                                           port_watcher=watcher, workload_resolver=resolver,
-                                          docker=docker),
+                                          docker=docker, inference_collector=inf_collector),
                      args.interval)
     poller.state.set(poller.collect())
     poller.start()
