@@ -5,37 +5,34 @@ import { BookOpen, HelpCircle, LogOut, Monitor, Moon, ShieldAlert, Sun } from "l
 import type { ReactNode } from "react";
 import { setTheme, type ThemeChoice, useTheme } from "@/app/theme";
 import { logout, useUIContext } from "@/features/session/api";
-import { cn } from "@/lib/cn";
 import { BrandIcon } from "./nav";
 
-const THEMES: { value: ThemeChoice; label: string; icon: typeof Sun }[] = [
-  { value: "light", label: "Light", icon: Sun },
-  { value: "dark", label: "Dark", icon: Moon },
-  { value: "system", label: "System", icon: Monitor },
-];
+const THEME_ORDER: ThemeChoice[] = ["light", "dark", "system"];
+const THEME_META: Record<ThemeChoice, { label: string; icon: typeof Sun }> = {
+  light: { label: "Light", icon: Sun },
+  dark: { label: "Dark", icon: Moon },
+  system: { label: "System", icon: Monitor },
+};
 
 function ThemeSwitch() {
   const theme = useTheme();
+  const idx = THEME_ORDER.indexOf(theme);
+  const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length] ?? "light";
+  const current = THEME_META[theme] ?? THEME_META.light;
+  const Icon = current.icon;
+  const label = `Theme: ${current.label} (click for ${THEME_META[next].label})`;
   return (
-    <fieldset className="flex rounded-control border border-hairline bg-inset p-0.5">
-      <legend className="sr-only">Theme</legend>
-      {THEMES.map(({ value, label, icon: Icon }) => (
-        <button
-          key={value}
-          type="button"
-          aria-pressed={theme === value}
-          title={label}
-          onClick={() => setTheme(value)}
-          className={cn(
-            "grid size-8 place-items-center rounded-[calc(var(--radius-control)-2px)] text-ink-muted transition-colors hover:text-ink",
-            theme === value && "bg-raised text-accent-fg",
-          )}
-        >
-          <Icon className="size-4" aria-hidden />
-          <span className="sr-only">{label}</span>
-        </button>
-      ))}
-    </fieldset>
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={() => setTheme(next)}
+      className="inline-flex rounded-control border border-hairline bg-inset p-0.5 text-ink-muted transition-colors hover:text-ink"
+    >
+      <span className="grid size-8 place-items-center rounded-[calc(var(--radius-control)-2px)] bg-raised text-accent-fg">
+        <Icon className="size-4" aria-hidden />
+      </span>
+    </button>
   );
 }
 
@@ -111,11 +108,11 @@ export function Topbar({ menuButton }: { menuButton: ReactNode }) {
         to="/guides"
         aria-label="Docs & guides"
         title="Docs & guides"
-        className="inline-flex rounded-control border border-hairline bg-inset p-0.5 text-ink-muted transition-colors hover:text-ink"
+        className="hidden rounded-control border border-hairline bg-inset p-0.5 text-ink-muted transition-colors hover:text-ink lg:inline-flex"
       >
         <span className="inline-flex h-8 items-center gap-1.5 rounded-[calc(var(--radius-control)-2px)] px-2 text-caption font-medium">
           <BookOpen className="size-4" aria-hidden />
-          <span className="hidden sm:inline">Docs</span>
+          <span>Docs</span>
         </span>
       </Link>
       <Link
@@ -123,7 +120,7 @@ export function Topbar({ menuButton }: { menuButton: ReactNode }) {
         search={{ tab: "support" }}
         aria-label="Help & support"
         title="Help & support"
-        className="inline-flex rounded-control border border-hairline bg-inset p-0.5 text-ink-muted transition-colors hover:text-ink"
+        className="hidden rounded-control border border-hairline bg-inset p-0.5 text-ink-muted transition-colors hover:text-ink lg:inline-flex"
       >
         <span className="grid size-8 place-items-center rounded-[calc(var(--radius-control)-2px)]">
           <HelpCircle className="size-4" aria-hidden />

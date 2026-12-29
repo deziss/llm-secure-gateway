@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "deziss-llm-gateway.configMapName" . }}
+  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  labels:
+    {{- include "deziss-llm-gateway.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  GATEWAY_SERVER: {{ .Values.config.gatewayServer | quote }}
+  {{- if .Values.config.gatewayWorkers }}
+  GATEWAY_WORKERS: {{ .Values.config.gatewayWorkers | quote }}
+  {{- end }}
+  GATEWAY_REPLICAS: {{ include "deziss-llm-gateway.effectiveReplicas" . | quote }}
+  SERVE_UI: {{ ternary "false" "true" .Values.frontend.enabled | quote }}
+  ROUTING_STRATEGY: {{ .Values.config.routingStrategy | quote }}
+  THROTTLE_MODE: {{ .Values.config.throttleMode | quote }}
+  DB_POOL_SIZE: {{ .Values.config.dbPoolSize | quote }}
+  DB_MAX_OVERFLOW: {{ .Values.config.dbMaxOverflow | quote }}
+  DB_POOL_RECYCLE: {{ .Values.config.dbPoolRecycle | quote }}
+  DATABASE_READ_MAX_LAG_S: {{ .Values.config.databaseReadMaxLagS | quote }}
+  MAX_REQUEST_BYTES: {{ .Values.config.maxRequestBytes | quote }}
+  MAX_REQUEST_HARD_BYTES: {{ .Values.config.maxRequestHardBytes | quote }}
+  ENABLE_TELEMETRY: {{ .Values.config.enableTelemetry | quote }}
+  OBS_PROMETHEUS: {{ .Values.config.obsPrometheus | quote }}
+  OBS_METRICS_ALLOW_ANONYMOUS: {{ .Values.config.obsMetricsAllowAnonymous | quote }}
+  OBS_POLL_INTERVAL: {{ .Values.config.obsPollInterval | quote }}
+  OBS_GPU_POLL_INTERVAL: {{ .Values.config.obsGpuPollInterval | quote }}
+  OBS_FORCE_STREAM_USAGE: {{ .Values.config.obsForceStreamUsage | quote }}
+  CONTEXT_MEMORY_MODE: {{ .Values.config.contextMemoryMode | quote }}
+  CONTEXT_ISOLATE_AGENTS: {{ .Values.config.contextIsolateAgents | quote }}
+  CONTEXT_SESSION_TTL_DAYS: {{ .Values.config.contextSessionTtlDays | quote }}
+  CONTEXT_RETENTION_DAYS: {{ .Values.config.contextRetentionDays | quote }}
+  CONTEXT_COMPACT_TRIGGER_PCT: {{ .Values.config.contextCompactTriggerPct | quote }}
+  CONTEXT_TARGET_PCT: {{ .Values.config.contextTargetPct | quote }}
+  {{- if .Values.config.baseUrl }}
+  BASE_URL: {{ .Values.config.baseUrl | quote }}
+  {{- end }}
+  {{- range $key, $value := .Values.config.extra }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}

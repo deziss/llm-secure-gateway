@@ -1,5 +1,14 @@
 # Upgrade Guide
 
+## Upgrading to `3.5.0`: Context 2.0, Trace Diagnostics, Theme Toggle & Kubernetes Helm
+
+Additive database migration **`037_context_2_hierarchy`** adds `user.context_config` and creates `agent_context_profile` (idempotent — skipped if already created via `create_all`). Run `alembic upgrade head` (or let the `migrate` service / Helm `pre-upgrade` Job run), then rebuild/restart `gateway` and `frontend`.
+
+- **Context 2.0 Inheritance**: Resolution order is `global → project → api_key → user → agent`. `mode="off"` at any non-global layer now **inherits** from lower layers; only global `mode="off"` disables context management. Explicit `false` on boolean fields remains a valid override.
+- **Kubernetes Deployment**: Deploy via `deployments/helm/deziss-llm-gateway/` (see [docs/KUBERNETES.md](docs/KUBERNETES.md)). Separated probes are exposed at `/health/startup`, `/health/live`, and `/health/ready`.
+- **Trace Diagnostics**: New `GET /admin/observability/port-access/diagnostics` and `GET /admin/observability/agents/health` endpoints power the **Direct trace diagnostics** and **Trace pipeline** UI panels.
+- **Canonical Observability Paths**: All documentation is now normalized to `/admin/observability/...`.
+
 ## Upgrading to `3.4.5`: System › Conman, Playgrounds Dropdown & Direct Port Filtering
 
 No database migration required (`alembic_version` remains at `036_permission_requests`). Rebuild/restart `gateway` and `frontend` (and restart `nginx` if using static upstreams).

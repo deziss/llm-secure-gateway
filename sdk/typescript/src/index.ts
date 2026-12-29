@@ -1,7 +1,8 @@
-export { Gateway, getActiveRun, registerActiveRunResolver } from "./client.ts";
+export { Gateway, contextHeaders, getActiveRun, registerActiveRunResolver } from "./client.ts";
 export type {
   ActiveRunResolver,
   ChatCompletionsResource,
+  ContextResource,
   EmbeddingsResource,
   ModelsResource,
 } from "./client.ts";
@@ -34,6 +35,8 @@ export type {
   ChatMessageImageUrlPart,
   ChatMessageTextPart,
   ChatRole,
+  ContextPolicyQuery,
+  EffectiveContextPolicyResponse,
   EmbeddingData,
   EmbeddingRequest,
   EmbeddingResponse,

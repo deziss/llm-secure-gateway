@@ -23,8 +23,9 @@ from typing import (
     Sequence,
     Union,
 )
+from urllib.parse import urlencode
 
-from .core import _env, agent_run as _core_agent_run, current_run, run_headers
+from .core import _env, agent_run as _core_agent_run, context_headers, current_run, run_headers
 
 if TYPE_CHECKING:
     import httpx
@@ -538,11 +539,51 @@ def _build_url(base_url: str, path: str) -> str:
     clean_base = base_url.rstrip("/")
     if not path.startswith("/"):
         path = "/" + path
-    if clean_base.endswith("/v1") and path.startswith("/v1/"):
+    if clean_base.endswith("/v1") and path.startswith("/admin/"):
+        clean_base = clean_base[:-3]
+    elif clean_base.endswith("/v1") and path.startswith("/v1/"):
         path = path[3:]
     elif clean_base.endswith("/v1") and path == "/v1":
         path = ""
     return f"{clean_base}{path}"
+
+
+def _merge_context_headers(
+    extra_headers: Optional[Mapping[str, str]],
+    *,
+    agent: Optional[str] = None,
+    context_profile: Optional[str] = None,
+) -> Optional[dict[str, str]]:
+    ctx_hdrs = context_headers(agent=agent, context_profile=context_profile)
+    if not ctx_hdrs:
+        return dict(extra_headers) if extra_headers is not None else None
+    merged = dict(extra_headers) if extra_headers else {}
+    merged.update(ctx_hdrs)
+    return merged
+
+
+def _build_effective_context_path(
+    *,
+    owner_id: Optional[str] = None,
+    key_hash: Optional[str] = None,
+    key_prefix: Optional[str] = None,
+    user_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
+) -> str:
+    params: dict[str, str] = {}
+    if owner_id is not None:
+        params["owner_id"] = owner_id
+    if key_hash is not None:
+        params["key_hash"] = key_hash
+    if key_prefix is not None:
+        params["key_prefix"] = key_prefix
+    if user_id is not None:
+        params["user_id"] = user_id
+    if agent_id is not None:
+        params["agent_id"] = agent_id
+    if not params:
+        return "/admin/context/effective"
+    return f"/admin/context/effective?{urlencode(params)}"
 
 
 def _parse_error_response(response: Any, body_bytes: bytes) -> GatewayError:
@@ -878,6 +919,8 @@ class _CompletionsResource:
         model: str,
         messages: Sequence[Mapping[str, Any]],
         stream: bool = False,
+        agent: Optional[str] = None,
+        context_profile: Optional[str] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         **kwargs: Any,
     ) -> Union[ChatResponse, ChatCompletionStream]:
@@ -887,12 +930,15 @@ class _CompletionsResource:
             "stream": stream,
             **kwargs,
         }
+        merged_headers = _merge_context_headers(
+            extra_headers, agent=agent, context_profile=context_profile
+        )
         if stream:
             return self._client._request_stream(
-                "POST", "/v1/chat/completions", json_body=payload, extra_headers=extra_headers
+                "POST", "/v1/chat/completions", json_body=payload, extra_headers=merged_headers
             )
         data, resp_headers, req_headers = self._client._request_json(
-            "POST", "/v1/chat/completions", json_body=payload, extra_headers=extra_headers
+            "POST", "/v1/chat/completions", json_body=payload, extra_headers=merged_headers
         )
         return ChatResponse(data, headers=resp_headers, request_headers=req_headers)
 
@@ -901,6 +947,8 @@ class _CompletionsResource:
         *,
         model: str,
         messages: Sequence[Mapping[str, Any]],
+        agent: Optional[str] = None,
+        context_profile: Optional[str] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         **kwargs: Any,
     ) -> ChatCompletionStream:
@@ -909,6 +957,8 @@ class _CompletionsResource:
             model=model,
             messages=messages,
             stream=True,
+            agent=agent,
+            context_profile=context_profile,
             extra_headers=extra_headers,
             **kwargs,
         )
@@ -951,6 +1001,32 @@ class _ModelsResource:
         return ModelsListResponse(data, headers=resp_headers)
 
 
+class _ContextResource:
+    def __init__(self, client: "Gateway") -> None:
+        self._client = client
+
+    def effective(
+        self,
+        *,
+        owner_id: Optional[str] = None,
+        key_hash: Optional[str] = None,
+        key_prefix: Optional[str] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> dict[str, Any]:
+        """Fetch resolved 5-tier context policy from ``GET /admin/context/effective``."""
+        path = _build_effective_context_path(
+            owner_id=owner_id,
+            key_hash=key_hash,
+            key_prefix=key_prefix,
+            user_id=user_id,
+            agent_id=agent_id,
+        )
+        data, _, _ = self._client._request_json("GET", path, extra_headers=extra_headers)
+        return data
+
+
 class Gateway(_BaseGateway):
     """Synchronous HTTP client for LLM Secure Gateway."""
 
@@ -977,6 +1053,7 @@ class Gateway(_BaseGateway):
         self.chat = _ChatResource(self)
         self.embeddings = _EmbeddingsResource(self)
         self.models = _ModelsResource(self)
+        self.context = _ContextResource(self)
 
     def close(self) -> None:
         self._http.close()
@@ -1121,6 +1198,8 @@ class _AsyncCompletionsResource:
         model: str,
         messages: Sequence[Mapping[str, Any]],
         stream: bool = False,
+        agent: Optional[str] = None,
+        context_profile: Optional[str] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         **kwargs: Any,
     ) -> Union[ChatResponse, AsyncChatCompletionStream]:
@@ -1130,12 +1209,15 @@ class _AsyncCompletionsResource:
             "stream": stream,
             **kwargs,
         }
+        merged_headers = _merge_context_headers(
+            extra_headers, agent=agent, context_profile=context_profile
+        )
         if stream:
             return await self._client._request_stream(
-                "POST", "/v1/chat/completions", json_body=payload, extra_headers=extra_headers
+                "POST", "/v1/chat/completions", json_body=payload, extra_headers=merged_headers
             )
         data, resp_headers, req_headers = await self._client._request_json(
-            "POST", "/v1/chat/completions", json_body=payload, extra_headers=extra_headers
+            "POST", "/v1/chat/completions", json_body=payload, extra_headers=merged_headers
         )
         return ChatResponse(data, headers=resp_headers, request_headers=req_headers)
 
@@ -1144,6 +1226,8 @@ class _AsyncCompletionsResource:
         *,
         model: str,
         messages: Sequence[Mapping[str, Any]],
+        agent: Optional[str] = None,
+        context_profile: Optional[str] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         **kwargs: Any,
     ) -> _DeferredAsyncStream:
@@ -1154,6 +1238,8 @@ class _AsyncCompletionsResource:
                 model=model,
                 messages=messages,
                 stream=True,
+                agent=agent,
+                context_profile=context_profile,
                 extra_headers=extra_headers,
                 **kwargs,
             )
@@ -1198,6 +1284,32 @@ class _AsyncModelsResource:
         return ModelsListResponse(data, headers=resp_headers)
 
 
+class _AsyncContextResource:
+    def __init__(self, client: "AsyncGateway") -> None:
+        self._client = client
+
+    async def effective(
+        self,
+        *,
+        owner_id: Optional[str] = None,
+        key_hash: Optional[str] = None,
+        key_prefix: Optional[str] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> dict[str, Any]:
+        """Fetch resolved 5-tier context policy from ``GET /admin/context/effective``."""
+        path = _build_effective_context_path(
+            owner_id=owner_id,
+            key_hash=key_hash,
+            key_prefix=key_prefix,
+            user_id=user_id,
+            agent_id=agent_id,
+        )
+        data, _, _ = await self._client._request_json("GET", path, extra_headers=extra_headers)
+        return data
+
+
 class AsyncGateway(_BaseGateway):
     """Asynchronous HTTP client for LLM Secure Gateway."""
 
@@ -1224,6 +1336,7 @@ class AsyncGateway(_BaseGateway):
         self.chat = _AsyncChatResource(self)
         self.embeddings = _AsyncEmbeddingsResource(self)
         self.models = _AsyncModelsResource(self)
+        self.context = _AsyncContextResource(self)
 
     async def aclose(self) -> None:
         await self._http.aclose()

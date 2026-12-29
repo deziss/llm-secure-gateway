@@ -85,6 +85,10 @@ export interface ChatCompletionRequest {
     include_usage?: boolean;
   };
   metadata?: Record<string, string>;
+  /** Optional Context 2.0 agent identifier sent via `X-Gateway-Agent` header. */
+  agent?: string;
+  /** Optional Context 2.0 profile identifier sent via `X-Gateway-Context-Profile` header. */
+  contextProfile?: string;
 }
 
 export interface ChatCompletionChoice {
@@ -211,12 +215,35 @@ export interface AgentStepResponse {
   [key: string]: unknown;
 }
 
+export interface ContextPolicyQuery {
+  ownerId?: string;
+  keyHash?: string;
+  keyPrefix?: string;
+  userId?: string;
+  agentId?: string;
+}
+
+export interface EffectiveContextPolicyResponse {
+  global: Record<string, unknown>;
+  project: Record<string, unknown>;
+  api_key: Record<string, unknown>;
+  key: Record<string, unknown>;
+  user: Record<string, unknown>;
+  agent: Record<string, unknown>;
+  effective: Record<string, unknown>;
+  sources: Record<string, string>;
+  inheritance: Record<string, string>;
+  [key: string]: unknown;
+}
+
 export interface RequestOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
   maxRetries?: number;
   run?: GatewayRunContext;
+  agent?: string;
+  contextProfile?: string;
 }
 
 export interface GatewayOptions {

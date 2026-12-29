@@ -132,9 +132,9 @@ async def test_three_tier_resolution_and_legacy_policy_fallback(db_session):
     assert eff["effective"]["target_pct"] == 50
     assert eff["sources"]["target_pct"] == "project"
     assert eff["effective"]["compact_trigger_pct"] == 80
-    assert eff["sources"]["compact_trigger_pct"] == "key"
+    assert eff["sources"]["compact_trigger_pct"] == "api_key"
     assert eff["effective"]["isolate_agents"] is False
-    assert eff["sources"]["isolate_agents"] == "key"
+    assert eff["sources"]["isolate_agents"] == "api_key"
     assert eff["sources"]["keep_recent_turns"] == "global"
 
     # load_context_config matches resolve_effective_context_config

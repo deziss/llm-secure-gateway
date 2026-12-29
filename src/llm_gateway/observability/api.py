@@ -1956,6 +1956,14 @@ async def port_access(refresh: bool = False, user=Depends(require_manager)) -> d
     return await port_access_service.get_report(use_cache=not refresh)
 
 
+@router.get("/agents/health")
+async def agent_trace_health(user=Depends(require_manager)) -> dict:
+    """Runtime diagnostics for AgentRecorder queue, flushes, drops, and entitlement mode."""
+    from .agents import get_agent_trace_health
+
+    return get_agent_trace_health()
+
+
 @router.get("/port-access/traces")
 async def port_access_traces(
     limit: int = Query(100, ge=1, le=500),
@@ -1976,6 +1984,14 @@ async def port_access_traces(
 
 class _ExplainKeyRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
+
+
+@router.get("/port-access/diagnostics")
+async def port_access_diagnostics(user=Depends(require_manager)) -> dict:
+    """Pipeline diagnostics explaining why port-access events were recorded or excluded."""
+    from ..services import port_access_service
+
+    return port_access_service.get_direct_trace_diagnostics()
 
 
 @router.post("/port-access/explain")

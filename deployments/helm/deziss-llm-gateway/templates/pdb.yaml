@@ -1,0 +1,36 @@
+{{- if .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "deziss-llm-gateway.fullname" . }}
+  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  labels:
+    {{- include "deziss-llm-gateway.labels" . | nindent 4 }}
+spec:
+  {{- if hasKey .Values.pdb "minAvailable" }}
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  {{- else if hasKey .Values.pdb "maxUnavailable" }}
+  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "deziss-llm-gateway.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if and .Values.frontend.enabled .Values.frontend.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "deziss-llm-gateway.fullname" . }}-frontend
+  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  labels:
+    helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
+    {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  minAvailable: {{ .Values.frontend.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 6 }}
+{{- end }}

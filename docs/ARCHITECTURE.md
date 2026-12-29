@@ -442,7 +442,7 @@ When a request targets `model="auto"` (or `smart-route`, `auto-router`, `optimiz
 
 ### Fleet Control Center (`observability/fleet_control.py`, `observability/api.py`)
 
-`build_fleet_control_snapshot()` (served at `GET /api/v1/observability/fleet-control`, enabled in Community live mode) joins live `poller.get_snapshot()` data, `get_live_stats().snapshot()`, registered `ModelServer` rows, `k8s_mod.get_snapshot()`, `get_active_quarantines()`, and `get_circuit_breaker().get_status()`.
+`build_fleet_control_snapshot()` (served at `GET /admin/observability/fleet-control`, enabled in Community live mode) joins live `poller.get_snapshot()` data, `get_live_stats().snapshot()`, registered `ModelServer` rows, `k8s_mod.get_snapshot()`, `get_active_quarantines()`, and `get_circuit_breaker().get_status()`.
 - Computes per-model concurrent interactive agent capacity (`estimated_max_concurrent_agents`) from observed/baseline decode throughput (`DEFAULT_SINGLE_STREAM_TPS = 35.0`, `MIN_AGENT_TPS_RATIO = 0.5`, `MIN_AGENT_TPS = 10.0`, `BATCH_SCALE_FACTOR = 4.0`) bounded by KV-cache headroom (`max(0, 100 - kv_cache_pct) / 100`), returning `0` when `healthy_replicas == 0`.
 - Generates deterministic prioritized recommendations (`kv_cache_saturated`, `high_queue_depth`, `consolidation_candidate`, `circuit_breaker_open`, `model_quarantined`, `gpu_xid_error`, `gpu_high_temperature`, `high_unattributed_gpu_load`).
 
@@ -456,11 +456,11 @@ Optional integration with `deziss/conman` for live Docker/Podman, Compose stack,
 
 `DirectPortTraceStore` in `services/port_access_service.py` maintains a thread-safe ring buffer (`MAX_DIRECT_TRACES`) fed by `record_from_report()` whenever port-access scans run.
 - Merges peer hit history with live `ESTABLISHED` (`active_peers`) and `TIME_WAIT` (`time_wait_peers`) sockets, recording non-gateway or unexplained direct connections plus `unattributed_gpu_load` findings with watermark/cooldown deduplication.
-- Mirrors recorded traces non-blockingly to Redis for cross-replica reads (`aget_direct_traces()`, served at `GET /api/v1/observability/port-access/traces`), and emits `direct_port_access` and `unattributed_gpu_load` events into `SecOpsEngine`.
+- Mirrors recorded traces non-blockingly to Redis for cross-replica reads (`aget_direct_traces()`, served at `GET /admin/observability/port-access/traces`), and emits `direct_port_access` and `unattributed_gpu_load` events into `SecOpsEngine`.
 
 ### Official SDKs & Agent Execution Waterfall (`sdk/python`, `sdk/typescript`, `routers/agent_steps.py`)
 
 - **Python (`sdk/python/`, package `llm-gateway-sdk` `0.2.0`, importable as `llm_gateway_sdk` or `deziss_gateway`)**: provides sync `Gateway` and async `AsyncGateway` clients (requiring optional `httpx`) alongside zero-dependency `agent_run`, `GatewayRun`, `run_headers`, and `current_run` helpers.
 - **TypeScript (`sdk/typescript/`, package `@deziss/gateway` `0.1.0`)**: zero-dependency Fetch/SSE client for Node 20+, Deno, Bun, Workers, and browsers, plus `@deziss/gateway/node` using `AsyncLocalStorage` (`withAgentRun`) to propagate `x-llm-gateway-run-id`, `x-llm-gateway-agent`, `x-llm-gateway-parent-agent`, and `x-llm-gateway-session-id` across async calls.
-- **Waterfall Correlation**: both SDKs emit run headers on `/v1/*` requests and report non-LLM spans (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`) via `POST /v1/agents/steps` (`routers/agent_steps.py` → `observability/agents.py::record_client_step`), which `GET /api/v1/observability/agent-runs/{run_id}/timeline` joins with gateway/MCP steps and child runs into an end-to-end waterfall. See [docs/SDK.md](SDK.md).
+- **Waterfall Correlation**: both SDKs emit run headers on `/v1/*` requests and report non-LLM spans (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`) via `POST /v1/agents/steps` (`routers/agent_steps.py` → `observability/agents.py::record_client_step`), which `GET /admin/observability/agent-runs/{run_id}/timeline` joins with gateway/MCP steps and child runs into an end-to-end waterfall. See [docs/SDK.md](SDK.md).
 

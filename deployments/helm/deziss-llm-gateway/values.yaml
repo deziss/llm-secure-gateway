@@ -1,0 +1,432 @@
+# Default values for deziss-llm-gateway.
+# Zero secrets are hardcoded here. Use secret.existingSecret (recommended: External
+# Secrets Operator, Sealed Secrets, or Vault) or pass secret values at install time
+# via --set-string / an untracked values override file.
+
+nameOverride: ""
+fullnameOverride: ""
+
+namespace:
+  # Set true to have the chart create the Namespace manifest.
+  # Leave false when installing with `helm install --create-namespace`.
+  create: false
+  name: ""
+  labels: {}
+  annotations:
+    helm.sh/resource-policy: keep
+
+imagePullSecrets: []
+#  - name: ghcr
+
+commonLabels: {}
+commonAnnotations: {}
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+  # Least-privilege namespaced Role rules. Empty list keeps Role bound with no
+  # extra cluster/namespace permissions; override when gateway extensions need
+  # read access to specific resources (e.g. own ConfigMap).
+  rules:
+    - apiGroups: [""]
+      resources: ["configmaps"]
+      verbs: ["get"]
+
+config:
+  logLevel: "info"
+  gatewayServer: "granian"
+  gatewayWorkers: ""
+  routingStrategy: "prefix_aware"
+  throttleMode: "observe"
+  dbPoolSize: "10"
+  dbMaxOverflow: "20"
+  dbPoolRecycle: "1800"
+  databaseReadMaxLagS: "30"
+  maxRequestBytes: "8388608"
+  maxRequestHardBytes: "33554432"
+  enableTelemetry: "false"
+  obsPrometheus: "true"
+  obsMetricsAllowAnonymous: "false"
+  obsPollInterval: "5"
+  obsGpuPollInterval: "2"
+  obsForceStreamUsage: "false"
+  contextMemoryMode: "compact"
+  contextIsolateAgents: "true"
+  contextSessionTtlDays: "7"
+  contextRetentionDays: "30"
+  contextCompactTriggerPct: "65"
+  contextTargetPct: "45"
+  baseUrl: ""
+  # Additional non-secret environment variables rendered into the ConfigMap.
+  extra: {}
+
+secret:
+  # Recommended in production: manage secrets externally and set existingSecret.
+  existingSecret: ""
+  # When create is true and existingSecret is empty, the chart creates a Secret
+  # containing only the non-empty keys supplied under secret.data.
+  create: true
+  # Set true if secrets are injected via another mechanism (e.g. CSI driver).
+  optional: false
+  annotations: {}
+  # All values MUST remain empty in source control.
+  # Required by the gateway at runtime: ENCRYPTION_KEY, AUTH_SECRET, DATABASE_URL.
+  # Optional: REDIS_URL, CONTEXT_REDIS_URL, DATABASE_READ_URL, PGBOUNCER_URL,
+  #           OBS_METRICS_TOKEN, GPU_AGENT_TOKEN, DEFAULT_ADMIN_EMAIL,
+  #           DEFAULT_ADMIN_PASSWORD, SMTP_PASSWORD, CONMAN_API_KEY, CONMAN_MASTER_KEY.
+  data: {}
+
+gateway:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/deziss/llm-secure-gateway
+    pullPolicy: IfNotPresent
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: ""
+  port: 8000
+  # LLM streams can run for minutes; give in-flight requests time to drain.
+  terminationGracePeriodSeconds: 130
+  preStopSleepSeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  podAnnotations: {}
+  podLabels: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  probes:
+    startup:
+      path: /health/startup
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 30
+    readiness:
+      path: /health/ready
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+      successThreshold: 1
+    liveness:
+      path: /health/live
+      initialDelaySeconds: 15
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  # Writable /tmp emptyDir when readOnlyRootFilesystem is enabled.
+  tmpVolume:
+    enabled: true
+    sizeLimit: 128Mi
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+frontend:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ghcr.io/deziss/llm-secure-gateway-frontend
+    pullPolicy: IfNotPresent
+    tag: ""
+  port: 80
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  clientMaxBodySize: "20m"
+  podAnnotations: {}
+  podLabels: {}
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  # Official nginx:1.29-alpine listens on port 80 and writes rendered configs
+  # and runtime temp files on startup. Switch to runAsNonRoot/uid 101 if using
+  # nginx-unprivileged on port 8080.
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+      add: ["NET_BIND_SERVICE", "CHOWN", "SETGID", "SETUID"]
+  probes:
+    readiness:
+      path: /frontend-health
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      path: /frontend-health
+      initialDelaySeconds: 10
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+  pdb:
+    enabled: false
+    minAvailable: 1
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+migration:
+  enabled: true
+  # Runs as a Helm pre-install/pre-upgrade hook Job.
+  # Note: when using pre-install hooks, prefer secret.existingSecret so the
+  # Secret already exists before the hook runs.
+  # To use the repo's legacy-aware migration helper instead of Alembic directly,
+  # override command to: ["python", "scripts/migrate.py"].
+  command: ["alembic", "upgrade", "head"]
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  annotations: {}
+  podAnnotations: {}
+  podLabels: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+
+hpa:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+
+pdb:
+  enabled: true
+  # Set either minAvailable or maxUnavailable.
+  minAvailable: 1
+  # maxUnavailable: 1
+
+networkPolicy:
+  enabled: false
+  ingressControllerNamespaceSelector: {}
+  prometheusNamespaceSelector: {}
+  # External/in-cluster dependency egress ports.
+  postgresPort: 5432
+  redisPort: 6379
+  allowExternalHttps: true
+  allowExternalHttp: true
+  extraIngressRules: []
+  extraEgressRules: []
+
+ingress:
+  enabled: false
+  className: nginx
+  # SSE/streaming-friendly defaults for nginx ingress controller.
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-body-size: "20m"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+  hosts:
+    - host: llm-gateway.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  # Route admin UI paths to the frontend Service when frontend.enabled is true.
+  uiPaths:
+    - /assets
+    - /login
+    - /register
+    - /forgot-password
+    - /reset-password
+    - /servers
+    - /projects
+    - /spend
+    - /reports
+    - /guides
+    - /aliases
+    - /mcp-servers
+    - /mcp-clients
+    - /connected-apps
+    - /data-sources
+    - /users
+    - /audit
+    - /settings
+    - /observability
+    - /observe
+    - /playground
+    - /oauth/consent
+  tls: []
+  #  - secretName: llm-gateway-tls
+  #    hosts:
+  #      - llm-gateway.example.com
+
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs: []
+  #  - name: gateway
+  #    namespace: gateway-system
+  #    sectionName: https
+  hostnames: []
+  #  - llm-gateway.example.com
+  # Extended timeouts for long-running SSE LLM streams (Gateway API >= v1.1).
+  timeouts:
+    request: "300s"
+    backendRequest: "300s"
+  # Paths routed to the frontend Service when frontend.enabled is true.
+  uiPathPrefixes:
+    - /assets
+    - /login
+    - /register
+    - /forgot-password
+    - /reset-password
+    - /servers
+    - /projects
+    - /spend
+    - /reports
+    - /guides
+    - /aliases
+    - /mcp-servers
+    - /mcp-clients
+    - /connected-apps
+    - /data-sources
+    - /users
+    - /audit
+    - /settings
+    - /observability
+    - /observe
+    - /playground
+    - /oauth/consent
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  path: /metrics
+  scheme: http
+  labels: {}
+  annotations: {}
+  # Reference an existing Secret key holding OBS_METRICS_TOKEN.
+  bearerTokenSecret:
+    name: ""
+    key: "OBS_METRICS_TOKEN"
+  metricRelabelings: []
+  relabelings: []
+
+gpuAgent:
+  # Optional GPU telemetry DaemonSet; disabled by default.
+  enabled: false
+  image:
+    repository: ghcr.io/deziss/llm-secure-gateway-gpu-agent
+    pullPolicy: IfNotPresent
+    tag: ""
+  port: 9835
+  hostNetwork: true
+  hostPID: true
+  # Secret key reference for GPU_AGENT_TOKEN (never hardcode tokens).
+  tokenSecret:
+    name: ""
+    key: "GPU_AGENT_TOKEN"
+  watchPorts: ""
+  trustedIps: ""
+  dockerDiscovery: "auto"
+  # SECURITY: docker.sock grants root-equivalent host access even with readOnly.
+  dockerSocket:
+    enabled: false
+    path: /var/run/docker.sock
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  podAnnotations: {}
+  podLabels: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  nodeSelector:
+    nvidia.com/gpu.present: "true"
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 192Mi

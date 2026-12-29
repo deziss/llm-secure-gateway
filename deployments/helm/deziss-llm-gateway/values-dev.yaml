@@ -1,0 +1,66 @@
+# Development environment overrides.
+# No secrets are stored in this file; pass them via secret.existingSecret or
+# --set-string secret.data.ENCRYPTION_KEY=... etc.
+
+config:
+  logLevel: "debug"
+  enableTelemetry: "false"
+  obsMetricsAllowAnonymous: "true"
+  throttleMode: "observe"
+
+secret:
+  existingSecret: ""
+  create: true
+  optional: true
+  data: {}
+
+gateway:
+  replicaCount: 1
+  image:
+    pullPolicy: IfNotPresent
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 0
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
+  topologySpreadConstraints: []
+
+frontend:
+  enabled: true
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 150m
+      memory: 96Mi
+  topologySpreadConstraints: []
+
+migration:
+  enabled: true
+
+hpa:
+  enabled: false
+
+pdb:
+  enabled: false
+
+networkPolicy:
+  enabled: false
+
+ingress:
+  enabled: false
+
+httpRoute:
+  enabled: false
+
+serviceMonitor:
+  enabled: false
+
+gpuAgent:
+  enabled: false

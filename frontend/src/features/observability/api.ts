@@ -231,6 +231,27 @@ export const inboxQuery = queryOptions({
   refetchInterval: 60_000,
 });
 
+export interface AgentTraceHealth {
+  queue_depth: number;
+  max_queue: number;
+  active_runs: number;
+  steps_dropped: number;
+  steps_flushed_total: number;
+  flush_errors: number;
+  last_flush_at: string | null;
+  last_flush_count: number;
+  fallback_keys_enabled: boolean;
+  fallback_window_min: number;
+  obs_mode: string;
+}
+
+export const agentTraceHealthQuery = queryOptions({
+  queryKey: ["observability", "agents", "health"],
+  queryFn: () => api<AgentTraceHealth>("/admin/observability/agents/health"),
+  refetchInterval: 15_000,
+  retry: false,
+});
+
 export const agentSummaryQuery = (hours: number) =>
   queryOptions({
     queryKey: ["observability", "agents", "summary", hours],

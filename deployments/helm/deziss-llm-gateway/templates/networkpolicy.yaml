@@ -1,0 +1,109 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "deziss-llm-gateway.fullname" . }}
+  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  labels:
+    {{- include "deziss-llm-gateway.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "deziss-llm-gateway.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- if .Values.networkPolicy.ingressControllerNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 12 }}
+        {{- end }}
+        {{- if .Values.frontend.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 14 }}
+        {{- end }}
+        {{- if .Values.networkPolicy.prometheusNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.prometheusNamespaceSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.gateway.port }}
+    {{- with .Values.networkPolicy.extraIngressRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  egress:
+    # DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # PostgreSQL
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgresPort }}
+    # Redis
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.redisPort }}
+    {{- if .Values.networkPolicy.allowExternalHttps }}
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+    {{- if .Values.networkPolicy.allowExternalHttp }}
+    - ports:
+        - protocol: TCP
+          port: 80
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgressRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- if .Values.frontend.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "deziss-llm-gateway.fullname" . }}-frontend
+  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  labels:
+    helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
+    {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- if .Values.networkPolicy.ingressControllerNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 12 }}
+        {{- else }}
+        - {}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.frontend.port }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "deziss-llm-gateway.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.gateway.port }}
+{{- end }}
+{{- end }}

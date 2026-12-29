@@ -228,7 +228,7 @@ Live updates use `LiveHub` topic-filtered SSE streams (`/admin/observability/str
 
 **Observe › Models** and the model drill-down also carry a `1s` range (v2.1.0): it hits `history?timeframe=1s`, redraws the 60 per-second buckets, and re-polls every second while it is selected. It is the only range that polls; the others refetch on navigation. The dashboard's **Refresh** selector minuses the same idea one level up — `Off / 10s / 30s / 1m / 5m / 15m` with `10s` as the default, and every non-off cadence held to the 10 s server-side floor documented in [API_REFERENCE.md](API_REFERENCE.md#dashboard-data-endpoints).
 
-On a phone the sidebar becomes a drawer, so the top bar carries the brand; on `lg` and wider the sidebar has a collapse control that leaves an icon rail (state remembered in `localStorage` under `nav.collapsed`).
+On a phone the sidebar becomes a drawer, so the top bar carries the brand; on `lg` and wider the sidebar has a collapse control that leaves an icon rail (state remembered in `localStorage` under `nav.collapsed`). The top bar uses a **single-click theme toggle** button that cycles `light` → `dark` → `system` (replacing the 3-button segmented control). To keep small viewports uncluttered, the top-bar **Docs** and **Help** shortcuts (including the Help shortcut on `/guides`) and the sidebar **Resources** group render on `lg+` screens only (`hidden lg:inline-flex` / `hidden lg:block`).
 
 ### tracemalloc
 
@@ -268,6 +268,17 @@ or in any OpenAI-compatible client add `"user": "my-app-session-1"` to the reque
 
 Runs stop being "active" after 5 minutes without new steps; the status is derived when
 the list is read, so idle runs never look stuck.
+
+### Trace Pipeline Strip (`GET /admin/observability/agents/health`)
+
+At the top of **Observe › Traces**, the **Trace pipeline** strip polls `GET /admin/observability/agents/health` every 15 s (manager+ role) to expose live in-memory `AgentRecorder` health:
+
+- `obs_mode` — active observability entitlement mode (`full`, `live`, or `off`)
+- `queue_depth` / `max_queue` — buffered agent steps awaiting DB flush
+- `active_runs` — runs tracked in memory
+- `steps_flushed_total`, `last_flush_count`, `last_flush_at` — flush progress
+- `steps_dropped`, `flush_errors` — highlighted in red when non-zero
+- `fallback_keys_enabled`, `fallback_window_min` — whether per-API-key fallback grouping is active
 
 ### Agent Insights: baselines, anomalies, leaderboards
 
@@ -563,6 +574,14 @@ How it works:
    - Unexplained hits and unattributed GPU load events automatically emit `direct_port_access`
      and `unattributed_gpu_load` events into the **SecOps** correlation engine (`INFRA-ACCESS`,
      severity `high`).
+5. **Direct trace diagnostics panel (`GET /admin/observability/port-access/diagnostics`)**:
+   Under **Observe › Infrastructure › Port direct access traces**, the **Direct trace diagnostics**
+   card summarizes the latest trace pass so operators can see why socket observations were recorded,
+   deduplicated, or excluded: `hosts_reporting` / `hosts_total`, `ports_listening` /
+   `ports_watched`, `active_socket_peers`, `routed_connections`, `direct_candidates`,
+   `excluded_self_egress`, `excluded_trusted`, `excluded_gpu_noise`, `cooldown_suppressed`,
+   `unexplained_connections`, `recorded_traces`, `redis_replication` (`configured` | `local-only`),
+   and `last_snapshot_at`.
 
 An **unexplained** hit is exactly what it says: the agent saw the connection and
 nothing — the ledger, `TRUSTED_PROXY_CIDRS` / `PORT_ACCESS_TRUSTED_PROXY_CIDRS`,
@@ -593,6 +612,16 @@ here is a correlation hint, not proof.
 Prometheus series: `llm_gpu_port_info`, `llm_gpu_port_hits`,
 `llm_gpu_port_hits_unapproved`, `llm_gpu_port_peer_hits` (labels: `host`,
 `port`, `engine`, `model`, and `ip` for the per-peer series).
+
+## Health Probes (Kubernetes)
+
+For container orchestrators, wire probes separately from `/metrics`:
+
+- `GET /health/startup` — startup probe (bootstrap complete)
+- `GET /health/live` — liveness probe (lightweight process check)
+- `GET /health/ready` — readiness probe (dependency/DB readiness)
+
+See [KUBERNETES.md](KUBERNETES.md#health-probes) and [API_REFERENCE.md](API_REFERENCE.md#health-probes).
 
 ## Fleet Control Center (v3.1.0–v3.3.0)
 

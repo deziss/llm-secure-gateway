@@ -1,0 +1,49 @@
+{{- if .Values.httpRoute.enabled }}
+{{- $fullName := include "deziss-llm-gateway.fullname" . -}}
+{{- $svcPort := .Values.service.port -}}
+{{- $frontendEnabled := .Values.frontend.enabled -}}
+{{- $frontendPort := .Values.frontend.service.port -}}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $fullName }}
+  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  labels:
+    {{- include "deziss-llm-gateway.labels" . | nindent 4 }}
+  {{- with .Values.httpRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.httpRoute.parentRefs }}
+  parentRefs:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.httpRoute.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- if and $frontendEnabled .Values.httpRoute.uiPathPrefixes }}
+    - matches:
+        {{- range .Values.httpRoute.uiPathPrefixes }}
+        - path:
+            type: PathPrefix
+            value: {{ . }}
+        {{- end }}
+      backendRefs:
+        - name: {{ $fullName }}-frontend
+          port: {{ $frontendPort }}
+    {{- end }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      {{- with .Values.httpRoute.timeouts }}
+      timeouts:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      backendRefs:
+        - name: {{ $fullName }}
+          port: {{ $svcPort }}
+{{- end }}

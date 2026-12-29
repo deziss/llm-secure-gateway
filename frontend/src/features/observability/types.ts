@@ -446,6 +446,24 @@ export interface PortAccessTrace {
   detail?: string | null;
 }
 
+export interface PortTraceDiagnostics {
+  hosts_total: number;
+  hosts_reporting: number;
+  ports_watched: number;
+  ports_listening: number;
+  active_socket_peers: number;
+  routed_connections: number;
+  direct_candidates: number;
+  excluded_trusted: number;
+  excluded_self_egress: number;
+  excluded_gpu_noise: number;
+  cooldown_suppressed: number;
+  unexplained_connections: number;
+  recorded_traces: number;
+  last_snapshot_at: string | null;
+  redis_replication: string;
+}
+
 export interface PortReport {
   severity: string;
   explanation: string;
@@ -461,6 +479,7 @@ export interface PortReport {
   deployed_servers?: DeployedServerPort[];
   unattributed_gpu_load?: UnattributedGpuLoad[];
   traces?: PortAccessTrace[];
+  diagnostics?: PortTraceDiagnostics;
 }
 
 /** A live model row, including the fields the page reads beyond the fleet type. */

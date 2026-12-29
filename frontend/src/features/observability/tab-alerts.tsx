@@ -782,6 +782,7 @@ export function PortAccessTab() {
           <Stat label="Recorded traces" value={report.totals.direct_traces ?? traces.length} />
         </dl>
       )}
+      {report?.diagnostics && <DirectTraceDiagnosticsPanel diag={report.diagnostics} />}
       {report && (report.unattributed_gpu_load?.length ?? 0) > 0 && (
         <UnattributedGpuLoadPanel items={report.unattributed_gpu_load ?? []} />
       )}
@@ -805,6 +806,42 @@ export function PortAccessTab() {
       ))}
       <ExplainKey />
     </div>
+  );
+}
+
+function DirectTraceDiagnosticsPanel({ diag }: { diag: NonNullable<PortReport["diagnostics"]> }) {
+  const items: Array<[string, string | number]> = [
+    ["Hosts reporting", `${diag.hosts_reporting} / ${diag.hosts_total}`],
+    ["Ports listening", `${diag.ports_listening} / ${diag.ports_watched}`],
+    ["Socket peers", diag.active_socket_peers],
+    ["Routed (gateway)", diag.routed_connections],
+    ["Direct candidates", diag.direct_candidates],
+    ["Excluded self/egress", diag.excluded_self_egress],
+    ["Excluded trusted", diag.excluded_trusted],
+    ["Excluded GPU noise", diag.excluded_gpu_noise],
+    ["Cooldown suppressed", diag.cooldown_suppressed],
+    ["Unexplained", diag.unexplained_connections],
+    ["Redis replication", diag.redis_replication],
+    [
+      "Last snapshot",
+      diag.last_snapshot_at ? (parseUtc(diag.last_snapshot_at)?.toLocaleTimeString() ?? "—") : "—",
+    ],
+  ];
+  return (
+    <Panel>
+      <PanelHeader
+        title="Direct trace diagnostics"
+        description="Shows why socket observations were recorded, deduplicated, or excluded."
+      />
+      <dl className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-6">
+        {items.map(([label, value]) => (
+          <div key={label} className="rounded-control border border-hairline bg-inset/40 px-3 py-2">
+            <dt className="text-micro font-medium text-ink-faint">{label}</dt>
+            <dd className="readout mt-0.5 text-sm font-semibold text-ink">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </Panel>
   );
 }
 

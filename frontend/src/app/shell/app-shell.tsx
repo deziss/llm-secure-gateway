@@ -217,7 +217,10 @@ export function AppShell({ children }: { children: ReactNode }) {
               );
             }
             return (
-              <div key={group.label ?? "main"}>
+              <div
+                key={group.label ?? "main"}
+                className={cn(group.desktopOnly && "hidden lg:block")}
+              >
                 {!collapsed && group.label && (
                   <p className="px-3 pb-1 text-micro font-medium text-ink-faint">{group.label}</p>
                 )}

@@ -12,6 +12,8 @@ import type {
   ChatCompletionChunk,
   ChatCompletionRequest,
   ChatCompletionResponse,
+  ContextPolicyQuery,
+  EffectiveContextPolicyResponse,
   EmbeddingRequest,
   EmbeddingResponse,
   GatewayOptions,
@@ -34,6 +36,23 @@ export function registerActiveRunResolver(resolver: ActiveRunResolver | undefine
 
 export function getActiveRun(): GatewayRunContext | undefined {
   return activeRunResolver?.();
+}
+
+/**
+ * Builds optional Context 2.0 routing/policy headers.
+ */
+export function contextHeaders(
+  agent?: string,
+  contextProfile?: string,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (agent) {
+    headers["X-Gateway-Agent"] = agent;
+  }
+  if (contextProfile) {
+    headers["X-Gateway-Context-Profile"] = contextProfile;
+  }
+  return headers;
 }
 
 const DEFAULT_BASE_URL = "http://localhost:6130";
@@ -109,6 +128,27 @@ export interface ModelsResource {
   list(options?: RequestOptions): Promise<ModelListResponse>;
 }
 
+export interface ContextResource {
+  effective(
+    query?: ContextPolicyQuery,
+    options?: RequestOptions,
+  ): Promise<EffectiveContextPolicyResponse>;
+}
+
+function buildEffectiveContextPath(query?: ContextPolicyQuery): string {
+  if (!query) {
+    return "/admin/context/effective";
+  }
+  const params = new URLSearchParams();
+  if (query.ownerId) params.set("owner_id", query.ownerId);
+  if (query.keyHash) params.set("key_hash", query.keyHash);
+  if (query.keyPrefix) params.set("key_prefix", query.keyPrefix);
+  if (query.userId) params.set("user_id", query.userId);
+  if (query.agentId) params.set("agent_id", query.agentId);
+  const qs = params.toString();
+  return qs ? `/admin/context/effective?${qs}` : "/admin/context/effective";
+}
+
 export class Gateway {
   readonly baseUrl: string;
   readonly timeoutMs: number;
@@ -118,6 +158,7 @@ export class Gateway {
   readonly chat: { readonly completions: ChatCompletionsResource };
   readonly embeddings: EmbeddingsResource;
   readonly models: ModelsResource;
+  readonly context: ContextResource;
 
   private readonly apiKey: string | undefined;
   private readonly defaultHeaders: Record<string, string>;
@@ -165,6 +206,16 @@ export class Gateway {
     this.models = {
       list: (reqOptions?: RequestOptions) =>
         this.requestJson<ModelListResponse>("GET", "/v1/models", undefined, reqOptions),
+    };
+
+    this.context = {
+      effective: (query?: ContextPolicyQuery, reqOptions?: RequestOptions) =>
+        this.requestJson<EffectiveContextPolicyResponse>(
+          "GET",
+          buildEffectiveContextPath(query),
+          undefined,
+          reqOptions,
+        ),
     };
   }
 
@@ -223,8 +274,21 @@ export class Gateway {
     req: ChatCompletionRequest,
     options?: RequestOptions,
   ): Promise<ChatCompletionResponse | AsyncIterable<ChatCompletionChunk>> {
-    if (req.stream) {
-      const response = await this.performFetch("POST", "/v1/chat/completions", req, options);
+    const { agent, contextProfile, ...body } = req;
+    const effectiveAgent = options?.agent ?? agent;
+    const effectiveProfile = options?.contextProfile ?? contextProfile;
+    const effectiveOptions: RequestOptions | undefined =
+      effectiveAgent !== undefined || effectiveProfile !== undefined
+        ? { ...options, agent: effectiveAgent, contextProfile: effectiveProfile }
+        : options;
+
+    if (body.stream) {
+      const response = await this.performFetch(
+        "POST",
+        "/v1/chat/completions",
+        body,
+        effectiveOptions,
+      );
       if (!response.body) {
         throw new GatewayError("Gateway returned a streaming response with an empty body", {
           ...extractErrorMetadata(response),
@@ -233,13 +297,19 @@ export class Gateway {
       return parseSseStream(response.body);
     }
 
-    return this.requestJson<ChatCompletionResponse>("POST", "/v1/chat/completions", req, options);
+    return this.requestJson<ChatCompletionResponse>(
+      "POST",
+      "/v1/chat/completions",
+      body,
+      effectiveOptions,
+    );
   }
 
   private buildHeaders(hasBody: boolean, options?: RequestOptions): Record<string, string> {
     const headers: Record<string, string> = {
       ...this.defaultHeaders,
       ...this.runHeaders(options?.run),
+      ...contextHeaders(options?.agent, options?.contextProfile),
     };
     if (this.apiKey && !headers["Authorization"] && !headers["authorization"]) {
       headers["Authorization"] = `Bearer ${this.apiKey}`;

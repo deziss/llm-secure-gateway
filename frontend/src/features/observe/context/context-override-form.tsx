@@ -29,6 +29,14 @@ export const CONTEXT_MODE_LABELS: Record<ContextMode, string> = {
   hybrid: "Hybrid — compaction + tail-appended memory retrieval",
 };
 
+export const CONTEXT_NON_GLOBAL_MODE_LABELS: Record<ContextMode, string> = {
+  off: "Off — inherit from lower layers",
+  observe: "Observe — track tokens, utilization & forks only",
+  clear_tools: "Clear tools — archive stale tool outputs (no LLM call)",
+  compact: "Compact — tool clearing + epoch-pinned summaries",
+  hybrid: "Hybrid — compaction + tail-appended memory retrieval",
+};
+
 const INHERIT = "__inherit__";
 
 const ALL_OVERRIDE_KEYS: readonly ContextOverrideKey[] = [
@@ -161,16 +169,17 @@ function sourceBadge(
   draftVal: string,
   scope: "project" | "key",
   sources?: Partial<Record<ContextOverrideKey, ContextConfigSource>>,
-): { label: string; tone: "neutral" | "accent" | "ok" } {
+): { label: string; tone: "neutral" | "accent" | "ok" | "warn" } {
   if (isFieldSet(key, draftVal)) {
     return { label: scope, tone: scope === "key" ? "accent" : "ok" };
   }
   const raw = sources?.[key];
   if (raw && raw !== scope) {
-    return {
-      label: raw === "legacy_policy" ? "legacy" : raw,
-      tone: raw === "project" ? "ok" : "neutral",
-    };
+    if (raw === "legacy_policy") return { label: "legacy", tone: "neutral" };
+    if (raw === "project") return { label: "project", tone: "ok" };
+    if (raw === "api_key" || raw === "key") return { label: "api_key", tone: "accent" };
+    if (raw === "user" || raw === "agent") return { label: raw, tone: "warn" };
+    return { label: raw, tone: "neutral" };
   }
   return { label: scope === "key" ? "inherited" : "global", tone: "neutral" };
 }
@@ -180,7 +189,7 @@ function LabelWithSource({
   source,
 }: {
   label: string;
-  source: { label: string; tone: "neutral" | "accent" | "ok" };
+  source: { label: string; tone: "neutral" | "accent" | "ok" | "warn" };
 }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
@@ -304,8 +313,10 @@ export function ContextOverrideForm({
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       <p className="text-caption text-ink-muted">
-        Leave any field set to <span className="font-medium text-ink">Inherit</span> or blank to use
-        the {parentLabel} value. Badges show which level supplies each setting.
+        Leave any field set to <span className="font-medium text-ink">Inherit</span> or blank — or
+        set mode to <span className="font-medium text-ink">off</span> — to inherit from the{" "}
+        {parentLabel} layer. Only global <span className="readout font-medium text-ink">off</span>{" "}
+        disables context management. Badges show which level supplies each setting.
       </p>
 
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
@@ -327,9 +338,9 @@ export function ContextOverrideForm({
                 onChange={(e) => setDraft((d) => ({ ...d, mode: e.target.value }))}
               >
                 <option value={INHERIT}>{`Inherit (${inherited.mode})`}</option>
-                {(Object.keys(CONTEXT_MODE_LABELS) as ContextMode[]).map((k) => (
+                {(Object.keys(CONTEXT_NON_GLOBAL_MODE_LABELS) as ContextMode[]).map((k) => (
                   <option key={k} value={k}>
-                    {CONTEXT_MODE_LABELS[k]}
+                    {CONTEXT_NON_GLOBAL_MODE_LABELS[k]}
                   </option>
                 ))}
               </Select>

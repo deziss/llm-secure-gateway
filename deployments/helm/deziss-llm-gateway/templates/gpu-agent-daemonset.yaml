@@ -1,0 +1,124 @@
+{{- if .Values.gpuAgent.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "deziss-llm-gateway.fullname" . }}-gpu-agent
+  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  labels:
+    helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
+    {{- include "deziss-llm-gateway.gpuAgentSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "deziss-llm-gateway.gpuAgentSelectorLabels" . | nindent 6 }}
+  {{- with .Values.gpuAgent.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  template:
+    metadata:
+      {{- with .Values.gpuAgent.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
+        {{- include "deziss-llm-gateway.gpuAgentSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
+        {{- with .Values.gpuAgent.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "deziss-llm-gateway.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      hostNetwork: {{ .Values.gpuAgent.hostNetwork }}
+      hostPID: {{ .Values.gpuAgent.hostPID }}
+      {{- if .Values.gpuAgent.hostNetwork }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gpuAgent.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: gpu-agent
+          image: {{ include "deziss-llm-gateway.gpuAgentImage" . | quote }}
+          imagePullPolicy: {{ .Values.gpuAgent.image.pullPolicy }}
+          {{- with .Values.gpuAgent.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.gpuAgent.port }}
+              protocol: TCP
+          env:
+            - name: GPU_AGENT_PORT
+              value: {{ .Values.gpuAgent.port | quote }}
+            - name: GPU_AGENT_DOCKER
+              value: {{ .Values.gpuAgent.dockerDiscovery | quote }}
+            {{- if .Values.gpuAgent.watchPorts }}
+            - name: GPU_AGENT_WATCH_PORTS
+              value: {{ .Values.gpuAgent.watchPorts | quote }}
+            {{- end }}
+            {{- if .Values.gpuAgent.trustedIps }}
+            - name: GPU_AGENT_TRUSTED_IPS
+              value: {{ .Values.gpuAgent.trustedIps | quote }}
+            {{- end }}
+            - name: GPU_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (include "deziss-llm-gateway.secretName" .) .Values.gpuAgent.tokenSecret.name }}
+                  key: {{ .Values.gpuAgent.tokenSecret.key }}
+                  optional: {{ .Values.secret.optional }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 3
+          {{- with .Values.gpuAgent.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.gpuAgent.dockerSocket.enabled }}
+          volumeMounts:
+            - name: docker-sock
+              mountPath: /var/run/docker.sock
+              readOnly: true
+          {{- end }}
+      {{- if .Values.gpuAgent.dockerSocket.enabled }}
+      volumes:
+        - name: docker-sock
+          hostPath:
+            path: {{ .Values.gpuAgent.dockerSocket.path }}
+            type: Socket
+      {{- end }}
+      {{- with .Values.gpuAgent.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gpuAgent.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

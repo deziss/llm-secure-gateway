@@ -42,6 +42,8 @@ export interface NavGroup {
   items: NavItem[];
   /** Render the group header as a collapsible dropdown in the sidebar. */
   collapsible?: boolean;
+  /** Hide this group in the mobile navigation drawer (< lg). */
+  desktopOnly?: boolean;
 }
 
 export const NAV: NavGroup[] = [
@@ -121,6 +123,7 @@ export const NAV: NavGroup[] = [
   },
   {
     label: "Resources",
+    desktopOnly: true,
     items: [{ label: "Docs & guides", icon: BookOpen, to: "/guides" }],
   },
 ];

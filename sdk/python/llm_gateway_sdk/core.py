@@ -87,6 +87,19 @@ def run_headers(extra: Optional[dict] = None) -> dict:
     return out
 
 
+def context_headers(
+    agent: Optional[str] = None,
+    context_profile: Optional[str] = None,
+) -> dict[str, str]:
+    """Build optional Context 2.0 routing/policy headers."""
+    headers: dict[str, str] = {}
+    if agent:
+        headers["X-Gateway-Agent"] = agent
+    if context_profile:
+        headers["X-Gateway-Context-Profile"] = context_profile
+    return headers
+
+
 def _env(*names: str) -> Optional[str]:
     """First non-empty value among ``names`` (new name first, legacy after)."""
     for name in names:

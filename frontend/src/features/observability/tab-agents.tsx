@@ -15,6 +15,7 @@ import {
   agentRunsQuery,
   agentRunTimelineQuery,
   agentSummaryQuery,
+  agentTraceHealthQuery,
 } from "./api";
 import { fmtFixed } from "./fmt";
 import type {
@@ -141,6 +142,7 @@ export function AgentsTab() {
   const summary = useQuery(agentSummaryQuery(1));
   const insights = useQuery(agentInsightsQuery(hours));
   const runs = useQuery(agentRunsQuery(agent, status));
+  const traceHealth = useQuery(agentTraceHealthQuery);
   const ins = insights.data as AgentInsights | undefined;
   const anomalies = useMemo(() => anomalyMapFrom(ins?.anomalies), [ins?.anomalies]);
 
@@ -284,6 +286,59 @@ export function AgentsTab() {
           }
         />
       </dl>
+
+      {traceHealth.data && (
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-panel border border-hairline bg-inset/40 px-4 py-2 text-caption text-ink-muted">
+          <span className="font-medium text-ink">Trace pipeline</span>
+          <span>
+            Mode: <strong className="readout text-ink">{traceHealth.data.obs_mode}</strong>
+          </span>
+          <span>
+            Queue:{" "}
+            <strong className="readout text-ink">
+              {traceHealth.data.queue_depth} / {traceHealth.data.max_queue}
+            </strong>
+          </span>
+          <span>
+            Flushed:{" "}
+            <strong className="readout text-ink">
+              {int(traceHealth.data.steps_flushed_total)}
+            </strong>
+          </span>
+          <span>
+            Dropped:{" "}
+            <strong
+              className={
+                traceHealth.data.steps_dropped > 0 ? "readout text-down" : "readout text-ink"
+              }
+            >
+              {int(traceHealth.data.steps_dropped)}
+            </strong>
+          </span>
+          <span>
+            Flush errors:{" "}
+            <strong
+              className={
+                traceHealth.data.flush_errors > 0 ? "readout text-down" : "readout text-ink"
+              }
+            >
+              {int(traceHealth.data.flush_errors)}
+            </strong>
+          </span>
+          <span>
+            Last flush:{" "}
+            <strong className="readout text-ink">{when(traceHealth.data.last_flush_at)}</strong>
+          </span>
+          <span>
+            Fallback keys:{" "}
+            <strong className="readout text-ink">
+              {traceHealth.data.fallback_keys_enabled
+                ? `on (${traceHealth.data.fallback_window_min}m)`
+                : "off"}
+            </strong>
+          </span>
+        </div>
+      )}
 
       <Panel>
         <PanelHeader

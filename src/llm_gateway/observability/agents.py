@@ -183,7 +183,36 @@ class AgentRecorder:
         self._runs: dict[str, _RunAgg] = {}
         self._steps: deque[dict] = deque(maxlen=_MAX_QUEUE)
         self._steps_dropped = 0
+        self._steps_flushed_total = 0
+        self._flush_errors = 0
+        self._last_flush_at: Optional[str] = None
+        self._last_flush_count = 0
         self._seq: dict[str, int] = {}
+
+    def record_flush_ok(self, count: int) -> None:
+        with self._lock:
+            self._steps_flushed_total += int(count)
+            self._last_flush_count = int(count)
+            self._last_flush_at = datetime.now(timezone.utc).isoformat()
+
+    def record_flush_error(self) -> None:
+        with self._lock:
+            self._flush_errors += 1
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "queue_depth": len(self._steps),
+                "max_queue": int(self._steps.maxlen or _MAX_QUEUE),
+                "active_runs": len(self._runs),
+                "steps_dropped": self._steps_dropped,
+                "steps_flushed_total": self._steps_flushed_total,
+                "flush_errors": self._flush_errors,
+                "last_flush_at": self._last_flush_at,
+                "last_flush_count": self._last_flush_count,
+                "fallback_keys_enabled": _fallback_keys_enabled(),
+                "fallback_window_min": max(1, int(_fallback_window_s() // 60)),
+            }
 
     def record_llm_step(self, *, run_ctx: dict, model: str, server: Optional[str],
                         owner_id: Optional[str], ok: bool, cancelled: bool,
@@ -598,10 +627,21 @@ async def flush_agent_records() -> int:
 
             await session.commit()
     except BaseException:
+        _recorder.record_flush_error()
         _recorder.release(runs, steps)
         raise
 
+    _recorder.record_flush_ok(written)
     return written
+
+
+def get_agent_trace_health() -> dict[str, Any]:
+    """Return runtime health counters for the in-memory AgentRecorder pipeline."""
+    from ..licensing.gate import obs_mode
+
+    info = _recorder.health()
+    info["obs_mode"] = obs_mode()
+    return info
 
 
 async def agent_run_queries(limit: int = 50, agent: Optional[str] = None,

@@ -142,12 +142,24 @@ While SSO-only is active, `POST /auth/cookie/login` and `/auth/jwt/login` answer
 > All `/admin/*` routes require an authenticated session (cookie or Bearer). Most require `role=ADMIN` or `role=MANAGER`.
 
 ### `GET /health`
-Liveness probe. No authentication required.
+Liveness + basic readiness check (verifies DB is reachable). No authentication required.
 
 **Response `200`**
 ```json
-{ "status": "ok", "service": "llm-gateway" }
+{ "status": "ok", "service": "llm-gateway", "database": "up" }
 ```
+
+### Health Probes
+
+Kubernetes-oriented probes (unauthenticated, registered before the proxy catch-all):
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health/startup` | Startup probe — confirms initial gateway bootstrap has finished before liveness/readiness probes begin |
+| `GET /health/live` | Liveness probe — lightweight process/event-loop health check (avoids restart loops on transient DB issues) |
+| `GET /health/ready` | Readiness probe — verifies required dependencies (database connectivity) before receiving traffic |
+
+See [KUBERNETES.md](KUBERNETES.md#health-probes) for probe wiring guidance.
 
 ### `GET /admin/dashboard`
 Redirects to the admin UI at `/` (kept for old bookmarks).
@@ -918,6 +930,52 @@ Return recently recorded direct port access and unattributed GPU load traces fro
 }
 ```
 
+### `GET /admin/observability/agents/health`
+Runtime diagnostics for the in-memory `AgentRecorder` queue, flush counters, drops, fallback-key grouping, and observability entitlement mode. Powers the **Trace pipeline** strip on **Observe › Traces**. Requires manager+ role.
+
+**Response `200`**
+```json
+{
+  "queue_depth": 0,
+  "max_queue": 10000,
+  "active_runs": 2,
+  "steps_dropped": 0,
+  "steps_flushed_total": 412,
+  "flush_errors": 0,
+  "last_flush_at": "2026-12-29T07:50:00+00:00",
+  "last_flush_count": 5,
+  "fallback_keys_enabled": false,
+  "fallback_window_min": 60,
+  "obs_mode": "full"
+}
+```
+`obs_mode` is `"full"` (Pro/Enterprise `observability`), `"live"` (Community `observability_live`), or `"off"`.
+
+### `GET /admin/observability/port-access/diagnostics`
+Pipeline diagnostics explaining why port-access socket observations were recorded, deduplicated, or excluded during the last trace pass. Powers the **Direct trace diagnostics** panel under **Observe › Infrastructure › Port direct access traces**. Requires manager+ role.
+
+**Response `200`**
+```json
+{
+  "hosts_total": 2,
+  "hosts_reporting": 2,
+  "ports_watched": 6,
+  "ports_listening": 4,
+  "active_socket_peers": 8,
+  "routed_connections": 7,
+  "direct_candidates": 1,
+  "excluded_trusted": 0,
+  "excluded_self_egress": 3,
+  "excluded_gpu_noise": 0,
+  "cooldown_suppressed": 0,
+  "unexplained_connections": 1,
+  "recorded_traces": 4,
+  "last_snapshot_at": "2026-12-29T07:50:00+00:00",
+  "redis_replication": "configured"
+}
+```
+`redis_replication` is `"configured"` when Redis mirroring is active, otherwise `"local-only"`.
+
 ### `POST /admin/observability/port-access/explain`
 Map a raw API key (`{"key": "sk-gateway-..."}`) to its SHA-256 `key_hash` for correlating token entries in port-access reports (manager+ role). Keeps keys out of URLs and access logs (`GET /admin/observability/port-access/explain?key=...` is kept for compatibility and marked deprecated).
 
@@ -1281,13 +1339,23 @@ per-replica, and the gateway logs a warning when `GATEWAY_REPLICAS > 1`.
 Non-GET methods on `/v1/models` and `/provider/{provider}/v1/models` return `405 Method Not Allowed`
 with `Allow: GET` rather than routing into backend inference permissions.
 
-### Redis Context Manager & Tool-Name Guard (2.10.0–2.11.2)
+### Redis Context Manager, Context 2.0 Hierarchy & Tool-Name Guard (2.10.0–3.4.5)
 
+- **Context 2.0 5-tier policy inheritance (`context/settings.py`, Alembic `037_context_2_hierarchy`)**:
+  - Policies resolve in ascending priority: **Global → Project → API Key → User → Agent**.
+  - Backing storage: global `SystemSetting` values, `owner.context_config` (Project), API key `context_config` (API Key), `user.context_config` (User), and `agent_context_profile` (Agent, unique on `(owner_id, user_id, agent_name)`).
+  - **Non-global `mode="off"` means inherit**: at Project, API Key, User, and Agent layers, `mode: "off"` falls through to the next lower-priority layer rather than disabling context management globally (`allow_mode_off=False`). Only the Global layer may turn context management off outright.
+  - Overridable keys (`OVERRIDE_KEYS`): `mode` (`off`, `observe`, `clear_tools`, `compact`, `hybrid`), `isolate_agents`, `blob_min_bytes`, `keep_recent_tool_pairs`, `keep_recent_turns`, `bg_summary_pct`, `compact_trigger_pct`, `target_pct`, `summary_model`, `embedding_model`, `tokenize_enabled`. Passing `null` or `""` clears an override back to inherit.
+  - `resolve_context_policy()` / `resolve_effective_context_config()` return `{global, project, api_key, key, user, agent, effective, sources, inheritance}` showing the winning tier per field and per-layer inheritance state (`active` | `inherit` | `off`).
 - **Admin endpoints (`/admin/context/*`)**:
   - `GET /admin/context/metrics` — live & cumulative RCM metrics (including `avg_prefix_cache_hit_ratio`).
   - `GET /admin/context/settings`, `PUT /admin/context/settings` (admin) — inspect or tune runtime RCM thresholds, `CONTEXT_SUMMARY_MODEL`, and `CONTEXT_MEMORY_MODE`.
+  - `GET /admin/context/overrides`, `GET/PUT /admin/context/projects/{owner_id}/config`, `GET/PUT /admin/context/keys/{prefix}/config` — inspect and manage per-project and per-key overrides.
   - `GET /admin/context/sessions`, `GET /admin/context/sessions/{session_id}`, `POST /admin/context/sessions/{session_id}/compact`, `POST /admin/context/sessions/{session_id}/retrieve`, `DELETE /admin/context/sessions/{session_id}` (manager+, scoped to owned projects; admin sees all).
   - `DELETE /admin/context/tenants/{owner_id}` (admin-only) — GDPR purge deleting all Redis keys and PostgreSQL rows (`context_events`, `context_blobs`, `context_sessions`) for that owner.
+- **Admin UI chrome updates**:
+  - Top bar and `/guides` use a **single-click theme toggle** button cycling `light` → `dark` → `system`.
+  - Mobile/tablet (`< lg`) navigation hides the redundant top-bar **Docs** and **Help** buttons and the sidebar **Resources** group (`hidden lg:inline-flex` / `hidden lg:block`).
 - **Response headers**: `X-Gateway-Tool-Guard` reports auto-aliased or invalid hallucinated tool-call names (JSON & SSE); `X-Gateway-Empty-Retry: truncated-reasoning` marks thinking-model responses that exhausted `max_tokens` (`finish_reason="length"`) inside reasoning and passed through without replay.
 
 ### Notes added in 2.9.0

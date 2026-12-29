@@ -15,6 +15,7 @@ from .core import (
     DezissRun,
     GatewayRun,
     agent_run,
+    context_headers,
     current_run,
     new_run_id,
     run_headers,
@@ -25,6 +26,7 @@ __all__ = [
     "GatewayRun",
     "DezissRun",  # deprecated alias for GatewayRun, scheduled for removal
     "agent_run",
+    "context_headers",
     "current_run",
     "new_run_id",
     "run_headers",

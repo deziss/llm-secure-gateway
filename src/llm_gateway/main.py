@@ -343,9 +343,29 @@ app.add_middleware(SecurityHeadersMiddleware)  # outermost response transform
 app.add_middleware(IPTrackingMiddleware)
 app.add_middleware(CSRFMiddleware)
 app.add_middleware(LoginRateLimitMiddleware)
+_HEALTH_PROBE_PATHS = frozenset({"/health/startup", "/health/live", "/health/ready"})
+
+
+def _make_probe_bypass(middleware_cls):
+    """Bypass auth/policy checks for Kubernetes GET/HEAD health probe paths."""
+
+    class _HealthProbeBypass(middleware_cls):
+        async def __call__(self, scope, receive, send):
+            if (
+                scope["type"] == "http"
+                and scope.get("method") in ("GET", "HEAD")
+                and scope.get("path") in _HEALTH_PROBE_PATHS
+            ):
+                await self.app(scope, receive, send)
+                return
+            await super().__call__(scope, receive, send)
+
+    return _HealthProbeBypass
+
+
 app.add_middleware(BackpressureMiddleware)
-app.add_middleware(PolicyMiddleware)
-app.add_middleware(AuthMiddleware)
+app.add_middleware(_make_probe_bypass(PolicyMiddleware))
+app.add_middleware(_make_probe_bypass(AuthMiddleware))
 # Outside AuthMiddleware so a browser MCP client's preflight and its 401
 # (WWW-Authenticate) carry CORS headers. Only /mcp, /.well-known/* and the
 # token/revoke endpoints, only for origins in MCP_CORS_ORIGINS (empty = none).
@@ -518,6 +538,83 @@ async def health_check() -> dict:
 
     status = "ok" if db_ok else "degraded"
     return {"status": status, "service": "llm-gateway", "database": "up" if db_ok else "down"}
+
+
+_HEALTH_CHECK_TIMEOUT_S = 2.0
+
+
+@app.get("/health/startup")
+async def health_startup() -> dict:
+    """Kubernetes startup probe: confirms the application process is serving."""
+    return {"status": "ok", "probe": "startup"}
+
+
+@app.get("/health/live")
+async def health_live() -> dict:
+    """Kubernetes liveness probe: stays 200 even during DB/Redis outages."""
+    return {"status": "ok", "probe": "live"}
+
+
+@app.get("/health/ready")
+async def health_ready() -> Response:
+    """Kubernetes readiness probe: verifies DB (and optional Redis) connectivity."""
+    from fastapi.responses import JSONResponse
+    from sqlalchemy import text
+    from .database import _async_session
+
+    checks: dict[str, dict[str, str]] = {}
+
+    db_ok = True
+    try:
+        async with _async_session() as session:
+            await asyncio.wait_for(
+                session.execute(text("SELECT 1")),
+                timeout=_HEALTH_CHECK_TIMEOUT_S,
+            )
+        checks["database"] = {"status": "up"}
+    except Exception as exc:
+        db_ok = False
+        checks["database"] = {"status": "down", "error": type(exc).__name__}
+
+    redis_ok = True
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if redis_url:
+        client = None
+        try:
+            import redis.asyncio as aioredis  # type: ignore[import-untyped]
+
+            client = aioredis.from_url(
+                redis_url,
+                socket_connect_timeout=_HEALTH_CHECK_TIMEOUT_S,
+                socket_timeout=_HEALTH_CHECK_TIMEOUT_S,
+            )
+            await asyncio.wait_for(client.ping(), timeout=_HEALTH_CHECK_TIMEOUT_S)
+            checks["redis"] = {"status": "up"}
+        except Exception as exc:
+            redis_ok = False
+            checks["redis"] = {"status": "down", "error": type(exc).__name__}
+        finally:
+            if client is not None:
+                try:
+                    aclose = getattr(client, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
+                    else:
+                        await client.close()
+                except Exception:
+                    pass
+    else:
+        checks["redis"] = {"status": "skipped"}
+
+    ready = db_ok and redis_ok
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={
+            "status": "ok" if ready else "not_ready",
+            "probe": "ready",
+            "checks": checks,
+        },
+    )
 
 @app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
 async def favicon_ico() -> Response:

@@ -7,6 +7,7 @@ import {
   GatewayError,
   GatewayRateLimitError,
   GatewayTimeoutError,
+  contextHeaders,
 } from "../src/index.ts";
 import { Gateway, currentRun, withAgentRun } from "../src/node.ts";
 
@@ -402,4 +403,76 @@ test("withAgentRun propagates AsyncLocalStorage headers concurrently and across 
     parent_agent: "researcher",
     session_id: "sess-a",
   });
+});
+
+test("contextHeaders and context.effective send expected headers and query params without polluting body", async () => {
+  assert.deepEqual(contextHeaders(), {});
+  assert.deepEqual(contextHeaders("coding-agent", "compact-fast"), {
+    "X-Gateway-Agent": "coding-agent",
+    "X-Gateway-Context-Profile": "compact-fast",
+  });
+
+  const { fetch, calls } = makeMockFetch((call) => {
+    if (call.url.includes("/admin/context/effective")) {
+      return new Response(
+        JSON.stringify({
+          global: { mode: "compact" },
+          project: {},
+          api_key: {},
+          key: {},
+          user: {},
+          agent: { keep_recent_turns: 16 },
+          effective: { mode: "compact", keep_recent_turns: 16 },
+          sources: { mode: "global", keep_recent_turns: "agent" },
+          inheritance: { agent: "partial", global: "active" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl-ctx",
+        object: "chat.completion",
+        created: 1700000000,
+        model: "llama-3.1-8b",
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  });
+
+  const gw = new Gateway({
+    baseUrl: "http://gateway.local:6130/v1",
+    apiKey: "sk-admin",
+    fetch,
+  });
+
+  await gw.chat.completions.create({
+    model: "llama-3.1-8b",
+    messages: [{ role: "user", content: "hi" }],
+    agent: "coding-agent",
+    contextProfile: "compact-fast",
+  });
+
+  const policy = await gw.context.effective({
+    ownerId: "proj-1",
+    keyPrefix: "sk-p1",
+    userId: "user-1",
+    agentId: "coding-agent",
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.headers["x-gateway-agent"], "coding-agent");
+  assert.equal(calls[0]?.headers["x-gateway-context-profile"], "compact-fast");
+  const body = calls[0]?.body as Record<string, unknown>;
+  assert.equal("agent" in body, false);
+  assert.equal("contextProfile" in body, false);
+
+  assert.equal(
+    calls[1]?.url,
+    "http://gateway.local:6130/admin/context/effective?owner_id=proj-1&key_prefix=sk-p1&user_id=user-1&agent_id=coding-agent",
+  );
+  assert.equal(calls[1]?.method, "GET");
+  assert.equal(policy.effective["keep_recent_turns"], 16);
+  assert.equal(policy.sources["keep_recent_turns"], "agent");
 });

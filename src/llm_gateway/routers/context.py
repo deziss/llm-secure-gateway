@@ -2,24 +2,30 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..auth.models import Role
+from ..auth.models import Role, User
+from ..auth.users import current_active_user
 from ..context import ContextStore, compact_messages, default_config, metrics_snapshot, rank_memories
 from ..context.settings import (
     VALID_MODES,
+    invalidate_agent_override,
+    invalidate_user_override,
     load_context_config,
+    resolve_context_policy,
     resolve_effective_context_config,
     validate_context_override,
 )
 from ..database import get_session
-from ..models import APIKey, ContextSession, Owner, _utcnow
-from .admin import require_admin, require_manager
+from ..models import APIKey, AgentContextProfile, ContextSession, Owner, _utcnow
+from .admin import is_admin_or_manager, require_admin, require_manager
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +100,82 @@ class ContextSettingsIn(BaseModel):
 
 class ContextOverrideIn(BaseModel):
     config: Optional[dict[str, Any]] = None
+
+
+class AgentContextProfileIn(BaseModel):
+    owner_id: str
+    user_id: Optional[str] = None
+    agent_name: str
+    context_config: Optional[dict[str, Any]] = None
+    config: Optional[dict[str, Any]] = None
+    is_active: bool = True
+
+
+class AgentContextProfilePatch(BaseModel):
+    context_config: Optional[dict[str, Any]] = None
+    config: Optional[dict[str, Any]] = None
+    is_active: Optional[bool] = None
+
+
+def _parse_user_uuid(user_id: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid UUID format") from exc
+
+
+def _normalize_optional_str(value: Optional[str], *, max_len: int = 128) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()[:max_len]
+    return cleaned or None
+
+
+def _invalidate_agent_profile_cache(
+    owner_id: str,
+    user_id: Optional[str],
+    agent_name: str,
+) -> None:
+    if not user_id:
+        # Project-scoped rows (user_id IS NULL) act as fallback for any user in this owner.
+        invalidate_agent_override(None)
+    else:
+        invalidate_agent_override(f"{owner_id}:{str(user_id)}:{agent_name.strip()[:128]}")
+
+
+def _serialize_agent_profile(
+    profile: AgentContextProfile,
+    project_name: Optional[str] = None,
+) -> dict[str, Any]:
+    return {
+        "id": profile.id,
+        "owner_id": profile.owner_id,
+        "project_name": project_name,
+        "user_id": profile.user_id,
+        "agent_name": profile.agent_name,
+        "context_config": profile.context_config,
+        "is_active": profile.is_active,
+        "created_at": profile.created_at.isoformat() if profile.created_at else None,
+        "updated_at": profile.updated_at.isoformat() if profile.updated_at else None,
+    }
+
+
+async def _find_agent_profile(
+    session: AsyncSession,
+    *,
+    owner_id: str,
+    user_id: Optional[str],
+    agent_name: str,
+) -> Optional[AgentContextProfile]:
+    stmt = select(AgentContextProfile).where(
+        AgentContextProfile.owner_id == owner_id,
+        AgentContextProfile.agent_name == agent_name,
+    )
+    if user_id is None:
+        stmt = stmt.where(AgentContextProfile.user_id.is_(None))
+    else:
+        stmt = stmt.where(AgentContextProfile.user_id == user_id)
+    return (await session.execute(stmt)).scalars().first()
 
 
 class CompactIn(BaseModel):
@@ -651,4 +733,347 @@ async def put_key_context_config(
         "prefix": key_prefix,
         "owner_id": key_owner_id,
         "project_name": meta["project_name"] if meta else None,
+    }
+
+
+@router.get("/effective")
+async def get_effective_context_policy(
+    owner_id: Optional[str] = Query(None),
+    key_hash: Optional[str] = Query(None),
+    key_prefix: Optional[str] = Query(None),
+    user_id: Optional[str] = Query(None),
+    agent_id: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Resolve full 5-tier context policy across global, project, api_key, user, and agent."""
+    from ..services.config_service import get_config_service
+
+    if owner_id is not None:
+        await _ensure_owner_access(session, user, owner_id)
+
+    if not _is_admin(user):
+        if user_id is not None and str(user_id) != str(user.id):
+            raise HTTPException(
+                status_code=403,
+                detail="Not authorized to inspect this user's context policy",
+            )
+        if key_hash:
+            key_row = (
+                await session.execute(select(APIKey).where(APIKey.key_hash == key_hash))
+            ).scalars().first()
+            if key_row is not None:
+                await _ensure_owner_access(session, user, key_row.owner_id)
+        if key_prefix:
+            stmt = select(APIKey).where(APIKey.prefix == key_prefix)
+            if owner_id is not None:
+                stmt = stmt.where(APIKey.owner_id == owner_id)
+            key_rows = (await session.execute(stmt)).scalars().all()
+            for key_row in key_rows:
+                await _ensure_owner_access(session, user, key_row.owner_id)
+
+    return await resolve_context_policy(
+        agent_id=agent_id,
+        user_id=user_id,
+        api_key_hash=key_hash,
+        project_id=owner_id,
+        key_prefix=key_prefix,
+        config_service=get_config_service(),
+        session=session,
+    )
+
+
+@router.get("/users/{user_id}")
+async def get_user_context_config(
+    user_id: str,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(current_active_user),
+) -> dict[str, Any]:
+    """Return a user's context config override and resolved effective policy."""
+    from ..services.config_service import get_config_service
+
+    user_uuid = _parse_user_uuid(user_id)
+    if not is_admin_or_manager(user) and str(user.id) != str(user_uuid):
+        raise HTTPException(status_code=403, detail="Not authorized for this user")
+
+    db_user = await session.get(User, user_uuid)
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    resolved = await resolve_context_policy(
+        user_id=str(db_user.id),
+        config_service=get_config_service(),
+        session=session,
+    )
+    return {
+        **resolved,
+        "user_id": str(db_user.id),
+        "email": db_user.email,
+        "context_config": db_user.context_config,
+    }
+
+
+@router.put("/users/{user_id}")
+async def put_user_context_config(
+    user_id: str,
+    body: ContextOverrideIn,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_admin),
+) -> dict[str, Any]:
+    """Set or clear a user's context config override (admin only)."""
+    from ..services.config_service import get_config_service
+
+    user_uuid = _parse_user_uuid(user_id)
+    db_user = await session.get(User, user_uuid)
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    try:
+        cleaned = validate_context_override(body.config)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    uid_str = str(db_user.id)
+    email = db_user.email
+    db_user.context_config = cleaned
+    db_user.updated_at = _utcnow()
+    session.add(db_user)
+    await session.commit()
+    invalidate_user_override(uid_str)
+
+    _audit(
+        user,
+        "context_user_config_updated",
+        f"context_user:{uid_str}",
+        target_user_id=uid_str,
+        cleared=cleaned is None,
+        override_keys=sorted(cleaned.keys()) if isinstance(cleaned, dict) else [],
+    )
+
+    resolved = await resolve_context_policy(
+        user_id=uid_str,
+        config_service=get_config_service(),
+        session=session,
+    )
+    return {
+        **resolved,
+        "user_id": uid_str,
+        "email": email,
+        "context_config": cleaned,
+    }
+
+
+@router.get("/agents")
+async def list_agent_context_profiles(
+    owner_id: Optional[str] = Query(None),
+    user_id: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """List AgentContextProfile rows scoped to the caller's authorized owners."""
+    stmt = select(AgentContextProfile)
+    if owner_id is not None:
+        await _ensure_owner_access(session, user, owner_id)
+        stmt = stmt.where(AgentContextProfile.owner_id == owner_id)
+    else:
+        allowed = await _allowed_owner_ids(session, user)
+        if allowed is not None:
+            if not allowed:
+                return {"profiles": [], "count": 0}
+            stmt = stmt.where(AgentContextProfile.owner_id.in_(allowed))
+
+    if user_id is not None:
+        stmt = stmt.where(AgentContextProfile.user_id == user_id)
+
+    stmt = stmt.order_by(
+        AgentContextProfile.owner_id,
+        AgentContextProfile.agent_name,
+        AgentContextProfile.id,
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    meta_map = await _owner_meta_map(session, {r.owner_id for r in rows})
+    profiles = [
+        _serialize_agent_profile(
+            r,
+            project_name=(meta_map.get(r.owner_id) or {}).get("project_name"),
+        )
+        for r in rows
+    ]
+    return {"profiles": profiles, "count": len(profiles)}
+
+
+@router.post("/agents")
+async def upsert_agent_context_profile(
+    body: AgentContextProfileIn,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Create or update an AgentContextProfile keyed by (owner_id, user_id, agent_name)."""
+    owner_id = body.owner_id.strip()
+    agent_name = body.agent_name.strip()[:128]
+    if not owner_id:
+        raise HTTPException(status_code=422, detail="owner_id must not be empty")
+    if not agent_name:
+        raise HTTPException(status_code=422, detail="agent_name must not be empty")
+    norm_user_id = _normalize_optional_str(body.user_id, max_len=128)
+
+    owner = (await session.execute(select(Owner).where(Owner.id == owner_id))).scalars().first()
+    if owner is None:
+        raise HTTPException(status_code=404, detail="Owner not found")
+    await _ensure_owner_access(session, user, owner_id)
+    project_name = owner.name
+
+    raw_cfg = body.context_config if "context_config" in body.model_fields_set else body.config
+    try:
+        cleaned = validate_context_override(raw_cfg)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    created = False
+    profile = await _find_agent_profile(
+        session,
+        owner_id=owner_id,
+        user_id=norm_user_id,
+        agent_name=agent_name,
+    )
+    if profile is not None:
+        profile.context_config = cleaned
+        profile.is_active = body.is_active
+        profile.updated_at = _utcnow()
+        session.add(profile)
+        await session.commit()
+    else:
+        profile = AgentContextProfile(
+            owner_id=owner_id,
+            user_id=norm_user_id,
+            agent_name=agent_name,
+            context_config=cleaned,
+            is_active=body.is_active,
+        )
+        session.add(profile)
+        try:
+            await session.commit()
+            created = True
+        except IntegrityError as exc:
+            await session.rollback()
+            existing = await _find_agent_profile(
+                session,
+                owner_id=owner_id,
+                user_id=norm_user_id,
+                agent_name=agent_name,
+            )
+            if existing is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Conflicting agent context profile",
+                ) from exc
+            existing.context_config = cleaned
+            existing.is_active = body.is_active
+            existing.updated_at = _utcnow()
+            session.add(existing)
+            await session.commit()
+            profile = existing
+            created = False
+
+    await session.refresh(profile)
+    _invalidate_agent_profile_cache(owner_id, norm_user_id, agent_name)
+    _audit(
+        user,
+        "context_agent_profile_upserted",
+        f"context_agent:{owner_id}:{agent_name}",
+        profile_id=profile.id,
+        owner_id=owner_id,
+        target_user_id=norm_user_id,
+        agent_name=agent_name,
+        created=created,
+        is_active=profile.is_active,
+        override_keys=sorted(cleaned.keys()) if isinstance(cleaned, dict) else [],
+    )
+    return {**_serialize_agent_profile(profile, project_name), "created": created}
+
+
+@router.patch("/agents/{profile_id}")
+async def patch_agent_context_profile(
+    profile_id: int,
+    body: AgentContextProfilePatch,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Update an existing AgentContextProfile."""
+    profile = await session.get(AgentContextProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Agent context profile not found")
+    await _ensure_owner_access(session, user, profile.owner_id)
+
+    has_cfg = "context_config" in body.model_fields_set or "config" in body.model_fields_set
+    if has_cfg:
+        raw_cfg = body.context_config if "context_config" in body.model_fields_set else body.config
+        try:
+            cleaned = validate_context_override(raw_cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        profile.context_config = cleaned
+
+    if "is_active" in body.model_fields_set and body.is_active is not None:
+        profile.is_active = body.is_active
+
+    owner_id = profile.owner_id
+    target_user_id = profile.user_id
+    agent_name = profile.agent_name
+    profile.updated_at = _utcnow()
+    session.add(profile)
+    await session.commit()
+    await session.refresh(profile)
+
+    _invalidate_agent_profile_cache(owner_id, target_user_id, agent_name)
+    _audit(
+        user,
+        "context_agent_profile_updated",
+        f"context_agent:{owner_id}:{agent_name}",
+        profile_id=profile.id,
+        owner_id=owner_id,
+        target_user_id=target_user_id,
+        agent_name=agent_name,
+        is_active=profile.is_active,
+        config_updated=has_cfg,
+    )
+    meta = (await _owner_meta_map(session, {owner_id})).get(owner_id)
+    return _serialize_agent_profile(profile, project_name=meta["project_name"] if meta else None)
+
+
+@router.delete("/agents/{profile_id}")
+async def delete_agent_context_profile(
+    profile_id: int,
+    session: AsyncSession = Depends(get_session),
+    user=Depends(require_manager),
+) -> dict[str, Any]:
+    """Delete an AgentContextProfile."""
+    profile = await session.get(AgentContextProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Agent context profile not found")
+    await _ensure_owner_access(session, user, profile.owner_id)
+
+    pid = profile.id
+    owner_id = profile.owner_id
+    target_user_id = profile.user_id
+    agent_name = profile.agent_name
+    await session.delete(profile)
+    await session.commit()
+
+    _invalidate_agent_profile_cache(owner_id, target_user_id, agent_name)
+    _audit(
+        user,
+        "context_agent_profile_deleted",
+        f"context_agent:{owner_id}:{agent_name}",
+        profile_id=pid,
+        owner_id=owner_id,
+        target_user_id=target_user_id,
+        agent_name=agent_name,
+    )
+    return {
+        "deleted": True,
+        "id": pid,
+        "owner_id": owner_id,
+        "user_id": target_user_id,
+        "agent_name": agent_name,
     }

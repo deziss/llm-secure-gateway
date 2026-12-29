@@ -33,7 +33,25 @@ export type ContextOverrideConfig = Partial<
   Record<ContextOverrideKey, string | number | boolean | null>
 >;
 
-export type ContextConfigSource = "global" | "project" | "key" | "legacy_policy";
+export type ContextConfigSource =
+  | "global"
+  | "project"
+  | "api_key"
+  | "key"
+  | "user"
+  | "agent"
+  | "legacy_policy";
+
+export type ContextLayerName = "global" | "project" | "api_key" | "user" | "agent";
+
+export type ContextLayerState = "inherit" | "partial" | "active" | "off";
+
+export type ContextInheritanceMap = Partial<
+  Record<
+    ContextLayerName | "key",
+    ContextLayerState | { state?: ContextLayerState; status?: ContextLayerState }
+  >
+>;
 
 export type ContextEffectiveConfig = ContextConfig & {
   mode: ContextMode;
@@ -71,6 +89,70 @@ export interface ContextKeyOverrideItem {
 export interface ContextOverridesResponse {
   projects: ContextProjectOverrideItem[];
   keys: ContextKeyOverrideItem[];
+}
+
+export interface ContextEffectivePolicyParams {
+  owner_id?: string;
+  key_prefix?: string;
+  user_id?: string;
+  agent_id?: string;
+}
+
+export interface ContextEffectivePolicyResponse {
+  global: ContextEffectiveConfig;
+  project?: ContextOverrideConfig | null;
+  api_key?: ContextOverrideConfig | null;
+  key?: ContextOverrideConfig | null;
+  user?: ContextOverrideConfig | null;
+  agent?: ContextOverrideConfig | null;
+  effective: ContextEffectiveConfig;
+  sources: Partial<Record<ContextOverrideKey, ContextConfigSource>>;
+  inheritance?: ContextInheritanceMap | null;
+  owner_id?: string | null;
+  key_prefix?: string | null;
+  user_id?: string | null;
+  agent_id?: string | null;
+}
+
+export interface ContextUserConfigResponse {
+  user_id: string;
+  email?: string | null;
+  context_config: ContextOverrideConfig | null;
+  effective?: ContextEffectiveConfig;
+  sources?: Partial<Record<ContextOverrideKey, ContextConfigSource>>;
+  updated_at?: string | null;
+}
+
+export interface ContextAgentProfile {
+  id: string;
+  owner_id: string;
+  user_id?: string | null;
+  agent_name: string;
+  context_config: ContextOverrideConfig | null;
+  is_active: boolean;
+  project_name?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ContextAgentProfilesResponse {
+  agents: ContextAgentProfile[];
+  count?: number;
+}
+
+export interface ContextAgentProfileCreateBody {
+  owner_id: string;
+  user_id?: string | null;
+  agent_name: string;
+  context_config: ContextOverrideConfig;
+  is_active?: boolean;
+}
+
+export interface ContextAgentProfileUpdateBody {
+  user_id?: string | null;
+  agent_name?: string;
+  context_config?: ContextOverrideConfig | null;
+  is_active?: boolean;
 }
 
 export interface ContextMetrics {
@@ -237,3 +319,79 @@ export const contextOverridesQuery = queryOptions({
   queryKey: ["context", "overrides"],
   queryFn: () => api<ContextOverridesResponse>("/admin/context/overrides"),
 });
+
+export const effectiveContextPolicyQuery = (params: ContextEffectivePolicyParams) => {
+  const qs = new URLSearchParams();
+  if (params.owner_id?.trim()) qs.set("owner_id", params.owner_id.trim());
+  if (params.key_prefix?.trim()) qs.set("key_prefix", params.key_prefix.trim());
+  if (params.user_id?.trim()) qs.set("user_id", params.user_id.trim());
+  if (params.agent_id?.trim()) qs.set("agent_id", params.agent_id.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return queryOptions({
+    queryKey: [
+      "context",
+      "effective",
+      params.owner_id?.trim() ?? "",
+      params.key_prefix?.trim() ?? "",
+      params.user_id?.trim() ?? "",
+      params.agent_id?.trim() ?? "",
+    ],
+    queryFn: () => api<ContextEffectivePolicyResponse>(`/admin/context/effective${suffix}`),
+  });
+};
+
+export const userContextConfigQuery = (userId: string) =>
+  queryOptions({
+    queryKey: ["context", "user-config", userId.trim()],
+    queryFn: () =>
+      api<ContextUserConfigResponse>(`/admin/context/users/${encodeURIComponent(userId.trim())}`),
+  });
+
+export function updateUserContextConfig(
+  userId: string,
+  context_config: ContextOverrideConfig | null,
+) {
+  return api<ContextUserConfigResponse>(
+    `/admin/context/users/${encodeURIComponent(userId.trim())}`,
+    {
+      method: "PUT",
+      body: { context_config },
+    },
+  );
+}
+
+export const agentProfilesQuery = (ownerId = "") =>
+  queryOptions({
+    queryKey: ["context", "agents", ownerId.trim()],
+    queryFn: async (): Promise<ContextAgentProfilesResponse> => {
+      const qs = ownerId.trim() ? `?owner_id=${encodeURIComponent(ownerId.trim())}` : "";
+      const res = await api<ContextAgentProfilesResponse | ContextAgentProfile[]>(
+        `/admin/context/agents${qs}`,
+      );
+      if (Array.isArray(res)) {
+        return { agents: res, count: res.length };
+      }
+      return { agents: res.agents ?? [], count: res.count ?? res.agents?.length ?? 0 };
+    },
+  });
+
+export function createAgentProfile(body: ContextAgentProfileCreateBody) {
+  return api<ContextAgentProfile>("/admin/context/agents", {
+    method: "POST",
+    body: { ...body },
+  });
+}
+
+export function updateAgentProfile(id: string, body: ContextAgentProfileUpdateBody) {
+  return api<ContextAgentProfile>(`/admin/context/agents/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: { ...body },
+  });
+}
+
+export function deleteAgentProfile(id: string) {
+  return api<{ deleted?: boolean; id?: string }>(
+    `/admin/context/agents/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+}

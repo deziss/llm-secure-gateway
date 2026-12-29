@@ -23,6 +23,7 @@ from llm_gateway_sdk import (
     GatewayTimeoutError,
     UsageStats,
     agent_run,
+    context_headers,
     current_run,
     run_headers,
 )
@@ -539,3 +540,102 @@ async def test_async_gateway_full_flow(monkeypatch):
     assert attempts == 2
     assert all(h["x-llm-gateway-run-id"] == "run-a1" for h in seen_headers)
     assert all(h["x-llm-gateway-agent"] == "async-agent" for h in seen_headers)
+
+
+def test_context_headers_and_effective_policy_sync():
+    assert context_headers() == {}
+    assert context_headers(agent="coder", context_profile="compact-fast") == {
+        "X-Gateway-Agent": "coder",
+        "X-Gateway-Context-Profile": "compact-fast",
+    }
+    assert deziss_gateway.context_headers is context_headers
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/v1/chat/completions":
+            return _json_response(
+                200,
+                {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+            )
+        if request.url.path == "/admin/context/effective":
+            return _json_response(
+                200,
+                {
+                    "effective": {"mode": "compact", "keep_recent_turns": 12},
+                    "sources": {"mode": "global", "keep_recent_turns": "agent"},
+                },
+            )
+        return _json_response(404, {"detail": "not found"})
+
+    with Gateway(
+        base_url="http://gateway.test/v1",
+        api_key="sk-admin",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        resp = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            agent="coding-agent",
+            context_profile="deep-compact",
+        )
+        assert resp.choices[0].message.content == "ok"
+
+        policy = client.context.effective(
+            owner_id="proj-1",
+            key_prefix="sk-p1",
+            user_id="u-1",
+            agent_id="coding-agent",
+        )
+        assert policy["effective"]["mode"] == "compact"
+        assert policy["sources"]["keep_recent_turns"] == "agent"
+
+    chat_req = seen[0]
+    assert chat_req.headers["x-gateway-agent"] == "coding-agent"
+    assert chat_req.headers["x-gateway-context-profile"] == "deep-compact"
+    chat_body = json.loads(chat_req.content.decode("utf-8"))
+    assert "agent" not in chat_body
+    assert "context_profile" not in chat_body
+
+    policy_req = seen[1]
+    assert policy_req.url.path == "/admin/context/effective"
+    assert dict(policy_req.url.params) == {
+        "owner_id": "proj-1",
+        "key_prefix": "sk-p1",
+        "user_id": "u-1",
+        "agent_id": "coding-agent",
+    }
+
+
+@pytest.mark.asyncio
+async def test_context_headers_and_effective_policy_async():
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/v1/chat/completions":
+            return _json_response(
+                200,
+                {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+            )
+        return _json_response(200, {"effective": {"mode": "hybrid"}, "sources": {"mode": "agent"}})
+
+    async with AsyncGateway(
+        base_url="http://gateway.test/v1",
+        api_key="sk-admin",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            agent="research-agent",
+            context_profile="hybrid-long",
+        )
+        policy = await client.context.effective(owner_id="proj-2", agent_id="research-agent")
+        assert policy["effective"]["mode"] == "hybrid"
+
+    assert seen[0].headers["x-gateway-agent"] == "research-agent"
+    assert seen[0].headers["x-gateway-context-profile"] == "hybrid-long"
+    assert seen[1].url.path == "/admin/context/effective"
+    assert dict(seen[1].url.params) == {"owner_id": "proj-2", "agent_id": "research-agent"}

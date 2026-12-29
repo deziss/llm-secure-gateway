@@ -1,6 +1,6 @@
 from typing import Optional
 from datetime import datetime, timezone
-from sqlalchemy import DateTime
+from sqlalchemy import Column, DateTime, JSON
 from sqlalchemy import Enum as SAEnum
 from sqlmodel import SQLModel, Field
 import uuid
@@ -42,6 +42,11 @@ class User(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
     updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     last_login: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+    context_config: Optional[dict] = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True),
+        description="Optional per-user context management overrides (mode='off' inherits).",
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -13,6 +13,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { ownersQuery } from "@/features/projects/api";
 import { ContextConfigDialog } from "@/features/projects/context-config-dialog";
 import { atLeast, hasCap, useUIContext } from "@/features/session/api";
+import { usersQuery } from "@/features/users/api";
 import { fmtAge, fmtNumber } from "@/lib/format";
 import { useApiMutation } from "@/lib/mutation";
 import {
@@ -32,6 +33,12 @@ import {
   updateKeyContextConfig,
   updateProjectContextConfig,
 } from "./api";
+import {
+  AgentProfilesPanel,
+  InheritancePreviewPanel,
+  UserContextOverridePanel,
+  type UserOptionRef,
+} from "./context-2-panels";
 import { CONTEXT_MODE_LABELS } from "./context-override-form";
 
 const route = getRouteApi("/_admin/observe/context");
@@ -73,6 +80,7 @@ export function ContextPage() {
   const metricsQ = useQuery(contextMetricsQuery);
   const sessionsQ = useQuery(contextSessionsQuery(selectedOwner));
   const ownersQ = useQuery({ ...ownersQuery, enabled: hasCap(ctx, "projects") });
+  const usersQ = useQuery({ ...usersQuery, enabled: hasCap(ctx, "users") });
   const [selected, setSelected] = useState<SelectedSession | null>(null);
 
   const setTab = useCallback(
@@ -118,6 +126,14 @@ export function ContextPage() {
       .map(([id, label]) => ({ id, label }))
       .sort((a, b) => a.label.localeCompare(b.label));
   }, [ownersQ.data, seenProjects, selectedOwner]);
+
+  const userOptions = useMemo<UserOptionRef[]>(
+    () =>
+      (usersQ.data ?? [])
+        .map((u) => ({ id: u.id, label: u.email || u.id }))
+        .sort((a, b) => a.label.localeCompare(b.label)),
+    [usersQ.data],
+  );
 
   const projectFilterControl = (
     <Select
@@ -327,7 +343,14 @@ export function ContextPage() {
       ) : (
         <div className="space-y-4">
           <SettingsPanel mode={mode} config={metricsQ.data?.config} isAdmin={isAdmin} />
+          <InheritancePreviewPanel projectOptions={projectOptions} userOptions={userOptions} />
           <ActiveOverridesPanel />
+          <UserContextOverridePanel userOptions={userOptions} isAdmin={isAdmin} />
+          <AgentProfilesPanel
+            projectOptions={projectOptions}
+            userOptions={userOptions}
+            isAdmin={isAdmin}
+          />
         </div>
       )}
     </Page>
@@ -597,7 +620,10 @@ function SettingsPanel({
 
   const saveMut = useApiMutation(() => updateContextSettings(form), {
     success: "Context manager settings saved",
-    invalidate: [["context", "metrics"]],
+    invalidate: [
+      ["context", "metrics"],
+      ["context", "effective"],
+    ],
   });
 
   return (

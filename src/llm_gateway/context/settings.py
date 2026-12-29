@@ -18,6 +18,28 @@ cache_bus.register("context.project_override", _project_override_cache)
 _key_override_cache = TTLCache(ttl_seconds=30.0, max_size=4096)
 cache_bus.register("context.key_override", _key_override_cache)
 
+_user_override_cache = TTLCache(ttl_seconds=30.0, max_size=2048)
+cache_bus.register("context.user_override", _user_override_cache)
+
+_agent_override_cache = TTLCache(ttl_seconds=30.0, max_size=4096)
+cache_bus.register("context.agent_override", _agent_override_cache)
+
+
+def invalidate_user_override(user_id: Optional[str] = None) -> None:
+    if user_id is None:
+        _user_override_cache.clear()
+    else:
+        _user_override_cache.invalidate(str(user_id))
+    cache_bus.publish_invalidation("context.user_override", str(user_id) if user_id else None)
+
+
+def invalidate_agent_override(cache_key: Optional[str] = None) -> None:
+    if cache_key is None:
+        _agent_override_cache.clear()
+    else:
+        _agent_override_cache.invalidate(cache_key)
+    cache_bus.publish_invalidation("context.agent_override", cache_key)
+
 
 def invalidate_project_override(owner_id: Optional[str] = None) -> None:
     if owner_id is None:
@@ -188,8 +210,19 @@ def _order_thresholds(cfg: ContextConfig) -> None:
     )
 
 
-def _apply_override(cfg: ContextConfig, data: Optional[dict[str, Any]]) -> list[str]:
-    """Apply validated/sanitized override fields from ``data`` onto ``cfg``."""
+def _apply_override(
+    cfg: ContextConfig,
+    data: Optional[dict[str, Any]],
+    *,
+    allow_mode_off: bool = True,
+) -> list[str]:
+    """Apply validated/sanitized override fields from ``data`` onto ``cfg``.
+
+    When ``allow_mode_off`` is False (non-global layers: project, api_key, user,
+    agent), ``mode="off"`` means "inherit from lower priority layer" rather than
+    disabling context management globally. Explicit ``false`` on boolean fields
+    (e.g. ``isolate_agents=False``) remains a valid override.
+    """
     if not isinstance(data, dict) or not data:
         return []
     applied: list[str] = []
@@ -200,9 +233,11 @@ def _apply_override(cfg: ContextConfig, data: Optional[dict[str, Any]]) -> list[
         if val is None or (isinstance(val, str) and val.strip() == ""):
             continue
         if key == "mode":
-            if isinstance(val, str) and val.strip().lower() in VALID_MODES:
-                cfg.mode = val.strip().lower()
-                applied.append(key)
+            if isinstance(val, str):
+                mode_val = val.strip().lower()
+                if mode_val in VALID_MODES and (allow_mode_off or mode_val != "off"):
+                    cfg.mode = mode_val
+                    applied.append(key)
         elif key in _BOOL_KEYS:
             if isinstance(val, bool):
                 setattr(cfg, key, val)
@@ -374,6 +409,95 @@ async def _fetch_legacy_policy_mode(
     return None
 
 
+async def _fetch_user_override(session: Any, user_id: Optional[str]) -> dict[str, Any]:
+    """Read User.context_config if present; fail open on older schemas or mocks."""
+    if not user_id or session is None:
+        return {}
+    uid_str = str(user_id)
+    hit, cached = _user_override_cache.get(uid_str)
+    if hit:
+        return cached
+    try:
+        import uuid as _uuid
+
+        from ..auth.models import User
+
+        lookup_id: Any = uid_str
+        try:
+            lookup_id = _uuid.UUID(uid_str)
+        except (TypeError, ValueError):
+            pass
+        user = await session.get(User, lookup_id)
+        if user is None:
+            _user_override_cache.set(uid_str, {})
+            return {}
+        override = _clean_stored_override(getattr(user, "context_config", None))
+        _user_override_cache.set(uid_str, override)
+        return override
+    except Exception as exc:
+        logger.debug("context user override skipped: %s", exc)
+        return {}
+
+
+async def _fetch_agent_override(
+    session: Any,
+    *,
+    owner_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    agent_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Read AgentContextProfile.context_config scoped to (owner_id, user_id?, agent_name)."""
+    if not owner_id or owner_id == "anonymous" or not agent_name or session is None:
+        return {}
+    uid_str = str(user_id) if user_id else ""
+    aname = str(agent_name).strip()[:128]
+    if not aname:
+        return {}
+    ck = f"{owner_id}:{uid_str}:{aname}"
+    hit, cached = _agent_override_cache.get(ck)
+    if hit:
+        return cached
+    try:
+        from sqlalchemy import select
+
+        from ..models import AgentContextProfile
+
+        # Prefer user-scoped profile first; fall back to project-scoped (user_id IS NULL).
+        row = None
+        if uid_str:
+            res = await session.execute(
+                select(AgentContextProfile).where(
+                    AgentContextProfile.owner_id == owner_id,
+                    AgentContextProfile.user_id == uid_str,
+                    AgentContextProfile.agent_name == aname,
+                    AgentContextProfile.is_active == True,  # noqa: E712
+                )
+            )
+            row = res.scalars().first()
+        if row is None:
+            res = await session.execute(
+                select(AgentContextProfile).where(
+                    AgentContextProfile.owner_id == owner_id,
+                    AgentContextProfile.user_id.is_(None),
+                    AgentContextProfile.agent_name == aname,
+                    AgentContextProfile.is_active == True,  # noqa: E712
+                )
+            )
+            row = res.scalars().first()
+        override = _clean_stored_override(getattr(row, "context_config", None)) if row is not None else {}
+        _agent_override_cache.set(ck, override)
+        return override
+    except Exception as exc:
+        logger.debug("context agent override skipped: %s", exc)
+        return {}
+
+
+async def _layer_state(applied: list[str], raw: dict[str, Any]) -> str:
+    if applied:
+        return "partial" if len(applied) < len(OVERRIDE_KEYS) else "active"
+    return "inherit"
+
+
 async def _resolve_context_layers(
     config_service: Any = None,
     session: Any = None,
@@ -381,9 +505,24 @@ async def _resolve_context_layers(
     owner_id: Optional[str] = None,
     key_hash: Optional[str] = None,
     key_prefix: Optional[str] = None,
+    user_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
     client_id: Optional[str] = None,
-) -> tuple[ContextConfig, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str]]:
-    """Resolve global -> legacy policy -> project -> key context config layers."""
+) -> tuple[
+    ContextConfig,
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, str],
+    dict[str, str],
+]:
+    """Resolve global -> legacy policy -> project -> api_key -> user -> agent layers.
+
+    Non-global ``mode="off"`` falls through (inherits) rather than disabling
+    context management globally.
+    """
     global_cfg = await _load_global_config(config_service, session)
     global_ordered = ContextConfig(**global_cfg.__dict__)
     _order_thresholds(global_ordered)
@@ -393,13 +532,14 @@ async def _resolve_context_layers(
     sources: dict[str, str] = {key: "global" for key in OVERRIDE_KEYS}
 
     project_override = await _fetch_project_override(session, owner_id)
-    if "mode" not in project_override:
+    project_applied = _apply_override(cfg, project_override, allow_mode_off=False)
+    if "mode" not in project_applied:
         legacy_mode = await _fetch_legacy_policy_mode(session, owner_id=owner_id, client_id=client_id)
-        if legacy_mode is not None:
+        if legacy_mode is not None and legacy_mode != "off":
             cfg.mode = legacy_mode
             sources["mode"] = "legacy_policy"
 
-    for key in _apply_override(cfg, project_override):
+    for key in project_applied:
         sources[key] = "project"
 
     key_override = await _fetch_key_override(
@@ -408,11 +548,78 @@ async def _resolve_context_layers(
         key_prefix=key_prefix,
         owner_id=owner_id,
     )
-    for key in _apply_override(cfg, key_override):
-        sources[key] = "key"
+    key_applied = _apply_override(cfg, key_override, allow_mode_off=False)
+    for key in key_applied:
+        sources[key] = "api_key"
+
+    user_override = await _fetch_user_override(session, user_id)
+    user_applied = _apply_override(cfg, user_override, allow_mode_off=False)
+    for key in user_applied:
+        sources[key] = "user"
+
+    agent_override = await _fetch_agent_override(
+        session,
+        owner_id=owner_id,
+        user_id=user_id,
+        agent_name=agent_id,
+    )
+    agent_applied = _apply_override(cfg, agent_override, allow_mode_off=False)
+    for key in agent_applied:
+        sources[key] = "agent"
 
     _order_thresholds(cfg)
-    return cfg, global_dict, project_override, key_override, sources
+    inheritance = {
+        "agent": await _layer_state(agent_applied, agent_override),
+        "user": await _layer_state(user_applied, user_override),
+        "api_key": await _layer_state(key_applied, key_override),
+        "project": await _layer_state(project_applied, project_override),
+        "global": "active" if global_cfg.mode != "off" else "off",
+    }
+    return cfg, global_dict, project_override, key_override, user_override, agent_override, sources, inheritance
+
+
+async def resolve_context_policy(
+    *,
+    agent_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    api_key_hash: Optional[str] = None,
+    project_id: Optional[str] = None,
+    key_prefix: Optional[str] = None,
+    client_id: Optional[str] = None,
+    config_service: Any = None,
+    session: Any = None,
+) -> dict[str, Any]:
+    """Resolve full 5-tier context policy with per-field sources and inheritance summary."""
+    (
+        cfg,
+        global_dict,
+        project_override,
+        key_override,
+        user_override,
+        agent_override,
+        sources,
+        inheritance,
+    ) = await _resolve_context_layers(
+        config_service,
+        session,
+        owner_id=project_id,
+        key_hash=api_key_hash,
+        key_prefix=key_prefix,
+        user_id=user_id,
+        agent_id=agent_id,
+        client_id=client_id,
+    )
+    return {
+        "global": global_dict,
+        "project": project_override,
+        "api_key": key_override,
+        "key": key_override,
+        "user": user_override,
+        "agent": agent_override,
+        "effective": context_config_to_dict(cfg),
+        "sources": sources,
+        "inheritance": inheritance,
+    }
 
 
 async def resolve_effective_context_config(
@@ -422,24 +629,21 @@ async def resolve_effective_context_config(
     owner_id: Optional[str] = None,
     key_hash: Optional[str] = None,
     key_prefix: Optional[str] = None,
+    user_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
     client_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Return full 3-tier resolution breakdown: global, project, key, effective, and sources."""
-    cfg, global_dict, project_override, key_override, sources = await _resolve_context_layers(
-        config_service,
-        session,
-        owner_id=owner_id,
-        key_hash=key_hash,
+    """Return full resolution breakdown: global, project, key, user, agent, effective, sources, inheritance."""
+    return await resolve_context_policy(
+        agent_id=agent_id,
+        user_id=user_id,
+        api_key_hash=key_hash,
+        project_id=owner_id,
         key_prefix=key_prefix,
         client_id=client_id,
+        config_service=config_service,
+        session=session,
     )
-    return {
-        "global": global_dict,
-        "project": project_override,
-        "key": key_override,
-        "effective": context_config_to_dict(cfg),
-        "sources": sources,
-    }
 
 
 async def load_context_config(
@@ -449,13 +653,17 @@ async def load_context_config(
     owner_id: Optional[str] = None,
     client_id: Optional[str] = None,
     key_hash: Optional[str] = None,
+    user_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
 ) -> ContextConfig:
-    """Load effective ContextConfig from SystemSetting -> env fallback -> project/key overrides."""
-    cfg, _, _, _, _ = await _resolve_context_layers(
+    """Load effective ContextConfig from SystemSetting -> env fallback -> project/key/user/agent overrides."""
+    cfg, *_ = await _resolve_context_layers(
         config_service,
         session,
         owner_id=owner_id,
         key_hash=key_hash,
+        user_id=user_id,
+        agent_id=agent_id,
         client_id=client_id,
     )
     return cfg

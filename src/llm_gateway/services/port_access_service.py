@@ -1691,12 +1691,35 @@ class DirectPortTraceStore:
         self._traces: deque[dict[str, Any]] = deque(maxlen=self._max_entries)
         self._peer_watermarks: dict[tuple[str, int, str], dict[str, Any]] = {}
         self._gpu_watermarks: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._last_diagnostics: dict[str, Any] = {
+            "hosts_total": 0,
+            "hosts_reporting": 0,
+            "ports_watched": 0,
+            "ports_listening": 0,
+            "active_socket_peers": 0,
+            "routed_connections": 0,
+            "direct_candidates": 0,
+            "excluded_trusted": 0,
+            "excluded_self_egress": 0,
+            "excluded_gpu_noise": 0,
+            "cooldown_suppressed": 0,
+            "unexplained_connections": 0,
+            "recorded_traces": 0,
+            "last_snapshot_at": None,
+            "redis_replication": "local-only",
+        }
 
     def clear(self) -> None:
         with self._lock:
             self._traces.clear()
             self._peer_watermarks.clear()
             self._gpu_watermarks.clear()
+
+    def get_diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            out = dict(self._last_diagnostics)
+            out["recorded_traces"] = len(self._traces)
+        return out
 
     def list_traces(
         self,
@@ -1819,11 +1842,27 @@ class DirectPortTraceStore:
 
         recorded: list[dict[str, Any]] = []
         secops_events: list[dict[str, Any]] = []
+        diag = {
+            "hosts_total": len(report.get("hosts") or []),
+            "hosts_reporting": 0,
+            "ports_watched": 0,
+            "ports_listening": 0,
+            "active_socket_peers": 0,
+            "routed_connections": 0,
+            "direct_candidates": 0,
+            "excluded_trusted": 0,
+            "excluded_self_egress": 0,
+            "excluded_gpu_noise": 0,
+            "cooldown_suppressed": 0,
+            "unexplained_connections": 0,
+            "last_snapshot_at": iso,
+        }
 
         with self._lock:
             for host_row in report.get("hosts") or []:
                 if not isinstance(host_row, dict) or not host_row.get("reporting"):
                     continue
+                diag["hosts_reporting"] += 1
                 host_name = str(host_row.get("host") or "")
                 host_url = host_row.get("url")
                 host_ip = _host_ip(str(host_url or "")) or ""
@@ -1836,6 +1875,9 @@ class DirectPortTraceStore:
                         port = int(port_row.get("port"))
                     except (TypeError, ValueError):
                         continue
+                    diag["ports_watched"] += 1
+                    if port_row.get("listening"):
+                        diag["ports_listening"] += 1
                     dep = deployed_by_host_port.get((host_ip, port))
                     server_name = dep.get("server") if dep else None
                     access_mode = (dep.get("access_mode") if dep else None) or "direct"
@@ -1848,6 +1890,7 @@ class DirectPortTraceStore:
 
                     merged_peers = _merge_port_peers(port_row)
                     for peer_ip, info in merged_peers.items():
+                        diag["active_socket_peers"] += 1
                         verdict = str(info.get("verdict") or VERDICT_UNEXPLAINED)
                         explained = bool(info.get("explained", True))
                         gateway_routed = bool(info.get("gateway_routed"))
@@ -1855,14 +1898,24 @@ class DirectPortTraceStore:
                         # Always exclude the gateway's own egress / self / routed traffic by default.
                         norm_peer = normalize_ip(peer_ip)
                         if verdict == VERDICT_GATEWAY:
+                            diag["routed_connections"] += 1
+                            diag["excluded_self_egress"] += 1
                             continue
                         if "self" in reasons:
+                            diag["excluded_self_egress"] += 1
                             continue
                         if norm_peer and norm_peer in known_egress_ips:
+                            diag["excluded_self_egress"] += 1
                             continue
                         # Record unexplained traffic or non-gateway direct/proxy/local hits.
                         if explained and gateway_routed:
+                            diag["routed_connections"] += 1
                             continue
+                        if explained and any(r in ("allowlist", "trusted_proxy") for r in reasons):
+                            diag["excluded_trusted"] += 1
+                        diag["direct_candidates"] += 1
+                        if not explained:
+                            diag["unexplained_connections"] += 1
 
                         total_hits = _as_int(info.get("hits"))
                         active_conns = _as_int(info.get("active_connections"))
@@ -1896,6 +1949,7 @@ class DirectPortTraceStore:
                             should_record = True
 
                         if not should_record:
+                            diag["cooldown_suppressed"] += 1
                             continue
 
                         self._peer_watermarks[wm_key] = {
@@ -2011,6 +2065,7 @@ class DirectPortTraceStore:
                 # Ignore self/monitor-only GPU load noise on servers registered in the gateway
                 # unless an actual external direct caller IP is connected.
                 if matched_dep is not None and not active_peer_ips:
+                    diag["excluded_gpu_noise"] += 1
                     continue
                 util_pct = _as_float(finding.get("max_util_pct"))
                 gpu_key = (host_name, str(server_name or ""), str(model_name or ""))
@@ -2106,6 +2161,12 @@ class DirectPortTraceStore:
                         "trace_id": trace_item["trace_id"],
                     },
                 })
+
+            self._last_diagnostics = {
+                **diag,
+                "recorded_traces": len(self._traces),
+                "redis_replication": "configured" if _trace_redis_client is not None else "local-only",
+            }
 
         if recorded:
             _schedule_trace_redis_push(recorded)
@@ -2238,6 +2299,11 @@ def get_direct_trace_store() -> DirectPortTraceStore:
 def get_direct_caller_ips(window_seconds: int = 300) -> list[dict[str, Any]]:
     """Return external direct caller IPs seen within window_seconds."""
     return _direct_trace_store.get_direct_caller_ips(window_seconds=window_seconds)
+
+
+def get_direct_trace_diagnostics() -> dict[str, Any]:
+    """Return diagnostic counters from the last port-access trace pass."""
+    return _direct_trace_store.get_diagnostics()
 
 
 def record_traces_from_report(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2480,6 +2546,7 @@ async def get_report(*, use_cache: bool = True, window: float | None = None) -> 
         logger.debug("port_access: trace recording failed", exc_info=True)
     traces = await aget_direct_traces(limit=200)
     report["traces"] = traces
+    report["diagnostics"] = get_direct_trace_diagnostics()
     if isinstance(report.get("totals"), dict):
         report["totals"]["direct_traces"] = len(traces)
     report["cached"] = False

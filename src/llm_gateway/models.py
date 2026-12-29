@@ -950,6 +950,23 @@ class PromptExemplar(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
 
 
+class AgentContextProfile(SQLModel, table=True):
+    """Per-agent context management overrides scoped to an owner (and optional user)."""
+    __tablename__ = "agent_context_profile"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "user_id", "agent_name", name="uq_agent_context_profile_scope"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    owner_id: str = Field(foreign_key="owner.id", max_length=128, index=True)
+    user_id: Optional[str] = Field(default=None, max_length=128, index=True)
+    agent_name: str = Field(max_length=128, index=True)
+    context_config: Optional[dict] = Field(default=None, sa_column=Column(JSON, nullable=True))
+    is_active: bool = Field(default=True)
+    created_at: datetime = Field(default_factory=_utcnow, sa_type=DateTime(timezone=False))
+    updated_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+
+
 class ContextSession(SQLModel, table=True):
     """Durable state for one tenant-isolated coding-agent / chat context session."""
     __tablename__ = "context_sessions"
