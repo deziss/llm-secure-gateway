@@ -256,7 +256,7 @@ sqlalchemy==2.1.10
     #   alembic
     #   fastapi-users-db-sqlalchemy
     #   sqlmodel
-sqlmodel==0.0.50
+sqlmodel==0.0.53
     # via llm-gateway (pyproject.toml)
 starlette==1.11.2
     # via fastapi
