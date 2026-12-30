@@ -195,7 +195,7 @@ pyjwt==2.15.1
     # via
     #   llm-gateway (pyproject.toml)
     #   fastapi-users
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via
     #   pydantic-settings
     #   uvicorn

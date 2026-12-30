@@ -233,7 +233,7 @@ pytest==9.2.0
     #   pytest-asyncio
 pytest-asyncio==1.5.0
     # via llm-gateway (pyproject.toml)
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via
     #   pydantic-settings
     #   uvicorn
