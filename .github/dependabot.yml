@@ -18,3 +18,10 @@ updates:
         patterns:
           - "httpx2"
           - "httpcore2"
+      # Everything else that is not a major bump arrives as one PR.
+      python-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
