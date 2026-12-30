@@ -16,8 +16,8 @@ function generateRunId(): string {
   return `run-${globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
 }
 
-function envFallback(primary: string, legacy: string): string | undefined {
-  const value = process.env[primary] ?? process.env[legacy];
+function envFallback(name: string): string | undefined {
+  const value = process.env[name];
   return value && value.trim() ? value.trim() : undefined;
 }
 
@@ -68,14 +68,14 @@ export function withAgentRun<T>(
   const runContext: GatewayRunContext = {
     runId:
       input.runId ??
-      envFallback("LLM_GATEWAY_RUN_ID", "DEZISS_RUN_ID") ??
+      envFallback("LLM_GATEWAY_RUN_ID") ??
       generateRunId(),
     agent: input.agent,
     parentAgent: input.parentAgent ?? parent?.agent,
     sessionId:
       input.sessionId ??
       parent?.sessionId ??
-      envFallback("LLM_GATEWAY_SESSION_ID", "DEZISS_SESSION_ID"),
+      envFallback("LLM_GATEWAY_SESSION_ID"),
     client: input.client ?? parent?.client,
   };
 

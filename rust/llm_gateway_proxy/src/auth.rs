@@ -93,15 +93,15 @@ pub fn authenticate(headers: &HeaderMap, snapshot: &Snapshot, endpoint: &str) ->
 fn scope_allowed(scopes: &[String], endpoint: &str) -> bool {
     let endpoint_scopes: &[&str] = match endpoint {
         "/v1/chat/completions" => &["chat", "chat:completions", "llm:chat"],
-        "/v1/completions" => &["completions", "llm:completions", "chat"],
-        "/v1/embeddings" => &["embeddings", "llm:embeddings"],
-        "/v1/models" => &["models", "models:read", "llm:models", "chat"],
+        "/v1/completions" => &["chat", "completions", "llm:chat", "llm:completions"],
+        "/v1/embeddings" => &["embeddings", "llm:embed", "llm:embeddings"],
+        "/v1/models" => &["models", "models:read", "llm:models", "llm:read", "read_only"],
         _ => &[],
     };
 
     scopes.iter().any(|raw| {
         let s = raw.trim();
-        if s == "*" || s == "llm:*" || s == "chat" {
+        if s == "*" || s == "llm:*" {
             return true;
         }
         endpoint_scopes.iter().any(|allowed| s.eq_ignore_ascii_case(allowed))

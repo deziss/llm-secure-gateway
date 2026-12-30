@@ -1,7 +1,7 @@
 """Comprehensive tests for multi-scale observability historical timeseries and dashboard APIs.
 
 Tests:
-- LiveStats minute-bucket accumulation and extraction (get_minute_rollups, drain_minute_rollups).
+- LiveStats minute-bucket accumulation and extraction (get_minute_rollups, take_minute_rollups).
 - Atomic UPSERT into model_telemetry_rollups and retention cleanup (flush_telemetry_rollups, prune_old_telemetry_rollups).
 - GET /admin/observability/history for all timeframes: 1s, 1m, 1h, 6h, 12h, 24h.
 - GET /admin/dashboard/traffic-24h: 24-hour hourly bucketing, totals, filters.
@@ -144,11 +144,11 @@ def test_livestats_minute_bucket_accumulation():
     assert r["server_rps_sum"] == pytest.approx(1.5)
     assert r["kv_cache_pct_sum"] == pytest.approx(45.0)
 
-    # At-least-once drain: the snapshot is non-destructive and repeatable —
-    # counters are only considered persisted after a confirmed DB flush.
-    drained = st.drain_minute_rollups()
-    assert len(drained) == 1
-    assert st.drain_minute_rollups() == drained
+    # At-least-once snapshot: non-destructive until confirmed.
+    pending = st.take_minute_rollups()
+    assert len(pending) == 1
+    st.release_minute_rollups(pending)
+    assert st.take_minute_rollups() == pending
 
 
 # --------------------------------------------------------------------------- #

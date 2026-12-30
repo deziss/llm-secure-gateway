@@ -493,9 +493,9 @@ async def test_port_access_endpoint_returns_report_and_honours_refresh(monkeypat
 async def test_port_access_explain_endpoint(monkeypatch):
     async with AsyncClient(transport=ASGITransport(app=_app(Role.ADMIN)),
                            base_url="http://test") as client:
-        missing = await client.get("/admin/observability/port-access/explain")
+        missing = await client.post("/admin/observability/port-access/explain", json={})
         assert missing.status_code == 422
-        resp = await client.get("/admin/observability/port-access/explain?key=sk-test-123")
+        resp = await client.post("/admin/observability/port-access/explain", json={"key": "sk-test-123"})
     assert resp.status_code == 200
     assert resp.json()["key_hash"] == hashlib.sha256(b"sk-test-123").hexdigest()
 

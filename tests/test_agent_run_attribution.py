@@ -43,17 +43,10 @@ def test_header_session_and_agent_signal():
     assert ctx["agent"] == "aider"
 
 
-def test_legacy_deziss_headers_still_accepted():
+def test_legacy_deziss_headers_rejected():
     ctx = extract_run_context(_hdrs(x_deziss_session_id="s-9", x_deziss_agent="aider"),
                               {}, owner_id="k1")
-    assert ctx is not None
-    assert ctx["session_key"] == "s-9"
-    assert ctx["agent"] == "aider"
-    # canonical headers win when both spellings are present
-    ctx2 = extract_run_context(
-        _hdrs(x_deziss_run_id="legacy-run", x_llm_gateway_run_id="new-run"),
-        {}, owner_id="k1")
-    assert ctx2["run_id"] == "new-run"
+    assert ctx is None
 
 
 def test_fallback_disabled_no_session_returns_none(monkeypatch):

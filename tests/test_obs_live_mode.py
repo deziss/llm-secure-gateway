@@ -88,8 +88,9 @@ ROUTE_CLASS: dict[tuple[str, str], str] = {
     ("GET", "/fleet-control"): LIVE,
     ("GET", "/port-access"): LIVE,
     ("GET", "/port-access/traces"): LIVE,
+    ("GET", "/port-access/diagnostics"): LIVE,
     ("POST", "/port-access/explain"): LIVE,
-    ("GET", "/port-access/explain"): LIVE,
+    ("GET", "/agents/health"): LIVE,
     # The catalog degrades to the (never gated) Prometheus card without the integrations capability.
     ("GET", "/integrations"): LIVE,
     # Open route, but only the 1s window: longer timeframes check obs_mode() inline.

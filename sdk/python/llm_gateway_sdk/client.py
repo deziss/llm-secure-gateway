@@ -844,13 +844,13 @@ class _BaseGateway:
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
-        resolved_base = base_url or _env("LLM_GATEWAY_BASE_URL", "DEZISS_BASE_URL")
+        resolved_base = base_url or _env("LLM_GATEWAY_BASE_URL")
         if not resolved_base:
             raise ValueError(
                 "Gateway base_url is required; pass base_url=... or set LLM_GATEWAY_BASE_URL"
             )
         self.base_url = resolved_base.rstrip("/")
-        self.api_key = api_key if api_key is not None else _env("LLM_GATEWAY_API_KEY", "DEZISS_API_KEY")
+        self.api_key = api_key if api_key is not None else _env("LLM_GATEWAY_API_KEY")
         self.timeout = timeout
         self.max_retries = max_retries
         self.default_headers = dict(default_headers) if default_headers else {}

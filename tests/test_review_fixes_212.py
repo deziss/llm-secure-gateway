@@ -457,14 +457,14 @@ def _obs_app(role: Role) -> FastAPI:
 
 
 @pytest.mark.asyncio
-async def test_port_access_explain_post_works_for_manager_and_get_still_works():
+async def test_port_access_explain_post_works_for_manager():
     expected = hashlib.sha256(b"sk-test-123").hexdigest()
     async with _http(_obs_app(Role.MANAGER)) as ac:
         post = await ac.post("/admin/observability/port-access/explain", json={"key": "sk-test-123"})
         assert post.status_code == 200, post.text
         assert post.json() == {"key_hash": expected}
         get = await ac.get("/admin/observability/port-access/explain?key=sk-test-123")
-        assert get.status_code == 200 and get.json() == {"key_hash": expected}
+        assert get.status_code == 405
 
 
 @pytest.mark.asyncio
@@ -488,11 +488,11 @@ async def test_port_access_explain_post_through_csrf_middleware(client):
     assert r.json()["key_hash"] == hashlib.sha256(b"sk-test-123").hexdigest()
 
 
-def test_get_port_access_explain_is_marked_deprecated():
+def test_port_access_explain_only_exposes_post():
     from llm_gateway.main import app
 
     spec = app.openapi()["paths"]["/admin/observability/port-access/explain"]
-    assert spec["get"].get("deprecated") is True
+    assert "get" not in spec
     assert "post" in spec
 
 

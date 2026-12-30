@@ -6,7 +6,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk" / "python"))
 
 from llm_gateway_sdk import (  # noqa: E402
-    DezissRun,
     GatewayRun,
     agent_run,
     current_run,
@@ -15,8 +14,8 @@ from llm_gateway_sdk import (  # noqa: E402
 )
 
 # Env var names the SDK reads in agent_run(); cleared per test for isolation.
-_RUN_ENV = ("LLM_GATEWAY_RUN_ID", "DEZISS_RUN_ID")
-_SESSION_ENV = ("LLM_GATEWAY_SESSION_ID", "DEZISS_SESSION_ID")
+_RUN_ENV = ("LLM_GATEWAY_RUN_ID",)
+_SESSION_ENV = ("LLM_GATEWAY_SESSION_ID",)
 
 
 def _clear_env(monkeypatch):
@@ -87,26 +86,6 @@ def test_agent_run_reads_new_env_vars(monkeypatch):
         assert run.headers["x-llm-gateway-session-id"] == "s-env"
 
 
-def test_legacy_env_vars_still_honoured(monkeypatch):
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("DEZISS_RUN_ID", "r-legacy")
-    monkeypatch.setenv("DEZISS_SESSION_ID", "s-legacy")
-    with agent_run("worker") as run:
-        assert run.run_id == "r-legacy"
-        assert run.session_id == "s-legacy"
-
-
-def test_new_env_vars_win_over_legacy(monkeypatch):
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("LLM_GATEWAY_RUN_ID", "r-new")
-    monkeypatch.setenv("DEZISS_RUN_ID", "r-legacy")
-    monkeypatch.setenv("LLM_GATEWAY_SESSION_ID", "s-new")
-    monkeypatch.setenv("DEZISS_SESSION_ID", "s-legacy")
-    with agent_run("worker") as run:
-        assert run.run_id == "r-new"
-        assert run.session_id == "s-new"
-
-
 def test_explicit_args_win_over_env(monkeypatch):
     _clear_env(monkeypatch)
     monkeypatch.setenv("LLM_GATEWAY_RUN_ID", "r-env")
@@ -114,13 +93,6 @@ def test_explicit_args_win_over_env(monkeypatch):
     with agent_run("worker", run_id="r-explicit", session_id="s-explicit") as run:
         assert run.run_id == "r-explicit"
         assert run.session_id == "s-explicit"
-
-
-def test_deziss_run_alias_still_works():
-    assert DezissRun is GatewayRun
-    run = DezissRun(run_id="r", agent="a")
-    assert isinstance(run, GatewayRun)
-    assert run.headers["x-llm-gateway-run-id"] == "r"
 
 
 def test_current_run_reset_after_context_manager():

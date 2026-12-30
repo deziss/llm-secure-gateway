@@ -2,9 +2,9 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ include "deziss-llm-gateway.namespace" . }}
+  name: {{ include "llm-gateway.namespace" . }}
   labels:
-    {{- include "deziss-llm-gateway.labels" . | nindent 4 }}
+    {{- include "llm-gateway.labels" . | nindent 4 }}
     {{- with .Values.namespace.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

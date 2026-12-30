@@ -1,4 +1,4 @@
-# Default values for deziss-llm-gateway.
+# Default values for llm-gateway.
 # Zero secrets are hardcoded here. Use secret.existingSecret (recommended: External
 # Secrets Operator, Sealed Secrets, or Vault) or pass secret values at install time
 # via --set-string / an untracked values override file.

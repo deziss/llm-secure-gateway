@@ -509,3 +509,10 @@ def test_tgi_probe_falls_back_to_info_when_v1_models_unavailable():
     assert found[0]["kind"] == "tgi"
     assert found[0]["models"] == ["meta-llama/Llama-3.1-8B-Instruct"]
     assert found[0]["model_source"] == "api"
+
+
+def test_is_loopback_rejects_127_prefix_hostname():
+    assert engines.is_loopback("http://127.0.0.1:8000") is True
+    assert engines.is_loopback("http://localhost:8000") is True
+    assert engines.is_loopback("http://[::1]:8000") is True
+    assert engines.is_loopback("http://127.evil.com:8000") is False

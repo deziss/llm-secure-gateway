@@ -1,18 +1,10 @@
 # Testing Guide
 
-This document covers how to run the test suite, what each test module covers, and how to add new tests.
-
----
-
-## Quick Start
-
-### Run in Docker (recommended)
+## Quick start
 
 ```bash
-# Build the image once
+# Docker (recommended)
 docker build -t llm-gateway-test .
-
-# Run the full unit test suite
 docker run --rm \
   -e ENCRYPTION_KEY=dGVzdC1rZXktMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI= \
   -e AUTH_SECRET=test-auth-secret \
@@ -21,260 +13,93 @@ docker run --rm \
   -e DEFAULT_ADMIN_PASSWORD=testpassword \
   llm-gateway-test \
   python -m pytest tests/ -v --tb=short \
-    --ignore=tests/scripts/ \
-    --ignore=tests/test_provider_integration.py \
-    --ignore=tests/test_phoenix.py
-```
+    --ignore=tests/scripts/ --ignore=tests/test_provider_integration.py --ignore=tests/test_phoenix.py
 
-Or using the test compose file:
+# Compose shortcut
+docker build -t llm-gateway-test . && docker compose -f docker-compose.test.yml run --rm test
 
-```bash
-# Rebuild image if source changed, then run
-docker build -t llm-gateway-test . && \
-docker compose -f docker-compose.test.yml run --rm test
-```
-
-### Run locally (requires Python 3.10+)
-
-```bash
-# Install with test dependencies
+# Local (Python 3.10+)
 pip install -e ".[all,test]"
-
-# Run unit tests
 pytest tests/ -v --tb=short \
-  --ignore=tests/scripts/ \
-  --ignore=tests/test_provider_integration.py \
-  --ignore=tests/test_phoenix.py
+  --ignore=tests/scripts/ --ignore=tests/test_provider_integration.py --ignore=tests/test_phoenix.py
 ```
 
----
+## Unit test suites (no DB / Docker needed)
 
-## Test Suite Overview
-
-### Unit Tests (no database, no Docker required)
-
-| File | Class / Scope | What it covers |
-|---|---|---|
-| `test_audit.py` | `TestAuditLogger` | Identity resolution (API key, SPIFFE, unknown), metadata defaults, singleton guarantee |
-| `test_models.py` | `TestModels`, `TestAuthModels` | SQLModel creation, enum values, default field values, `APIKeyCreate` schema |
-| `test_policy.py` | `TestPolicyEngine` | Scope checks (chat/read_only/admin), SPIFFE workload pass-through, singleton |
-| `test_proxy_helpers.py` | `TestGetOwnerIdFromRequest` | API key owner, admin/manager UI bypass flag, SPIFFE dict, anonymous fallback |
-| | `TestApplyRateLimit` | Allow within limit, 429 on exhaustion, no-user path |
-| | `TestCheckOwnerPermissions` | Wildcard perms, no-perm-row 403, model-restricted 403, endpoint-blocked by backend, empty whitelist 403, specific model allow |
-| `test_rate_limit.py` | `TestRateLimiter` | Allow within limit, block when exceeded, unlimited (rpm=0), token replenishment, per-user buckets, stale-bucket cleanup, singleton |
-| `test_project_rate_limits.py` | `TestResolution`, `TestEnforcement`, `TestRefund`, `TestReleaseDecorator` | Key → project → default resolution (blank inherits, 0 unlimited), shared project counters, slot release on refusal and on streamed/plain responses |
-| `test_rate_limit_admin_api.py` | project & key limits, settings | PATCH project limits (admin-only 403, null clears, cache bust), key inherit/clear, `DEFAULT_RATE_LIMIT_*` validation |
-| `test_owner_rate_limit_migration.py` | migration 031 | owner limit columns up/down/up on SQLite, data preserved across a downgrade |
-| `test_services.py` | `TestConfigService` | Backend register/get mock flows |
-| | `TestAuthService` | SHA-256 hash consistency and uniqueness |
-| | `TestOwnerService` | Fernet encrypt/decrypt roundtrip, key generation |
-| `test_tracking.py` | `TestIPTracking` | Initially empty, recent IPs returned, old IPs filtered (>5 min), `last_seen_seconds_ago` accuracy, middleware dispatch records IP, middleware cleanup of stale IPs |
-| `test_fleet_control.py` | Fleet Control snapshot & API | GPU inventory + VRAM headroom, process-to-model VRAM allocations, model server/TTFT merges, capacity statuses & concurrent agent estimates, K8s replicas/quarantines/circuit breakers, deterministic recommendations, and Community-tier RBAC on `GET /admin/observability/fleet-control` |
-| `test_model_optimizer.py` | `"auto"` Model Optimizer | Prompt token estimation (text + multimodal), `balanced`/`cost_first`/`latency_first`/`quality_first`/`custom` presets, `LiveStats` latency scoring, context/tool/vision exclusions, budget-ceiling local steering, quarantine/permission filtering, policy persistence + `cache_bus` + project overrides, `/admin/optimizer/*` RBAC/CSRF/simulate, and `resolve_auto_model` + `X-Gateway-Optimizer` header |
-| `test_agent_timeline.py` | Agent Execution Waterfall | `normalize_span_kind`, multi-hop waterfall with `model_switch` milestones, `POST /v1/agents/steps` auth/validation & ingestion, partial-flush deduplication + child sub-agent linking, and Pro-gated `GET /admin/observability/agent-runs/{run_id}/timeline` |
-| `test_secops_correlation.py` | SecOps Correlation Engine | Event classification (`OWASP-LLM01`/`06`/`08`, `GOV-POLICY`, `INFRA-ACCESS`), multi-step chronological timeline correlation, window expiration, immediate high/critical incident opening, strict tenant isolation, `MAX_INCIDENTS` bound & thread safety, notification cooldown & escalation, `AuditLogger` integration, and `/admin/secops/*` RBAC/CSRF/audit |
-| `test_conman_integration.py` | Conman Integration | Unconfigured inert behavior, SSRF/cloud-metadata URL validation, `X-API-Key`/`X-Master-Key` header enforcement & secret redaction, fleet/kubectl-hints queries, RBAC/CSRF/audit enforcement, container logs/inspect/actions, Compose stacks, K8s scopes/logs/workloads, Swarm scale, fleet links, and cooldown-guarded remediation |
-| `test_port_access_direct_filter.py` | Direct Port Access Filtering | Excludes gateway self/egress traffic and registered-server GPU-load noise without external callers; merges external direct caller IPs into `tracking.get_active_ips()` with `direct: true` |
-| `test_failure_injection.py` | Production failure injection | 10 resilience scenarios: Redis-down rate-limit local fallback, Redis-down `url_ledger` fail-open, `CircuitBreaker` open/recovery, 429 per-model quarantine isolation, 500 quarantine & cooldown recovery, OOM/KV >= 90% `prefix_aware` spillover, stream cancellation `ThrottleController` slot release, DB failure `AsyncSpendWriter` event re-queue, offline license grace lease, and multi-tenant prefix/permission isolation |
-
-Note: the suite grows with each release; run the pytest command above to see the current collected/passing count.
-
-### Integration / Smoke Tests (require running gateway + database)
-
-| File | Purpose |
+| File | Covers |
 |---|---|
-| `scripts/full_flow.py` | Owner creation + API key creation against live PostgreSQL |
-| `scripts/key_creation.py` | API key lifecycle against live gateway |
-| `scripts/register_manual.py` | User registration flow |
-| `test_provider_integration.py` | Provider key storage and retrieval |
-| `test_phoenix.py` | Phoenix telemetry span emission |
-| `scripts/verify_gateway.py` | End-to-end smoke: auth → backend → proxy request |
-| `scripts/verify_email.py` | SMTP email delivery verification |
+| `test_audit.py` | `TestAuditLogger`: identity resolution, metadata defaults, singleton |
+| `test_models.py` | `TestModels`, `TestAuthModels`: SQLModel creation, enums, defaults, `APIKeyCreate` |
+| `test_policy.py` | `TestPolicyEngine`: scopes (`chat`/`read_only`/`admin`), SPIFFE pass-through, singleton |
+| `test_proxy_helpers.py` | `get_owner_id_from_request`, `apply_rate_limit`, `check_owner_permissions` (wildcards, 403s, backend endpoint whitelist) |
+| `test_rate_limit.py` | `TestRateLimiter`: allow/block, `rpm=0`, replenishment, per-user buckets, stale cleanup |
+| `test_project_rate_limits.py` | Key → project → default resolution, shared counters, slot refund/release on refusal & streams |
+| `test_rate_limit_admin_api.py` | PATCH project/key limits (RBAC 403, null clear, cache bust), `DEFAULT_RATE_LIMIT_*` validation |
+| `test_owner_rate_limit_migration.py` | Migration 031 up/down/up on SQLite preserving data |
+| `test_services.py` | `ConfigService` mocks, `AuthService` SHA-256 hash, `OwnerService` Fernet roundtrip |
+| `test_tracking.py` | `IPTrackingMiddleware`: recent/stale (>5m) IP tracking, cleanup |
+| `test_fleet_control.py` | GPU/VRAM headroom, server/TTFT merges, concurrent agent estimates, K8s/quarantine/CB, recommendations, Community RBAC |
+| `test_model_optimizer.py` | Token estimation, presets, `LiveStats` latency, context/tool/vision/budget exclusions, `cache_bus` + overrides, `/admin/optimizer/*`, `X-Gateway-Optimizer` |
+| `test_agent_timeline.py` | `normalize_span_kind`, `model_switch` milestones, `POST /v1/agents/steps`, dedup/child linking, Pro-gated timeline |
+| `test_secops_correlation.py` | OWASP/GOV/INFRA classification, window correlation, immediate high/critical open, tenant isolation, cooldown/escalation, `/admin/secops/*` |
+| `test_conman_integration.py` | Inert mode, SSRF/metadata check, `X-API-Key`/`X-Master-Key` redaction, fleet/stacks/K8s/Swarm, RBAC/CSRF/audit, remediation |
+| `test_port_access_direct_filter.py` | Filters self/egress/noise; marks external callers `direct: true` in `tracking.get_active_ips()` |
+| `test_failure_injection.py` | 10 resilience scenarios: Redis-down rate-limit & `url_ledger`, CB open/recover, 429/500 quarantine, KV≥90% spillover, stream cancel slot release, DB-fail `AsyncSpendWriter` requeue, offline license grace, tenant isolation |
 
-Run integration tests with the gateway running (`docker compose up -d`):
+## Integration, load, SDK & frontend suites
+
+**Integration / smoke** (requires `docker compose up -d`): `scripts/full_flow.py`, `scripts/key_creation.py`, `scripts/register_manual.py`, `test_provider_integration.py`, `test_phoenix.py`, `scripts/verify_gateway.py`, `scripts/verify_email.py`.
 
 ```bash
-# Basic smoke test
-python tests/scripts/verify_gateway.py basic
-
-# Full V3 verification
-python tests/scripts/verify_gateway.py v3
-
-# Both
-python tests/scripts/verify_gateway.py all
+python tests/scripts/verify_gateway.py basic   # or: v3 | all
+./tests/perf.sh 50                             # default 20 iterations
+./tests/stress_test.sh 120 20                  # default 60s, 10 concurrent
 ```
 
-### Load / Performance Tests
-
+**Python SDK (`sdk/python`)** — `tests/test_gateway_client.py` (clients, `agent_run`/`handoff`/`child`, `report_step`, SSE, retries, typed errors):
 ```bash
-# Performance test — default 20 iterations
-./tests/perf.sh
-./tests/perf.sh 50
-
-# Stress test — default 60s, 10 concurrent workers
-./tests/stress_test.sh
-./tests/stress_test.sh 120 20   # 120s, 20 concurrent
+pip install -e "./sdk/python[http]" pytest && pytest sdk/python/tests/ -v
 ```
 
-### SDK Test Suites
-
-#### Python SDK (`sdk/python`)
-
-Tests live in `sdk/python/tests/test_gateway_client.py` and verify `Gateway` / `AsyncGateway` (and `deziss_gateway` aliases), `agent_run` / `handoff` / `child` context propagation, `report_step` (`/v1/agents/steps`), SSE streaming, retries with `Retry-After`, and typed exceptions (`GatewayAuthError`, `GatewayRateLimitError`, `GatewayTimeoutError`, `GatewayError`).
-
+**TypeScript SDK (`sdk/typescript`)** — `tests/client.test.ts` (universal `Gateway`, `withAgentRun`/`currentRun`, `reportStep`, SSE, retries):
 ```bash
-pip install -e "./sdk/python[http]" pytest
-pytest sdk/python/tests/ -v
+cd sdk/typescript && npm run typecheck && npm test
 ```
 
-#### TypeScript SDK (`sdk/typescript`)
-
-Tests live in `sdk/typescript/tests/client.test.ts` and run via Node.js's built-in test runner (`node --test`, Node 20+), covering universal `Gateway`, Node `AsyncLocalStorage` helpers (`withAgentRun`, `currentRun`), `reportStep`, SSE streaming, retries, and typed errors.
-
+**Frontend (Vitest + Testing Library + jsdom)**:
 ```bash
-cd sdk/typescript
-npm run typecheck
-npm test
-```
-
-### Frontend Unit & Component Tests (Vitest)
-
-The React admin UI (`frontend/`) uses **Vitest** (`vitest run`) with Testing Library and jsdom (`frontend/vite.config.ts`).
-
-```bash
-cd frontend
-pnpm test
-# Or run a single file:
+cd frontend && pnpm test
 pnpm vitest run tests/fleet-control-secops.test.tsx
 ```
 
-Recent v3.x observability & infrastructure suites in `frontend/tests/`:
-
-| File | Components / Flows Covered |
+| File (`frontend/tests/`) | Covers |
 |---|---|
-| `fleet-control-secops.test.tsx` | `FleetControlTab` (KPIs, recommendations, model matrix, GPU inventory; verifies Conman is not embedded) and `SecOpsPanel` (summary KPIs, incident list, timeline inspection, status transitions) |
-| `port-direct-access-traces.test.tsx` | `PortAccessTab` (`Observe -> Infrastructure -> Port direct access traces`, recorded trace table, unexplained filtering, unattributed GPU load panels, and `totals.direct_traces`) |
-| `conman-panels.test.tsx` | `ConmanDataSourcePanel`, `ConmanConfigDialog` (create/edit/SSRF/remediation toggle), `ContainerLogsDialog`, and `ScopeDetailModal` |
+| `fleet-control-secops.test.tsx` | `FleetControlTab` (no embedded Conman) & `SecOpsPanel` |
+| `port-direct-access-traces.test.tsx` | `PortAccessTab` traces, unexplained filter, unattributed GPU load, `totals.direct_traces` |
+| `conman-panels.test.tsx` | `ConmanDataSourcePanel`, `ConmanConfigDialog`, `ContainerLogsDialog`, `ScopeDetailModal` |
 
----
+## Configuration & fixtures
 
-## Test Infrastructure
-
-### Environment Variables
-
-The unit test suite uses these variables (safe dummy values, no real services needed):
-
-| Variable | Test value | Why |
-|---|---|---|
-| `ENCRYPTION_KEY` | `dGVzdC1rZXktMTIzNDU2...` | Valid base64 Fernet key for `OwnerService` |
-| `AUTH_SECRET` | `test-auth-secret` | FastAPI-Users secret |
-| `DATABASE_URL` | `sqlite+aiosqlite:///:memory:` | In-memory SQLite; no PostgreSQL needed |
-| `DEFAULT_ADMIN_EMAIL` | `admin@example.com` | Prevents startup warning |
-| `DEFAULT_ADMIN_PASSWORD` | `testpassword` | Prevents startup warning |
-
-These are set in [conftest.py](../tests/conftest.py) via `os.environ` before any imports.
-
-### conftest.py Fixtures
-
-| Fixture | Scope | Description |
-|---|---|---|
-| `event_loop` | session | Shared asyncio loop for all async tests |
-| `mock_session` | function | `AsyncMock` database session with stubbed execute/commit/add |
-| `sample_backend_data` | function | Valid `LLMBackend` dict for model construction |
-| `sample_owner_data` | function | Valid `Owner` dict |
-| `sample_api_key_data` | function | Valid `APIKeyCreate` dict |
-| `mock_request` | function | `MagicMock` FastAPI request with state and headers |
-
-### pytest Configuration
-
-In `pyproject.toml`:
-
-```toml
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-asyncio_mode = "auto"   # All async tests automatically wrapped
-```
-
-`asyncio_mode = "auto"` means any `async def test_*` function works without `@pytest.mark.asyncio`.
-
----
-
-## Adding New Tests
-
-### Unit test for a module
-
-```python
-# tests/test_my_module.py
-import pytest
-from unittest.mock import MagicMock, AsyncMock
-
-
-class TestMyThing:
-    def test_sync_behaviour(self):
-        from llm_gateway.my_module import MyThing
-        thing = MyThing()
-        assert thing.value == "expected"
-
-    @pytest.mark.asyncio
-    async def test_async_behaviour(self, mock_session):
-        from llm_gateway.my_module import MyThing
-        result = await MyThing().do_work(mock_session)
-        assert result is not None
-```
-
-### Testing a route handler directly (no HTTP layer)
-
-```python
-from unittest.mock import AsyncMock, MagicMock, patch
-from fastapi import HTTPException
-import pytest
-
-
-@pytest.mark.asyncio
-async def test_my_route(mock_session):
-    from llm_gateway.routers.backends import get_backend
-
-    mock_session.execute = AsyncMock(return_value=...)
-    with patch("llm_gateway.routers.backends.get_session", return_value=mock_session):
-        result = await get_backend("my-backend", session=mock_session)
-    assert result.name == "my-backend"
-```
-
-### Testing middleware
-
-Use `IPTrackingMiddleware` in `test_tracking.py` as the pattern: construct the middleware with a `MagicMock` app, call `dispatch(request, call_next)` directly via `asyncio.get_event_loop().run_until_complete(...)`, and inspect module-level state.
-
----
-
-## Generating a Fresh Fernet Test Key
-
-If you need a new valid `ENCRYPTION_KEY` for tests:
+Dummy env vars set in [conftest.py](../tests/conftest.py) before imports: `ENCRYPTION_KEY` (valid Fernet key), `AUTH_SECRET`, `DATABASE_URL=sqlite+aiosqlite:///:memory:`, `DEFAULT_ADMIN_EMAIL`, `DEFAULT_ADMIN_PASSWORD`. Fresh Fernet key:
 
 ```bash
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Update the value in `conftest.py` and the Docker `run` command.
+Fixtures in `conftest.py`: `event_loop` (session), `mock_session` (`AsyncMock`), `sample_backend_data`, `sample_owner_data`, `sample_api_key_data`, `mock_request` (`MagicMock`).
 
----
+`pyproject.toml` sets `testpaths = ["tests"]` and `asyncio_mode = "auto"` (no `@pytest.mark.asyncio` needed).
 
-## CI Integration
-
-To run tests in CI (GitHub Actions example):
+## CI snippet (GitHub Actions)
 
 ```yaml
 - name: Run unit tests
   run: |
     docker build -t llm-gateway-test .
     docker run --rm \
-      -e ENCRYPTION_KEY=${{ secrets.TEST_ENCRYPTION_KEY }} \
-      -e AUTH_SECRET=test-secret \
+      -e ENCRYPTION_KEY=${{ secrets.TEST_ENCRYPTION_KEY }} -e AUTH_SECRET=test-secret \
       -e DATABASE_URL="sqlite+aiosqlite:///:memory:" \
-      -e DEFAULT_ADMIN_EMAIL=admin@example.com \
-      -e DEFAULT_ADMIN_PASSWORD=testpassword \
-      llm-gateway-test \
-      python -m pytest tests/ -v --tb=short \
-        --ignore=tests/scripts/ \
-        --ignore=tests/test_provider_integration.py \
-        --ignore=tests/test_phoenix.py
+      -e DEFAULT_ADMIN_EMAIL=admin@example.com -e DEFAULT_ADMIN_PASSWORD=testpassword \
+      llm-gateway-test python -m pytest tests/ -v --tb=short \
+        --ignore=tests/scripts/ --ignore=tests/test_provider_integration.py --ignore=tests/test_phoenix.py
 ```

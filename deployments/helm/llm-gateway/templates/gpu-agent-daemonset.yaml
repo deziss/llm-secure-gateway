@@ -2,11 +2,11 @@
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: {{ include "deziss-llm-gateway.fullname" . }}-gpu-agent
-  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  name: {{ include "llm-gateway.fullname" . }}-gpu-agent
+  namespace: {{ include "llm-gateway.namespace" . }}
   labels:
-    helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
-    {{- include "deziss-llm-gateway.gpuAgentSelectorLabels" . | nindent 4 }}
+    helm.sh/chart: {{ include "llm-gateway.chart" . }}
+    {{- include "llm-gateway.gpuAgentSelectorLabels" . | nindent 4 }}
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
   {{- with .Values.commonAnnotations }}
@@ -16,7 +16,7 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "deziss-llm-gateway.gpuAgentSelectorLabels" . | nindent 6 }}
+      {{- include "llm-gateway.gpuAgentSelectorLabels" . | nindent 6 }}
   {{- with .Values.gpuAgent.updateStrategy }}
   updateStrategy:
     {{- toYaml . | nindent 4 }}
@@ -28,15 +28,15 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
-        {{- include "deziss-llm-gateway.gpuAgentSelectorLabels" . | nindent 8 }}
+        helm.sh/chart: {{ include "llm-gateway.chart" . }}
+        {{- include "llm-gateway.gpuAgentSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
         {{- with .Values.gpuAgent.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "deziss-llm-gateway.serviceAccountName" . }}
+      serviceAccountName: {{ include "llm-gateway.serviceAccountName" . }}
       automountServiceAccountToken: false
       hostNetwork: {{ .Values.gpuAgent.hostNetwork }}
       hostPID: {{ .Values.gpuAgent.hostPID }}
@@ -53,7 +53,7 @@ spec:
       {{- end }}
       containers:
         - name: gpu-agent
-          image: {{ include "deziss-llm-gateway.gpuAgentImage" . | quote }}
+          image: {{ include "llm-gateway.gpuAgentImage" . | quote }}
           imagePullPolicy: {{ .Values.gpuAgent.image.pullPolicy }}
           {{- with .Values.gpuAgent.securityContext }}
           securityContext:
@@ -79,7 +79,7 @@ spec:
             - name: GPU_AGENT_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ default (include "deziss-llm-gateway.secretName" .) .Values.gpuAgent.tokenSecret.name }}
+                  name: {{ default (include "llm-gateway.secretName" .) .Values.gpuAgent.tokenSecret.name }}
                   key: {{ .Values.gpuAgent.tokenSecret.key }}
                   optional: {{ .Values.secret.optional }}
           readinessProbe:

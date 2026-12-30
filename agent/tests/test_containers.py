@@ -87,6 +87,7 @@ def test_endpoint_default_socket_and_docker_host_forms():
 
 
 @pytest.mark.parametrize("raw", ["tcp://10.0.0.5:2375", "tcp://docker.internal:2375",
+                                 "tcp://127.evil.com:2375",
                                  "ssh://user@host", "npipe:////./pipe/docker", "unix://relative"])
 def test_non_loopback_or_unknown_docker_host_is_refused(raw):
     with pytest.raises(DockerError):

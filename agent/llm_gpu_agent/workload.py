@@ -354,7 +354,7 @@ class RuntimeProbe:
     """
 
     RUNTIMES = ("docker", "podman")
-    _INSPECT = "--format", "{{json .}}"
+    _INSPECT = ("inspect", "--format", "{{json .}}")
 
     def __init__(self, runners: Optional[dict] = None, clock: Callable[[], float] = time.monotonic,
                  ttl: float = PROBE_TTL_SECONDS, budget: int = PROBE_BUDGET_CALLS,

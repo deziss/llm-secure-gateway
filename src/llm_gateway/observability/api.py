@@ -2002,11 +2002,3 @@ async def port_access_explain_post(
     from ..services import port_access_service
 
     return {"key_hash": port_access_service.explain_key_hash(body.key)}
-
-
-@router.get("/port-access/explain", deprecated=True)
-async def port_access_explain(key: str, user=Depends(require_manager)) -> dict:
-    """Deprecated: the key lands in access logs. Use POST with ``{"key": ...}``."""
-    from ..services import port_access_service
-
-    return {"key_hash": port_access_service.explain_key_hash(key)}

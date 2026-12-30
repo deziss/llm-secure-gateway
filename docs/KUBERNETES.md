@@ -1,8 +1,8 @@
 # Kubernetes Deployment Guide
 
-This guide covers deploying **LLM Secure Gateway** on Kubernetes using the Helm chart at `deployments/helm/deziss-llm-gateway/` (with companion guidance for external data services, migrations, scaling, SSE ingress, and the optional GPU agent).
+This guide covers deploying **LLM Secure Gateway** on Kubernetes using the Helm chart at `deployments/helm/llm-gateway/` (with companion guidance for external data services, migrations, scaling, SSE ingress, and the optional GPU agent).
 
-> **Note:** Check `deployments/helm/deziss-llm-gateway/values.yaml` in your release tag for exact chart value names before overriding defaults.
+> **Note:** Check `deployments/helm/llm-gateway/values.yaml` in your release tag for exact chart value names before overriding defaults.
 
 ## Quick Start (Install & Upgrade)
 
@@ -23,7 +23,7 @@ kubectl -n llm-gateway create secret generic llm-gateway-secrets \
 Install or upgrade using the local chart path:
 
 ```bash
-helm upgrade --install llm-gateway deployments/helm/deziss-llm-gateway \
+helm upgrade --install llm-gateway deployments/helm/llm-gateway \
   --namespace llm-gateway \
   --create-namespace \
   -f values-prod.yaml

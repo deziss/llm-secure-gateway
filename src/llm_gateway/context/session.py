@@ -163,7 +163,7 @@ def resolve_session_id(
     """Derive a stable, agent- and subagent-isolated conversation/session id.
 
     Priority:
-    1. Explicit headers (``x-llm-gateway-session-id`` / ``x-llm-gateway-run-id`` / ``x-deziss-*``)
+    1. Explicit headers (``x-llm-gateway-session-id`` / ``x-llm-gateway-run-id``)
     2. Body session signals via ``observability.agents.extract_run_context``
     3. Deterministic conversation root hash over system prompt + first user message
        (only when >= 2 messages exist so stateless one-shots don't pollute sessions).
@@ -192,11 +192,9 @@ def resolve_session_id(
     parent_agent = (ctx or {}).get("parent_agent") if isolate_agents else None
     explicit_run_id = None
     if isolate_agents and headers:
-        for hname in ("x-llm-gateway-run-id", "x-deziss-run-id"):
-            val = headers.get(hname)
-            if isinstance(val, str) and val.strip():
-                explicit_run_id = val.strip()
-                break
+        val = headers.get("x-llm-gateway-run-id")
+        if isinstance(val, str) and val.strip():
+            explicit_run_id = val.strip()
     run_id = explicit_run_id
 
     hdr_sid = session_from_headers(headers)

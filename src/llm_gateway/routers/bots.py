@@ -1,5 +1,7 @@
+import html
 import logging
 import os
+import secrets
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from pydantic import BaseModel
@@ -235,9 +237,11 @@ async def telegram_webhook(
         raise HTTPException(status_code=404, detail="Bot not active")
         
     # 2. Security validation
-    if bot.webhook_secret != secret:
+    if not bot.webhook_secret or not secrets.compare_digest(bot.webhook_secret, secret):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
-    if x_telegram_bot_api_secret_token and x_telegram_bot_api_secret_token != bot.webhook_secret:
+    if x_telegram_bot_api_secret_token and not secrets.compare_digest(
+        x_telegram_bot_api_secret_token, bot.webhook_secret
+    ):
         raise HTTPException(status_code=403, detail="Invalid Telegram secret token header")
         
     # 3. Parse incoming Telegram payload
@@ -258,8 +262,8 @@ async def telegram_webhook(
         cmd = text.split()[0].lower()
         if cmd in ("/start", "/help"):
             greeting = (
-                f"🤖 <b>Welcome to {bot.name}!</b>\n\n"
-                f"I am connected to the Secure Gateway backend: <code>{bot.backend_name}</code>.\n"
+                f"🤖 <b>Welcome to {html.escape(str(bot.name))}!</b>\n\n"
+                f"I am connected to the Secure Gateway backend: <code>{html.escape(str(bot.backend_name))}</code>.\n"
                 f"Send any message to chat with me! You can also type /clear to reset our conversation."
             )
             await service.respond_to_telegram(bot, chat_id, greeting)
@@ -368,14 +372,18 @@ async def telegram_webhook(
                 # Check if we should append thinking formatted in HTML or strip it
                 enable_thinking_normalizer = await config_service.get_setting(session, "ENABLE_THINKING_NORMALIZATION", "false")
                 if enable_thinking_normalizer.lower() == "true":
-                    # Append it neatly formatted
-                    telegram_text = f"💭 <i>Thinking...</i>\n<blockquote>{thinking_text}</blockquote>\n\n{assistant_reply}"
+                    # Append it neatly formatted (escape untrusted model text for HTML parse_mode)
+                    telegram_text = (
+                        f"💭 <i>Thinking...</i>\n"
+                        f"<blockquote>{html.escape(thinking_text)}</blockquote>\n\n"
+                        f"{html.escape(assistant_reply)}"
+                    )
                 else:
-                    telegram_text = assistant_reply
+                    telegram_text = html.escape(assistant_reply)
             else:
-                telegram_text = assistant_reply
+                telegram_text = html.escape(assistant_reply)
         else:
-            telegram_text = assistant_reply
+            telegram_text = html.escape(assistant_reply)
             
         # 8. Save assistant reply log and post response to Telegram
         await service.save_message(session, bot.id, chat_id, "assistant", raw_reply)
@@ -404,7 +412,7 @@ async def discord_webhook(
     bot = await service.get_bot(session, bot_id)
     if not bot or not bot.enabled:
         raise HTTPException(status_code=404, detail="Bot not active")
-    if bot.webhook_secret != secret:
+    if not bot.webhook_secret or not secrets.compare_digest(bot.webhook_secret, secret):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
     raw_body = await request.body()
@@ -417,7 +425,10 @@ async def discord_webhook(
         if not DiscordBotService.verify_interaction_signature(public_key, sig, timestamp, raw_body):
             raise HTTPException(status_code=401, detail="Invalid request signature")
 
-    payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
     return await DiscordBotService.process_interaction(bot, payload, session, service)
 
 
@@ -437,7 +448,7 @@ async def slack_webhook(
     bot = await service.get_bot(session, bot_id)
     if not bot or not bot.enabled:
         raise HTTPException(status_code=404, detail="Bot not active")
-    if bot.webhook_secret != secret:
+    if not bot.webhook_secret or not secrets.compare_digest(bot.webhook_secret, secret):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
     payload = await request.json()

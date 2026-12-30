@@ -306,19 +306,37 @@ export class Gateway {
   }
 
   private buildHeaders(hasBody: boolean, options?: RequestOptions): Record<string, string> {
-    const headers: Record<string, string> = {
-      ...this.defaultHeaders,
-      ...this.runHeaders(options?.run),
-      ...contextHeaders(options?.agent, options?.contextProfile),
+    const headers: Record<string, string> = {};
+    const lowerToKey = new Map<string, string>();
+    const setHeader = (key: string, value: string): void => {
+      const lower = key.toLowerCase();
+      const existing = lowerToKey.get(lower);
+      if (existing !== undefined && existing !== key) {
+        delete headers[existing];
+      }
+      lowerToKey.set(lower, key);
+      headers[key] = value;
     };
-    if (this.apiKey && !headers["Authorization"] && !headers["authorization"]) {
-      headers["Authorization"] = `Bearer ${this.apiKey}`;
+
+    for (const [k, v] of Object.entries(this.defaultHeaders)) {
+      setHeader(k, v);
     }
-    if (hasBody && !headers["Content-Type"] && !headers["content-type"]) {
-      headers["Content-Type"] = "application/json";
+    for (const [k, v] of Object.entries(this.runHeaders(options?.run))) {
+      setHeader(k, v);
+    }
+    for (const [k, v] of Object.entries(contextHeaders(options?.agent, options?.contextProfile))) {
+      setHeader(k, v);
+    }
+    if (this.apiKey && !lowerToKey.has("authorization")) {
+      setHeader("Authorization", `Bearer ${this.apiKey}`);
+    }
+    if (hasBody && !lowerToKey.has("content-type")) {
+      setHeader("Content-Type", "application/json");
     }
     if (options?.headers) {
-      Object.assign(headers, options.headers);
+      for (const [k, v] of Object.entries(options.headers)) {
+        setHeader(k, v);
+      }
     }
     return headers;
   }

@@ -627,21 +627,6 @@ class LiveStats:
             for r in rollups:
                 self._rollup_inflight.pop((r["bucket_time"], r["server"], r["model"]), None)
 
-    def drain_minute_rollups(self) -> list[dict]:
-        """DEPRECATED: non-destructive snapshot of pending counters.
-
-        Formerly cleared the in-memory buckets, destroying data whenever the
-        following DB write failed. Use take/confirm/release for flushes and
-        clear_minute_rollups() in tests that need the old reset semantics.
-        """
-        with self._lock:
-            out = []
-            for b in self._minute_buckets.values():
-                pending = self._pending_locked(b)
-                if pending is not None:
-                    out.append(pending)
-            return out
-
     def clear_minute_rollups(self) -> None:
         """Drop every in-memory minute bucket (test isolation helper)."""
         with self._lock:

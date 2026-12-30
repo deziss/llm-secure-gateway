@@ -2,8 +2,7 @@
 
 Official Python SDK for **LLM Secure Gateway** — providing both:
 
-1. **Full sync & async gateway clients** (`Gateway` / `AsyncGateway`, also
-   importable from the `deziss_gateway` compatibility namespace) with
+1. **Full sync & async gateway clients** (`Gateway` / `AsyncGateway`) with
    automatic `agent_run` header injection, SSE streaming, capped exponential
    backoff retries with `Retry-After` support, gateway response metadata
    (`spend_basis`, `optimizer`, `compaction`, `run_id`), and typed exceptions.
@@ -22,11 +21,10 @@ pip install "./sdk/python[openai]"  # optional OpenAI SDK extra
 ## Official SDK (`Gateway` / `AsyncGateway`)
 
 `Gateway` and `AsyncGateway` read `LLM_GATEWAY_BASE_URL` and
-`LLM_GATEWAY_API_KEY` automatically when `base_url` / `api_key` are omitted.
-You can import from either `llm_gateway_sdk` or `deziss_gateway`:
+`LLM_GATEWAY_API_KEY` automatically when `base_url` / `api_key` are omitted:
 
 ```python
-from deziss_gateway import Gateway  # or: from llm_gateway_sdk import Gateway
+from llm_gateway_sdk import Gateway
 
 client = Gateway(
     base_url="http://gateway:6130",
@@ -198,11 +196,4 @@ agent — use it when a sub-agent has its own independent lifecycle.
 
 Orchestrators can propagate a run across processes via environment variables:
 `LLM_GATEWAY_RUN_ID`, `LLM_GATEWAY_SESSION_ID`, `LLM_GATEWAY_BASE_URL`, and
-`LLM_GATEWAY_API_KEY` are picked up automatically (legacy `DEZISS_RUN_ID`,
-`DEZISS_SESSION_ID`, and `DEZISS_BASE_URL` remain supported as fallbacks).
-
-## Compatibility (`deziss_gateway` / `deziss-sdk`)
-
-Both `llm_gateway_sdk` and `deziss_gateway` export the exact same API (`Gateway`,
-`AsyncGateway`, `GatewayRun`, `DezissRun`, `agent_run`, `run_headers`,
-`current_run`, `new_run_id`, `set_default_base_url`, and typed exceptions).
+`LLM_GATEWAY_API_KEY` are picked up automatically.

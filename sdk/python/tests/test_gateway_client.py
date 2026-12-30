@@ -9,12 +9,10 @@ from typing import Any
 import httpx
 import pytest
 
-import deziss_gateway
 import llm_gateway_sdk
 from llm_gateway_sdk import (
     AsyncGateway,
     ChatCompletionChunk,
-    DezissRun,
     Gateway,
     GatewayAuthError,
     GatewayError,
@@ -43,18 +41,7 @@ def _json_response(
     )
 
 
-def test_backward_compat_core_and_deziss_namespace():
-    assert deziss_gateway.Gateway is Gateway
-    assert deziss_gateway.AsyncGateway is AsyncGateway
-    assert deziss_gateway.GatewayRun is GatewayRun
-    assert deziss_gateway.DezissRun is DezissRun
-    assert deziss_gateway.agent_run is agent_run
-    assert deziss_gateway.GatewayError is GatewayError
-    assert deziss_gateway.GatewayAuthError is GatewayAuthError
-    assert deziss_gateway.GatewayRateLimitError is GatewayRateLimitError
-    assert deziss_gateway.GatewayTimeoutError is GatewayTimeoutError
-    assert deziss_gateway.ChatCompletionChunk is ChatCompletionChunk
-    assert deziss_gateway.UsageStats is UsageStats
+def test_sdk_version():
     assert llm_gateway_sdk.__version__ == "0.2.0"
 
     assert current_run() is None
@@ -102,7 +89,6 @@ def test_missing_httpx_raises_clear_importerror(monkeypatch):
 
 def test_env_fallbacks_and_url_normalization(monkeypatch):
     monkeypatch.delenv("LLM_GATEWAY_BASE_URL", raising=False)
-    monkeypatch.delenv("DEZISS_BASE_URL", raising=False)
     with pytest.raises(ValueError, match="LLM_GATEWAY_BASE_URL"):
         Gateway()
 
@@ -548,7 +534,6 @@ def test_context_headers_and_effective_policy_sync():
         "X-Gateway-Agent": "coder",
         "X-Gateway-Context-Profile": "compact-fast",
     }
-    assert deziss_gateway.context_headers is context_headers
 
     seen: list[httpx.Request] = []
 

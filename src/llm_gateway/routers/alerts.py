@@ -77,7 +77,6 @@ class RulesImportBody(BaseModel):
 
 
 RULES_EXPORT_FORMAT = "llm-gateway-alert-rules"
-RULES_EXPORT_LEGACY_FORMATS = ("deziss-alert-rules",)  # exports produced before the rename
 RULES_EXPORT_VERSION = 1
 RULES_IMPORT_MAX = 200
 
@@ -198,7 +197,7 @@ async def import_rules(body: RulesImportBody,
     from ..alerts.rules import (METRIC_REGISTRY, ensure_default_rules, is_default_rule,
                                 make_custom_rule_id, normalize_filters)
 
-    if body.format not in (None, RULES_EXPORT_FORMAT) + RULES_EXPORT_LEGACY_FORMATS:
+    if body.format not in (None, RULES_EXPORT_FORMAT):
         raise HTTPException(status_code=422,
                             detail=f"Unsupported format '{body.format}' (expected '{RULES_EXPORT_FORMAT}')")
     if int(body.format_version or 1) > RULES_EXPORT_VERSION:

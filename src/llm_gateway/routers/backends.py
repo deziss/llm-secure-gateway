@@ -630,12 +630,16 @@ async def pull_backend_model(
     btype = backend.backend_type.value if hasattr(backend.backend_type, 'value') else backend.backend_type
     if btype != "ollama":
         raise HTTPException(status_code=400, detail="Pulling models is only supported for Ollama backends")
+    raw_api_key = None
+    if backend.api_key:
+        raw_api_key = backend.api_key.get_secret_value() if hasattr(backend.api_key, 'get_secret_value') else backend.api_key
+    await session.close()
 
     async def stream_pull():
         async with httpx.AsyncClient(timeout=300.0) as client:
             headers = {}
-            if backend.api_key:
-                 headers["Authorization"] = f"Bearer {backend.api_key.get_secret_value() if hasattr(backend.api_key, 'get_secret_value') else backend.api_key}"
+            if raw_api_key:
+                 headers["Authorization"] = f"Bearer {raw_api_key}"
             try:
                 async with client.stream("POST", f"{url}/api/pull", json={"name": req.name, "stream": True}, headers=headers) as response:
                     if response.status_code >= 400:

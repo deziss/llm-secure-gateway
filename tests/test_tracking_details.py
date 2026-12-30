@@ -59,15 +59,19 @@ def drive(scope):
 ENTRY_KEYS = {
     "ip", "last_seen_seconds_ago", "real_ip", "ip_display", "user_agent",
     "client_tool", "request_count", "last_method", "last_path", "models",
+    "direct",
 }
 
 
 class TestTrackingDetails:
     def setup_method(self):
+        from llm_gateway.services.port_access_service import get_direct_trace_store
+
         tracking_mod._active_ips.clear()
         tracking_mod._traffic_buckets.clear()
         tracking_mod._last_cleanup = 0.0
         tracking_mod._traffic_last_prune = 0.0
+        get_direct_trace_store().clear()
 
     def test_middleware_records_ua_count_method_path(self):
         drive(make_scope(

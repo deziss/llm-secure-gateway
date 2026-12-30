@@ -476,3 +476,21 @@ test("contextHeaders and context.effective send expected headers and query param
   assert.equal(policy.effective["keep_recent_turns"], 16);
   assert.equal(policy.sources["keep_recent_turns"], "agent");
 });
+
+test("buildHeaders deduplicates case-variant authorization and content-type headers", async () => {
+  const { fetch, calls } = makeMockFetch(
+    () => new Response(JSON.stringify({ object: "list", data: [] }), { status: 200 }),
+  );
+  const gw = new Gateway({
+    baseUrl: "http://gateway.local:6130",
+    apiKey: "sk-default",
+    defaultHeaders: { AUTHORIZATION: "Bearer sk-from-default" },
+    fetch,
+  });
+
+  await gw.models.list();
+  await gw.models.list({ headers: { authorization: "Bearer sk-override" } });
+
+  assert.equal(calls[0]?.headers["authorization"], "Bearer sk-from-default");
+  assert.equal(calls[1]?.headers["authorization"], "Bearer sk-override");
+});

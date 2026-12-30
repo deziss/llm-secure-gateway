@@ -131,7 +131,7 @@ def test_merge_traces_dedupes_and_sorts():
 async def test_traces_shared_across_replicas(monkeypatch):
     import json
 
-    from tests.test_push_multireplica import FakeRedis
+    from test_push_multireplica import FakeRedis
     from llm_gateway.observability.traces import RequestTrace, TraceRingBuffer
     from llm_gateway.observability import traces as traces_mod
     from llm_gateway.observability import api as obs_api

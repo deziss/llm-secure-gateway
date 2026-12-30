@@ -2,10 +2,10 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "deziss-llm-gateway.fullname" . }}
-  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  name: {{ include "llm-gateway.fullname" . }}
+  namespace: {{ include "llm-gateway.namespace" . }}
   labels:
-    {{- include "deziss-llm-gateway.labels" . | nindent 4 }}
+    {{- include "llm-gateway.labels" . | nindent 4 }}
 spec:
   {{- if hasKey .Values.pdb "minAvailable" }}
   minAvailable: {{ .Values.pdb.minAvailable }}
@@ -14,23 +14,23 @@ spec:
   {{- end }}
   selector:
     matchLabels:
-      {{- include "deziss-llm-gateway.selectorLabels" . | nindent 6 }}
+      {{- include "llm-gateway.selectorLabels" . | nindent 6 }}
 {{- end }}
 {{- if and .Values.frontend.enabled .Values.frontend.pdb.enabled }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "deziss-llm-gateway.fullname" . }}-frontend
-  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  name: {{ include "llm-gateway.fullname" . }}-frontend
+  namespace: {{ include "llm-gateway.namespace" . }}
   labels:
-    helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
-    {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 4 }}
+    helm.sh/chart: {{ include "llm-gateway.chart" . }}
+    {{- include "llm-gateway.frontendSelectorLabels" . | nindent 4 }}
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
 spec:
   minAvailable: {{ .Values.frontend.pdb.minAvailable }}
   selector:
     matchLabels:
-      {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 6 }}
+      {{- include "llm-gateway.frontendSelectorLabels" . | nindent 6 }}
 {{- end }}

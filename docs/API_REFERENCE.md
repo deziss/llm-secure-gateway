@@ -827,7 +827,7 @@ The live payload (`GET /admin/observability/live`, `/stream`) carries a `deploym
 `engines` (per model server: engine kind, status, Ray Serve `ray_apps`, linked k8s workload),
 `containers` (Docker inference containers reported by GPU agents), `docker_errors`, and `clusters`
 (per cluster: status, warnings, CRDs found, `workloads` with replicas, restarts, problems, pods and
-engine `metrics`). See [OBSERVABILITY.md](OBSERVABILITY.md#inference-engines-docker-and-kubernetes-deployments).
+engine `metrics`). See [OBSERVABILITY.md](OBSERVABILITY.md#inference-engines-docker--kubernetes-deployments).
 
 ---
 
@@ -858,7 +858,7 @@ Execution waterfall for an agent run (manager+ role; requires Pro/Enterprise obs
 ### `POST /v1/agents/steps`
 Ingest a client-side or SDK-reported non-LLM/agent span (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`) into Agent Intelligence. Requires API key authentication (`401` when unauthenticated; `422` when both `name` and `tool` are omitted).
 
-Headers `x-llm-gateway-run-id`, `x-llm-gateway-agent`, `x-llm-gateway-parent-agent`, and `x-llm-gateway-session-id` (or legacy `x-deziss-*` equivalents) take precedence over matching body fields. When `run_id` is omitted, it is derived deterministically from `(owner_id, agent, session_id)` if `session_id` and `agent` are set, or generated as `step-<hex>`.
+Headers `x-llm-gateway-run-id`, `x-llm-gateway-agent`, `x-llm-gateway-parent-agent`, and `x-llm-gateway-session-id` take precedence over matching body fields. When `run_id` is omitted, it is derived deterministically from `(owner_id, agent, session_id)` if `session_id` and `agent` are set, or generated as `step-<hex>`.
 
 **Request** (`202 Accepted`)
 ```json
@@ -977,7 +977,7 @@ Pipeline diagnostics explaining why port-access socket observations were recorde
 `redis_replication` is `"configured"` when Redis mirroring is active, otherwise `"local-only"`.
 
 ### `POST /admin/observability/port-access/explain`
-Map a raw API key (`{"key": "sk-gateway-..."}`) to its SHA-256 `key_hash` for correlating token entries in port-access reports (manager+ role). Keeps keys out of URLs and access logs (`GET /admin/observability/port-access/explain?key=...` is kept for compatibility and marked deprecated).
+Map a raw API key (`{"key": "sk-gateway-..."}`) to its SHA-256 `key_hash` for correlating token entries in port-access reports (manager+ role). Only `POST` is supported to keep keys out of URLs and access logs (`GET` returns `405`).
 
 ---
 
@@ -1234,7 +1234,7 @@ base-14 Helvetica, wrapped narrative text, fixed-column tables and automatic pag
 
 The gateway is an OAuth 2.1 authorization and resource server for MCP clients. All of these
 answer `404` unless `MCP_PUBLIC_URL` is an https origin (or http on loopback). Details and
-client setup: [MCP.md](MCP.md#oauth-for-mcp-clients).
+client setup: [MCP.md](MCP.md#oauth-21-for-mcp-clients).
 
 | Method and path | Auth | Purpose |
 |---|---|---|
@@ -1391,7 +1391,7 @@ API key and Bearer token authenticated requests are exempt from CSRF validation.
 
 - `PATCH /admin/keys/{prefix}`: changing `monthly_budget_usd`, `rate_limit_rpm`, `rate_limit_tpm` or `max_concurrency` requires an admin or manager; a key's owner gets `403`. Resending unchanged values is allowed.
 - `PATCH /admin/projects/{id}` (alias `/admin/owners/{id}`): the same rule applies to `max_keys`, `monthly_budget_usd`, `block_endpoints` and `is_active`.
-- `POST /admin/observability/port-access/explain` with `{"key": "<api key>"}` returns `{"key_hash": ...}` (manager+). The `GET ...?key=` form still works but is deprecated, because the key ends up in URLs and access logs.
+- `POST /admin/observability/port-access/explain` with `{"key": "<api key>"}` returns `{"key_hash": ...}` (manager+). Only `POST` is supported; the deprecated `GET ...?key=` form has been removed because it put the key in URLs and access logs.
 
 ## Notes added in 2.2.2
 

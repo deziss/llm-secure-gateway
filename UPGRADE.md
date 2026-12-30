@@ -13,7 +13,7 @@ No database migration required (`alembic_version` remains at `037_context_2_hier
 Additive database migration **`037_context_2_hierarchy`** adds `user.context_config` and creates `agent_context_profile` (idempotent — skipped if already created via `create_all`). Run `alembic upgrade head` (or let the `migrate` service / Helm `pre-upgrade` Job run), then rebuild/restart `gateway` and `frontend`.
 
 - **Context 2.0 Inheritance**: Resolution order is `global → project → api_key → user → agent`. `mode="off"` at any non-global layer now **inherits** from lower layers; only global `mode="off"` disables context management. Explicit `false` on boolean fields remains a valid override.
-- **Kubernetes Deployment**: Deploy via `deployments/helm/deziss-llm-gateway/` (see [docs/KUBERNETES.md](docs/KUBERNETES.md)). Separated probes are exposed at `/health/startup`, `/health/live`, and `/health/ready`.
+- **Kubernetes Deployment**: Deploy via `deployments/helm/llm-gateway/` (see [docs/KUBERNETES.md](docs/KUBERNETES.md)). Separated probes are exposed at `/health/startup`, `/health/live`, and `/health/ready`.
 - **Trace Diagnostics**: New `GET /admin/observability/port-access/diagnostics` and `GET /admin/observability/agents/health` endpoints power the **Direct trace diagnostics** and **Trace pipeline** UI panels.
 - **Canonical Observability Paths**: All documentation is now normalized to `/admin/observability/...`.
 
@@ -55,7 +55,7 @@ No database migration required. Pull/rebuild `gateway` and `frontend` and restar
 - **Fleet Control Center (`observability/fleet_control.py`, `GET /api/v1/observability/fleet-control`)**: Enabled in **Observe › Infrastructure › Control center** (available in Community live mode) combining GPU/VRAM process attribution, KV/queue telemetry, K8s workloads, quarantines, circuit breakers, and concurrent agent capacity heuristics (`estimated_max_concurrent_agents`).
 - **Cost & Capacity `"auto"` Model Optimizer (`routing/model_optimizer.py`, `/admin/optimizer/*`)**: `model="auto"` / `"smart-route"` / `"auto-router"` now routes via multi-objective optimization (`balanced` preset by default, persisted in `SystemSetting` key `OPTIMIZER_POLICY_JSON`, editable on **Aliases**) with automatic fallback to complexity tier routing if no candidate qualifies.
 - **End-to-End Agent Execution Waterfall (`GET /api/v1/observability/agent-runs/{run_id}/timeline`, `POST /v1/agents/steps`)**: Correlates gateway LLM calls, MCP calls, SDK-reported spans (`tool`, `db`, `mcp`, `compact`, `handoff`, `cache`, `llm`), and child subagent runs under **Observe › Traces**.
-- **Official Python & TypeScript SDKs ([docs/SDK.md](docs/SDK.md))**: Added `llm-gateway-sdk` (`0.2.0`, `llm_gateway_sdk` / `deziss_gateway`) in `sdk/python/` and `@deziss/gateway` (`0.1.0`) in `sdk/typescript/`.
+- **Official Python & TypeScript SDKs ([docs/SDK.md](docs/SDK.md))**: Added `llm-gateway-sdk` (`0.2.0`, `llm_gateway_sdk`) in `sdk/python/` and `@deziss/gateway` (`0.1.0`) in `sdk/typescript/`.
 
 ## Upgrading to `3.0.0`: Rust Default Stack, PostgreSQL 19 & Verified Benchmarks
 
@@ -297,7 +297,7 @@ Gateway, frontend and `llm-gpu-agent` are all `2.2.0`. Scaling options are descr
    - Several replicas or pods may run `migrate` at the same time; alembic takes an advisory lock.
 2. **Upgrade the GPU agents on every host** to `llm-gpu-agent` 2.2.0. Agents older than 2.2.0 start their sequence number at `0` on every restart. The gateway acknowledges any batch whose `seq` is at or below the last one it accepted and drops it, so a restarted old agent sends data that is silently ignored until its counter passes the old value. The 2.2.0 agent seeds `seq` from wall-clock milliseconds. Agents that never restart keep working, but restart them after upgrading.
    - The default spool directory is now `llm-gpu-agent-spool-<uid>` under the temp dir (mode `0700`). A pre-existing spool in the old shared path is not read; batches in it stay there.
-3. **Roll the gateway** if you run several replicas (section *Rolling deploy* in [docs/SCALING.md](docs/SCALING.md#7-startup-migrations-and-rolling-deploys)): migrate, then `gateway-1`, then `gateway-2`, each with `--wait`.
+3. **Roll the gateway** if you run several replicas (section *Rolling deploy* in [docs/SCALING.md](docs/SCALING.md#7-migrations-rolling-deploys--licensing)): migrate, then `gateway-1`, then `gateway-2`, each with `--wait`.
 4. **Add Redis** if you run more than one replica: `REDIS_URL=redis://redis:6379/0` and `--profile redis`. Without it each replica enforces rate limits and spend holds on its own, and a revoked key can keep working on other replicas for up to its cache TTL. The gateway logs a warning at startup in that case.
 5. **Optional: read replica, PgBouncer, HA primary.** See [docs/SCALING.md](docs/SCALING.md#5-read-replica). On an existing database volume the `replicator` role and `pg_hba.conf` line must be created by hand (section 5.4 of that guide). No migration is needed for any of them.
 6. **Licensing with replicas:** set `LICENCIA_HARDWARE_ID` explicitly (see [docs/LICENSING.md](docs/LICENSING.md)). Replicas share one seat.
@@ -310,7 +310,7 @@ Gateway, frontend and `llm-gpu-agent` are all `2.2.0`. Scaling options are descr
 
   Resending the current value is still accepted, so an edit form that sends every field keeps working. Admins and managers are unaffected.
 - **Unauthenticated writes on SPA paths are rejected.** Only `GET` and `HEAD` skip auth on SPA page paths (for example `/reports`). Other methods now go through authentication as the API does.
-- **Port-access explain takes a POST body.** Call `POST /admin/observability/port-access/explain` with `{"key": "..."}`. The `GET` form still works but is deprecated, and it puts the key in the URL and in access logs.
+- **Port-access explain takes a POST body.** Call `POST /admin/observability/port-access/explain` with `{"key": "..."}`. Only `POST` is supported; the deprecated `GET` form has been removed because it put the key in the URL and in access logs.
 - **Pricing updates keep omitted fields.** `POST /admin/pricing` no longer clears `description` or `cached_input_cost_per_1m` when they are left out. Send an explicit `null` to clear them.
 - **`OBS_RETENTION_*=0` means keep forever.** Before 2.2.0 a `0` crashed the retention loop. Misordered windows are now logged as an error, not fatal. Check your values if you rely on pruning (see the table below).
 - **Live stream event ids changed.** SSE `id:` values are now `<epoch>.<rev>` (for example `4f2a9c1b7d3e.812`), not a plain number. Clients that parse `Last-Event-ID` as an integer must treat it as an opaque string; a value minted by another process (restart, another replica) gets a full snapshot. The bundled UI handles this.

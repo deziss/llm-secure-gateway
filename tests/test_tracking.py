@@ -10,8 +10,11 @@ from llm_gateway.tracking import _IpRecord
 
 class TestIPTracking:
     def setup_method(self):
+        from llm_gateway.services.port_access_service import get_direct_trace_store
+
         tracking_mod._active_ips.clear()
         tracking_mod._last_cleanup = 0.0
+        get_direct_trace_store().clear()
 
     def test_active_ips_initially_empty(self):
         from llm_gateway.tracking import get_active_ips

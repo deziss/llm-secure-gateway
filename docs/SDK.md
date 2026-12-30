@@ -34,17 +34,17 @@ client = Anthropic(
 
 ---
 
-## Option B — Official Python SDK (`llm-gateway-sdk` `0.2.0` / `deziss_gateway`)
+## Option B — Official Python SDK (`llm-gateway-sdk` `0.2.0`)
 
 Source: [`sdk/python/`](../sdk/python/README.md) (`pyproject.toml`: `name = "llm-gateway-sdk"`,
-`version = "0.2.0"`, exposing both `llm_gateway_sdk` and `deziss_gateway` namespaces)
+`version = "0.2.0"`, exposing the `llm_gateway_sdk` namespace)
 
 ```bash
 pip install -e "./sdk/python[http]"
 ```
 
 ```python
-from llm_gateway_sdk import Gateway  # or: from deziss_gateway import Gateway
+from llm_gateway_sdk import Gateway
 
 client = Gateway(
     base_url="https://gateway.example.com",

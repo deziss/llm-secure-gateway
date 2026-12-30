@@ -159,6 +159,11 @@ class LoginRateLimitMiddleware:
         client = scope.get("client")
         ip = client[0] if client else "unknown"
         is_oauth = path == "/oauth/token"
+        if len(self._attempts) > 10_000:  # bound memory: drop idle IPs
+            cutoff = time.time() - self.WINDOW_SECONDS
+            self._attempts = defaultdict(
+                list, {k: v for k, v in self._attempts.items() if v and v[-1] > cutoff}
+            )
         if is_oauth and len(self._oauth_failures) > 10_000:  # bound memory: drop idle IPs
             cutoff = time.time() - self.WINDOW_SECONDS
             self._oauth_failures = defaultdict(
@@ -419,7 +424,9 @@ class AuthMiddleware:
                     "SPIFFE_TRUSTED_HEADER is enabled but SPIFFE_SIDECAR_TOKEN is "
                     "unset; refusing SPIFFE authentication (fail closed)."
                 )
-            elif request.headers.get("X-Spiffe-Token") == config.SPIFFE_SIDECAR_TOKEN:
+            elif secrets.compare_digest(
+                request.headers.get("X-Spiffe-Token") or "", config.SPIFFE_SIDECAR_TOKEN
+            ):
                 request.state.user = {"type": "workload", "spiffe_id": spiffe_id}
                 request.state.auth_method = "spiffe"
                 await self.app(scope, receive, send)
@@ -482,7 +489,7 @@ class CSRFMiddleware:
         cookie_token = request.cookies.get("csrf_token")
         header_token = request.headers.get("x-csrf-token")
 
-        if not cookie_token or cookie_token != header_token:
+        if not cookie_token or not header_token or not secrets.compare_digest(cookie_token, header_token):
             response = Response(content="CSRF token missing or invalid", status_code=403)
             await response(scope, receive, send)
             return

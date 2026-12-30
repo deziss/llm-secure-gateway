@@ -2,7 +2,7 @@
 
 This document provides `curl` examples for all standard Ollama endpoints, routed through the **LLM Secure Gateway** running on `http://localhost:6130`.
 
-> **Dynamic Routing Note:** The gateway automatically injects credentials and routes requests based on the `model` parameter. For endpoints without a `model` payload (like `api/tags`), use the Direct or Provider routing path: `http://localhost:6130/direct/<backend-name>/api/tags` or `http://localhost:6130/provider/ollama/api/tags`. See the **[User Guide](../USER_GUIDE.md#v2-routing-strategies)** for a detailed explanation of routing.
+> **Dynamic Routing Note:** The gateway automatically injects credentials and routes requests based on the `model` parameter. For endpoints without a `model` payload (like `api/tags`), use the Direct or Provider routing path: `http://localhost:6130/direct/<backend-name>/api/tags` or `http://localhost:6130/provider/ollama/api/tags`. See the **[User Guide](../USER_GUIDE.md#4-proxying-llm-requests)** for a detailed explanation of routing.
 
 > **Danger-Block Note:** The gateway blocks `/api/pull`, `/api/delete`, `/api/push`, and `/api/create` by default for all owners with `block_endpoints=true` (the default). Admin UI users bypass this block. To allow these endpoints for an owner, set `block_endpoints=false` via the Admin API.
 

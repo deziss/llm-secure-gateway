@@ -206,6 +206,15 @@ def test_inspect_refuses_unsafe_container_ids():
         assert probe.inspect(bad) is None
 
 
+def test_inspect_invokes_inspect_subcommand():
+    calls = []
+    probe = probe_for([GATEWAY_DOC], calls=calls)
+    res = probe.inspect(DOCKER_ID[:12])
+    assert res is not None
+    assert res["name"] == "llm-gateway"
+    assert calls[0] == ["inspect", "--format", "{{json .}}", DOCKER_ID[:12]]
+
+
 def test_logs_are_off_unless_explicitly_enabled(monkeypatch):
     calls = []
     probe = probe_for([GATEWAY_DOC], calls=calls)

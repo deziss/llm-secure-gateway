@@ -88,16 +88,16 @@ class SlackBotService:
                     config_service = get_config_service()
                     backend = await config_service.get_backend(session, bot.backend_name)
                     if backend:
-                        token = service.get_decrypted_token(bot)
+                        headers = {"Content-Type": "application/json"}
+                        if backend.api_key:
+                            raw_key = backend.api_key.get_secret_value() if hasattr(backend.api_key, "get_secret_value") else backend.api_key
+                            headers["Authorization"] = f"Bearer {raw_key}"
                         model = bot.model_name or (backend.models[0] if backend.models else "default")
                         
                         async with httpx.AsyncClient(timeout=30.0) as client:
                             resp = await client.post(
                                 f"{backend.base_url.rstrip('/')}/v1/chat/completions",
-                                headers={
-                                    "Authorization": f"Bearer {token}",
-                                    "Content-Type": "application/json",
-                                },
+                                headers=headers,
                                 json={"model": model, "messages": messages},
                             )
                             if resp.status_code == 200:
@@ -109,7 +109,7 @@ class SlackBotService:
                                 )
                 except Exception as exc:
                     logger.error("Error generating Slack bot response: %s", exc)
-                    reply_text = f"Error: {exc}"
+                    reply_text = "Sorry, I encountered an error while processing your request."
 
                 await service.save_message(session, bot.id, channel_id, "assistant", reply_text)
                 await session.commit()

@@ -1,10 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "deziss-llm-gateway.fullname" . }}
-  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  name: {{ include "llm-gateway.fullname" . }}
+  namespace: {{ include "llm-gateway.namespace" . }}
   labels:
-    {{- include "deziss-llm-gateway.labels" . | nindent 4 }}
+    {{- include "llm-gateway.labels" . | nindent 4 }}
   {{- with .Values.commonAnnotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -20,7 +20,7 @@ spec:
   {{- end }}
   selector:
     matchLabels:
-      {{- include "deziss-llm-gateway.selectorLabels" . | nindent 6 }}
+      {{- include "llm-gateway.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
@@ -32,12 +32,12 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       labels:
-        {{- include "deziss-llm-gateway.labels" . | nindent 8 }}
+        {{- include "llm-gateway.labels" . | nindent 8 }}
         {{- with .Values.gateway.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "deziss-llm-gateway.serviceAccountName" . }}
+      serviceAccountName: {{ include "llm-gateway.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -56,12 +56,12 @@ spec:
           whenUnsatisfiable: {{ .whenUnsatisfiable }}
           labelSelector:
             matchLabels:
-              {{- include "deziss-llm-gateway.selectorLabels" $ | nindent 14 }}
+              {{- include "llm-gateway.selectorLabels" $ | nindent 14 }}
         {{- end }}
       {{- end }}
       containers:
         - name: gateway
-          image: {{ include "deziss-llm-gateway.gatewayImage" . | quote }}
+          image: {{ include "llm-gateway.gatewayImage" . | quote }}
           imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
           {{- with .Values.gateway.securityContext }}
           securityContext:
@@ -73,9 +73,9 @@ spec:
               protocol: TCP
           envFrom:
             - configMapRef:
-                name: {{ include "deziss-llm-gateway.configMapName" . }}
+                name: {{ include "llm-gateway.configMapName" . }}
             - secretRef:
-                name: {{ include "deziss-llm-gateway.secretName" . }}
+                name: {{ include "llm-gateway.secretName" . }}
                 optional: {{ .Values.secret.optional }}
             {{- with .Values.gateway.extraEnvFrom }}
             {{- toYaml . | nindent 12 }}

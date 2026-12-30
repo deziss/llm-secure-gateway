@@ -27,6 +27,7 @@ class name, ...). The poller cannot die here.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -96,6 +97,15 @@ class Endpoint:
     port: int = 0
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def resolve_endpoint(env: Mapping[str, str]) -> Endpoint:
     """Where the Docker daemon is: DOCKER_HOST (unix://, a bare path, or loopback tcp://), else the socket."""
     raw = (env.get(DOCKER_HOST_ENV) or "").strip()
@@ -115,7 +125,7 @@ def resolve_endpoint(env: Mapping[str, str]) -> Endpoint:
             port = parts.port or 2375
         except ValueError:
             raise DockerError("unsupported_docker_host") from None
-        if host not in ("localhost", "127.0.0.1", "::1") and not host.startswith("127."):
+        if not _is_loopback_host(host):
             raise DockerError("docker_host_not_loopback")  # the agent never dials a non-local address
         return Endpoint("tcp", host=host, port=port)
     raise DockerError("unsupported_docker_host")

@@ -2,11 +2,11 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "deziss-llm-gateway.fullname" . }}-frontend
-  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  name: {{ include "llm-gateway.fullname" . }}-frontend
+  namespace: {{ include "llm-gateway.namespace" . }}
   labels:
-    helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
-    {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 4 }}
+    helm.sh/chart: {{ include "llm-gateway.chart" . }}
+    {{- include "llm-gateway.frontendSelectorLabels" . | nindent 4 }}
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
   {{- with .Values.commonAnnotations }}
@@ -23,7 +23,7 @@ spec:
       maxSurge: 1
   selector:
     matchLabels:
-      {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 6 }}
+      {{- include "llm-gateway.frontendSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       {{- with .Values.frontend.podAnnotations }}
@@ -31,15 +31,15 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
-        {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 8 }}
+        helm.sh/chart: {{ include "llm-gateway.chart" . }}
+        {{- include "llm-gateway.frontendSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
         {{- with .Values.frontend.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "deziss-llm-gateway.serviceAccountName" . }}
+      serviceAccountName: {{ include "llm-gateway.serviceAccountName" . }}
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -57,12 +57,12 @@ spec:
           whenUnsatisfiable: {{ .whenUnsatisfiable }}
           labelSelector:
             matchLabels:
-              {{- include "deziss-llm-gateway.frontendSelectorLabels" $ | nindent 14 }}
+              {{- include "llm-gateway.frontendSelectorLabels" $ | nindent 14 }}
         {{- end }}
       {{- end }}
       containers:
         - name: frontend
-          image: {{ include "deziss-llm-gateway.frontendImage" . | quote }}
+          image: {{ include "llm-gateway.frontendImage" . | quote }}
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
           {{- with .Values.frontend.securityContext }}
           securityContext:
@@ -74,7 +74,7 @@ spec:
               protocol: TCP
           env:
             - name: GATEWAY_UPSTREAM
-              value: {{ printf "%s:%v" (include "deziss-llm-gateway.fullname" .) .Values.service.port | quote }}
+              value: {{ printf "%s:%v" (include "llm-gateway.fullname" .) .Values.service.port | quote }}
             - name: CLIENT_MAX_BODY_SIZE
               value: {{ .Values.frontend.clientMaxBodySize | quote }}
           readinessProbe:
@@ -113,11 +113,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "deziss-llm-gateway.fullname" . }}-frontend
-  namespace: {{ include "deziss-llm-gateway.namespace" . }}
+  name: {{ include "llm-gateway.fullname" . }}-frontend
+  namespace: {{ include "llm-gateway.namespace" . }}
   labels:
-    helm.sh/chart: {{ include "deziss-llm-gateway.chart" . }}
-    {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 4 }}
+    helm.sh/chart: {{ include "llm-gateway.chart" . }}
+    {{- include "llm-gateway.frontendSelectorLabels" . | nindent 4 }}
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
   {{- if or .Values.commonAnnotations .Values.frontend.service.annotations }}
@@ -137,5 +137,5 @@ spec:
       targetPort: http
       protocol: TCP
   selector:
-    {{- include "deziss-llm-gateway.frontendSelectorLabels" . | nindent 4 }}
+    {{- include "llm-gateway.frontendSelectorLabels" . | nindent 4 }}
 {{- end }}

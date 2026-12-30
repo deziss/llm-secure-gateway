@@ -1,3 +1,29 @@
+## [3.6.3] - 2026-12-30
+
+Release Notes: **`v3.6.3`** is a security, reliability, and documentation-cleanup release. It fixes **16 HIGH/MEDIUM security and correctness issues** across the Python gateway, GPU agent, Rust proxy, and Python/TypeScript SDKs; removes deprecated functions, insecure endpoints, and legacy `deziss` code aliases/headers/env fallbacks; renames the Helm chart to `deployments/helm/llm-gateway/`; compacts 20 documentation files (−3,582 net lines) while fixing 24 stale references and 8 broken anchors; and fixes the 6 pre-existing test isolation failures blocking Dependabot PRs #51–#56 (`3,013 passed, 1 skipped, 0 failed`). No database migration is required.
+
+### 🔒 Security
+
+- **Remote image inliner SSRF & DoS hardening (`src/llm_gateway/services/image_inliner.py`):** Reused `mcp.ssrf.check_ip`, `resolve_and_vet`, and `read_capped`; pinned resolved IPs (`_ImagePinnedTransport`), rejected userinfo/fragments/`localhost`/`metadata.google.internal`, disabled redirects (`follow_redirects=False`), capped downloads at 10 MiB (`MAX_IMAGE_BYTES`), and enforced `image/*` content type.
+- **Bot token leak & fail-open Discord signature fix (`services/discord_bot.py`, `services/slack_bot.py`):** Switched outbound backend `Authorization` header from the bot token to `backend.api_key`, sanitized user-facing error messages, and added fail-closed `cryptography` Ed25519 verification fallback when `pynacl` is unavailable.
+- **Self-service guard-rail enforcement (`routers/owners.py`):** Applied non-admin/non-manager restrictions on `POST /admin/keys` and `POST /admin/owners` matching `PATCH`.
+- **Constant-time secret checks, XSS escaping & DoS bounds (`routers/bots.py`, `services/email_service.py`, `middleware.py`):** Switched webhook, CSRF, and `X-Spiffe-Token` comparisons to `secrets.compare_digest`; escaped dynamic Telegram HTML; returned HTTP 400 on invalid JSON in `discord_webhook`; enabled Jinja2 `select_autoescape(["html", "htm", "xml"])`; and added idle-IP pruning on `LoginRateLimitMiddleware._attempts`.
+- **Rust proxy auth header stripping, scope enforcement & chunked buffering (`rust/llm_gateway_proxy/src/{proxy,auth}.rs`):** Added `strip_auth: bool` to strip caller `authorization`, `x-api-key`, and `cookie` headers on direct upstream forwarding (preserving them on Python fallback); removed `chat` wildcard scope bypass onto `/v1/embeddings` and unknown routes while aligning `llm:chat`/`llm:embed`/`llm:read`/`read_only`; and required `Some(len) <= MAX_JSON_USAGE_INSPECT_BYTES` for JSON usage buffering.
+- **GPU agent loopback bypass fix (`agent/llm_gpu_agent/{containers,engines}.py`):** Replaced `host.startswith("127.")` with `localhost` / `ipaddress.ip_address(host).is_loopback` (blocking `127.evil.com`).
+
+### 🐛 Fixed
+
+- **GPU agent `inspect` subcommand & Prometheus mapping (`agent/llm_gpu_agent/workload.py`, `inference/collector.py`):** Added missing `"inspect"` subcommand to `RuntimeProbe._INSPECT`; removed cumulative counter `nv_inference_request_success` from `running_requests` and byte count `nv_gpu_memory_used_bytes` from `kv_util`.
+- **DB session leak & unbounded `AgentStep` query (`routers/backends.py`, `observability/agents.py`):** Closed DB session before streaming 300s Ollama pulls; replaced full `(run_id, seq)` scan in `flush_agent_records` with SQL `GROUP BY` + `func.max(AgentStep.seq)`.
+- **TypeScript SDK fixes (`sdk/typescript/src/{node,client}.ts`):** Dropped unused `legacy` param from `envFallback` and added case-insensitive header deduplication in `buildHeaders()`.
+- **CI test isolation & Dependabot PR blockers (`tests/test_tracking.py`, `tests/test_tracking_details.py`, `tests/test_obs_live_mode.py`, `tests/test_follower_local_scrape.py`):** Cleared `direct_port_trace_store` in `setup_method()`, added `"direct"` to `ENTRY_KEYS`, classified `GET /agents/health` and `GET /port-access/diagnostics` as `LIVE`, and fixed `from test_push_multireplica import FakeRedis`.
+
+### 🧹 Removed & Changed
+
+- Removed `LiveStats.drain_minute_rollups()` (`observability/store.py`), deprecated `GET /admin/observability/port-access/explain` (`observability/api.py`, `POST` remains), `DezissRun` alias and `sdk/python/deziss_gateway/` compatibility namespace, `DEZISS_*` SDK env fallbacks, `x-deziss-*` header aliases (`context/session.py`, `observability/agents.py`), and `RULES_EXPORT_LEGACY_FORMATS = ("deziss-alert-rules",)` (`routers/alerts.py`).
+- Renamed Helm chart `deployments/helm/deziss-llm-gateway/` → `deployments/helm/llm-gateway/` and updated all 21 chart/template files.
+- Compacted `README.md` (single dashboard screenshot, minimal Service Access Points without Phoenix/playground, removed Architecture/Playgrounds/Licencia sections) and 19 other documentation files (−3,582 net lines); fixed 24 stale references and 8 broken heading anchors across 11 docs.
+
 ## [3.6.0] - 2026-12-29
 
 Release Notes: **`v3.6.0`** introduces three major architectural modules: the **Universal Inference Intelligence Agent** (`src/llm_gateway/inference_agent/` + zero-dependency standalone collector inside `agent/llm_gpu_agent/inference/` with `/v1/inference`, `/api/v1/inference/kv-cache/*`, and `POST /snapshot` disabled by default), the **Context Integrity Engine** (`src/llm_gateway/context_intelligence/` with typed segments, immutable versioned `FactRegistry`, 5 deterministic validators catching entity/value swaps, CAS atomic compaction, and full benchmark suite `NUM`/`TAB`/`RAG`/`AGT`/`CMP`), and **Agent-to-Agent Data Transfer Lineage** (`observability/transfers.py` with separated latencies and SHA-256 payload verification). No database migration is required.

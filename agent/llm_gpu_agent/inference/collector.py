@@ -334,7 +334,6 @@ def _parse_generic_prom(engine: str, samples: list[tuple[str, dict[str, str], fl
         (
             "tgi_kv_cache_usage",
             "llamacpp:kv_cache_usage_ratio",
-            "nv_gpu_memory_used_bytes",
         ),
     )
     waiting = _first_val(
@@ -343,7 +342,7 @@ def _parse_generic_prom(engine: str, samples: list[tuple[str, dict[str, str], fl
     )
     running = _first_val(
         samples,
-        ("tgi_batch_current_size", "llamacpp:requests_processing", "nv_inference_request_success"),
+        ("tgi_batch_current_size", "llamacpp:requests_processing"),
     )
     if kv_util is not None and 0.0 <= kv_util <= 1.0:
         snap["cache"]["utilization"] = round(kv_util, 6)

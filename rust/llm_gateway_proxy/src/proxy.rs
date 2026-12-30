@@ -222,7 +222,7 @@ pub async fn inference_handler(State(state): State<AppState>, req: Request) -> R
     for base in &candidate_bases {
         let target_url = format!("{base}{path_and_query}");
         let mut out_req = state.http_client.request(method.clone(), &target_url);
-        out_req = apply_request_headers(out_req, &headers);
+        out_req = apply_request_headers(out_req, &headers, true);
         if !body_bytes.is_empty() {
             out_req = out_req.body(body_bytes.clone());
         }
@@ -316,8 +316,8 @@ pub async fn inference_handler(State(state): State<AppState>, req: Request) -> R
     }
 
     let is_json = content_type_val.contains("application/json");
-    let resp_len = content_length(&resp_headers).unwrap_or(0);
-    if is_json && resp_len <= MAX_JSON_USAGE_INSPECT_BYTES {
+    let resp_len = content_length(&resp_headers);
+    if is_json && matches!(resp_len, Some(len) if len <= MAX_JSON_USAGE_INSPECT_BYTES) {
         match upstream_resp.bytes().await {
             Ok(bytes) => {
                 let usage = extract_usage_from_json_bytes(&bytes).unwrap_or_default();
@@ -387,7 +387,7 @@ async fn forward_to_python_streaming(
     let target_url = format!("{}{path_and_query}", state.config.python_upstream_url);
 
     let mut out_req = state.http_client.request(method, &target_url);
-    out_req = apply_request_headers(out_req, headers);
+    out_req = apply_request_headers(out_req, headers, false);
     out_req = out_req.body(reqwest::Body::wrap_stream(body.into_data_stream()));
 
     send_python_proxy_response(out_req, &target_url).await
@@ -404,7 +404,7 @@ async fn forward_to_python_bytes(
     let target_url = format!("{}{path_and_query}", state.config.python_upstream_url);
 
     let mut out_req = state.http_client.request(method, &target_url);
-    out_req = apply_request_headers(out_req, headers);
+    out_req = apply_request_headers(out_req, headers, false);
     if !body.is_empty() {
         out_req = out_req.body(body);
     }
@@ -437,6 +437,7 @@ async fn send_python_proxy_response(out_req: reqwest::RequestBuilder, target_url
 fn apply_request_headers(
     mut builder: reqwest::RequestBuilder,
     headers: &HeaderMap,
+    strip_auth: bool,
 ) -> reqwest::RequestBuilder {
     let connection_tokens = connection_header_tokens(headers);
     for (name, value) in headers {
@@ -444,6 +445,7 @@ fn apply_request_headers(
         if is_hop_by_hop(lower)
             || lower == "host"
             || lower == "content-length"
+            || (strip_auth && matches!(lower, "authorization" | "x-api-key" | "cookie"))
             || connection_tokens.iter().any(|t| t == lower)
         {
             continue;

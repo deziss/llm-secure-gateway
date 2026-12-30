@@ -17,7 +17,7 @@ config:
 
 secret:
   create: false
-  existingSecret: "deziss-llm-gateway-secrets"
+  existingSecret: "llm-gateway-secrets"
   optional: false
 
 gateway:
@@ -104,7 +104,7 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   bearerTokenSecret:
-    name: "deziss-llm-gateway-secrets"
+    name: "llm-gateway-secrets"
     key: "OBS_METRICS_TOKEN"
 
 gpuAgent:

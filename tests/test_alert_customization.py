@@ -116,19 +116,15 @@ async def test_import_roundtrip_updates_existing(client):
     assert first["threshold"] == 42.0
 
 
-async def test_import_accepts_legacy_export_format(client):
-    """Documents exported before the llm-gateway rename must still import."""
+async def test_import_rejects_legacy_export_format(client):
     exp = await client.get("/admin/alerts/rules/export")
     doc = exp.json()
-    doc["rules"][0]["threshold"] = 43.0
     r = await client.post("/admin/alerts/rules/import",
-                          json={"format": "deziss-alert-rules",
+                          json={"format": "legacy-unknown-format",
                                 "format_version": doc["format_version"],
                                 "rules": doc["rules"]},
                           headers={"x-csrf-token": "test-csrf-token"})
-    assert r.status_code == 200
-    out = r.json()
-    assert out["updated"] and not out["errors"]
+    assert r.status_code == 422
 
 
 async def test_import_creates_custom_and_reports_errors(client):

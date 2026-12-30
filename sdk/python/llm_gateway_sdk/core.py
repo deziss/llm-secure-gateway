@@ -3,9 +3,6 @@
 The gateway derives everything from four headers; this module just makes them
 easy to carry correctly through nested agent code. No network calls, no deps.
 
-Renamed from the old ``deziss`` package. ``DezissRun`` (below) is kept as a
-deprecated alias, and the legacy ``DEZISS_RUN_ID`` / ``DEZISS_SESSION_ID``
-environment variables are still honoured as fallbacks.
 """
 from __future__ import annotations
 
@@ -71,10 +68,6 @@ class GatewayRun:
         )
 
 
-# Deprecated alias for the pre-rename class name; scheduled for removal.
-DezissRun = GatewayRun
-
-
 def current_run() -> Optional[GatewayRun]:
     return _current.get()
 
@@ -119,14 +112,12 @@ def agent_run(
 
     run_id/session_id also read ``LLM_GATEWAY_RUN_ID`` /
     ``LLM_GATEWAY_SESSION_ID`` from the environment, so an orchestrator can
-    propagate one run across processes. The legacy ``DEZISS_RUN_ID`` /
-    ``DEZISS_SESSION_ID`` names are still read as a fallback, but the new
-    names win when both are set.
+    propagate one run across processes.
     """
     run = GatewayRun(
-        run_id=run_id or _env("LLM_GATEWAY_RUN_ID", "DEZISS_RUN_ID") or new_run_id(),
+        run_id=run_id or _env("LLM_GATEWAY_RUN_ID") or new_run_id(),
         agent=agent,
-        session_id=session_id or _env("LLM_GATEWAY_SESSION_ID", "DEZISS_SESSION_ID"),
+        session_id=session_id or _env("LLM_GATEWAY_SESSION_ID"),
     )
     token = _current.set(run)
     try:

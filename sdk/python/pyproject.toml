@@ -17,4 +17,4 @@ http = ["httpx>=0.28"]
 openai = ["openai>=1.30"]
 
 [tool.setuptools.packages.find]
-include = ["llm_gateway_sdk*", "deziss_gateway*"]
+include = ["llm_gateway_sdk*"]

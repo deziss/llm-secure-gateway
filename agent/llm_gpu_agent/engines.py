@@ -21,6 +21,7 @@ slows one refresh instead of every /v1/gpu request.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -330,7 +331,12 @@ def is_loopback(url: str) -> bool:
         host = urlsplit(url).hostname or ""
     except ValueError:
         return False
-    return host == "localhost" or host == "::1" or host == "127.0.0.1" or host.startswith("127.")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _decode(raw: Any) -> Any:

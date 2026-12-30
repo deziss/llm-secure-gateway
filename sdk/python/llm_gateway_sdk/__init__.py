@@ -8,11 +8,8 @@ Provides both:
    :func:`agent_run`, :func:`run_headers`, :func:`current_run`, etc.) for
    OpenAI, Anthropic, LangChain, or raw HTTP clients.
 
-Renamed from ``deziss-sdk``: ``DezissRun`` and the ``deziss_gateway``
-compatibility namespace remain available.
 """
 from .core import (
-    DezissRun,
     GatewayRun,
     agent_run,
     context_headers,
@@ -24,7 +21,6 @@ from .core import (
 
 __all__ = [
     "GatewayRun",
-    "DezissRun",  # deprecated alias for GatewayRun, scheduled for removal
     "agent_run",
     "context_headers",
     "current_run",

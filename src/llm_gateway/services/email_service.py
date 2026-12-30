@@ -3,7 +3,7 @@ import asyncio
 import aiosmtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pathlib import Path
 from ..config import (
     SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_TLS,
@@ -15,7 +15,10 @@ logger = logging.getLogger(__name__)
 class EmailService:
     def __init__(self):
         self.template_dir = Path(__file__).parent.parent / "templates" / "email"
-        self.env = Environment(loader=FileSystemLoader(str(self.template_dir)))
+        self.env = Environment(
+            loader=FileSystemLoader(str(self.template_dir)),
+            autoescape=select_autoescape(["html", "htm", "xml"]),
+        )
         self.admin_email = ADMIN_EMAIL
 
     async def _send(self, to_email: str, subject: str, html_content: str) -> None:

@@ -6,7 +6,7 @@ together from (in priority order):
 1. Explicit headers: ``x-llm-gateway-run-id``, ``x-llm-gateway-agent``,
    ``x-llm-gateway-parent-agent``, ``x-llm-gateway-session-id`` (sent by
    llm-gateway-sdk or by any client that wants first-class run attribution).
-   The pre-rename ``x-deziss-*`` spellings of all four are still accepted.
+   using canonical ``x-llm-gateway-*`` headers.
 2. Session signals inside the request body: OpenAI-style ``user``,
    ``metadata.session_id``/``metadata.user_id``, or Anthropic/Gemini-style
    ``metadata.user_id``. Combined with owner + detected agent this yields a
@@ -89,14 +89,12 @@ def _fallback_window_s() -> int:
         minutes = 60
     return max(1, minutes) * 60
 
-# Canonical run-attribution headers. The ``x-deziss-*`` spellings are the
-# pre-rename names and are still read so already-deployed clients keep
-# attributing; remove them only after no client sends them.
+# Canonical run-attribution headers.
 _RUN_HEADER_ALIASES = {
-    "run_id": ("x-llm-gateway-run-id", "x-deziss-run-id"),
-    "agent": ("x-llm-gateway-agent", "x-deziss-agent"),
-    "parent_agent": ("x-llm-gateway-parent-agent", "x-deziss-parent-agent"),
-    "session": ("x-llm-gateway-session-id", "x-deziss-session-id"),
+    "run_id": ("x-llm-gateway-run-id",),
+    "agent": ("x-llm-gateway-agent",),
+    "parent_agent": ("x-llm-gateway-parent-agent",),
+    "session": ("x-llm-gateway-session-id",),
 }
 
 
@@ -605,13 +603,18 @@ async def flush_agent_records() -> int:
                 written += len(run_values)
 
             if steps:
+                from sqlalchemy import func as sa_func
+
                 max_seq: dict[str, int] = {}
                 step_run_ids = {s["run_id"] for s in steps}
                 rows = (await session.execute(
-                    select(AgentStep.run_id, AgentStep.seq).where(AgentStep.run_id.in_(step_run_ids))
+                    select(AgentStep.run_id, sa_func.max(AgentStep.seq))
+                    .where(AgentStep.run_id.in_(step_run_ids))
+                    .group_by(AgentStep.run_id)
                 )).all()
                 for rid, sq in rows:
-                    max_seq[rid] = max(max_seq.get(rid, 0), sq)
+                    if sq is not None:
+                        max_seq[rid] = int(sq)
                 next_seq: dict[str, int] = dict(max_seq)
                 step_vals = []
                 for s in steps:

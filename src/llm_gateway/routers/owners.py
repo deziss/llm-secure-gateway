@@ -88,6 +88,18 @@ async def create_api_key(
                 detail=f"Owner '{key_data.owner}' has reached the maximum of {owner_record.max_keys} active API keys. Revoke an existing key first."
             )
 
+    if not is_admin_or_manager(user):
+        # Budgets and rate limits are guard-rails set by admins/managers;
+        # a self-service key inherits the project's limits and gateway defaults.
+        key_data = key_data.model_copy(
+            update={
+                "rate_limit_rpm": None,
+                "rate_limit_tpm": None,
+                "max_concurrency": None,
+                "monthly_budget_usd": None,
+            }
+        )
+
     raw_key, api_key = await service.create_api_key(session, key_data)
     await session.commit()
     await session.refresh(api_key)
@@ -324,10 +336,10 @@ async def create_owner(
             type=owner.type,
             user_id=owner.user_id if is_admin_or_manager(user) else str(user.id),
             description=owner.description,
-            max_keys=owner.max_keys,
-            is_active=owner.is_active,
-            block_endpoints=owner.block_endpoints,
-            monthly_budget_usd=owner.monthly_budget_usd,
+            max_keys=owner.max_keys if is_admin_or_manager(user) else 5,
+            is_active=owner.is_active if is_admin_or_manager(user) else True,
+            block_endpoints=owner.block_endpoints if is_admin_or_manager(user) else True,
+            monthly_budget_usd=owner.monthly_budget_usd if is_admin_or_manager(user) else None,
             # Limits are guard-rails an admin sets, so a self-service project keeps
             # the gateway defaults at creation and inherits from there.
             rate_limit_rpm=owner.rate_limit_rpm if is_admin_or_manager(user) else None,
