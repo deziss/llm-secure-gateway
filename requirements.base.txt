@@ -64,7 +64,7 @@ dnspython==2.9.2
     # via email-validator
 email-validator==2.4.0
     # via fastapi-users
-fastapi==0.168.3
+fastapi==0.168.5
     # via
     #   llm-gateway (pyproject.toml)
     #   fastapi-users
@@ -171,7 +171,7 @@ prometheus-client==0.27.0
     # via
     #   llm-gateway (pyproject.toml)
     #   opentelemetry-exporter-prometheus
-protobuf==7.37.0
+protobuf==7.37.1
     # via
     #   googleapis-common-protos
     #   opentelemetry-proto
@@ -195,7 +195,7 @@ pyjwt==2.15.1
     # via
     #   llm-gateway (pyproject.toml)
     #   fastapi-users
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via
     #   pydantic-settings
     #   uvicorn
@@ -218,7 +218,7 @@ sqlalchemy==2.1.10
     #   sqlmodel
 sqlmodel==0.0.50
     # via llm-gateway (pyproject.toml)
-starlette==1.10.0
+starlette==1.11.2
     # via fastapi
 typing-extensions==4.16.0
     # via

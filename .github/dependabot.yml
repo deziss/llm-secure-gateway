@@ -14,3 +14,7 @@ updates:
       opentelemetry:
         patterns:
           - "opentelemetry-*"
+      httpx2:
+        patterns:
+          - "httpx2"
+          - "httpcore2"
