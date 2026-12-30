@@ -68,7 +68,7 @@ googleapis-common-protos==1.76.0
     #   opentelemetry-exporter-otlp-proto-http
 greenlet==3.5.6
     # via sqlalchemy
-grpcio==1.86.0
+grpcio==1.86.1
     # via opentelemetry-exporter-otlp-proto-grpc
 h11==0.16.0
     # via
