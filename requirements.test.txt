@@ -237,7 +237,7 @@ python-dotenv==1.2.5
     # via
     #   pydantic-settings
     #   uvicorn
-python-multipart==0.0.34
+python-multipart==0.0.37
     # via
     #   llm-gateway (pyproject.toml)
     #   fastapi-users
