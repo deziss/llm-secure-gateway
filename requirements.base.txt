@@ -205,7 +205,7 @@ python-multipart==0.0.34
     #   fastapi-users
 pyyaml==6.0.5
     # via uvicorn
-redis==8.2.0
+redis==8.2.1
     # via llm-gateway (pyproject.toml)
 requests==2.34.2
     # via
