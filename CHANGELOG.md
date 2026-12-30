@@ -1,6 +1,15 @@
-## [Unreleased]
+## [3.7.0] - 2026-12-30
 
-### 🐛 Fixed
+Release Notes: Gateway and GPU agent hardening, with required production secrets.
+
+No database migration is required. Read "Upgrading to `3.7.0`" in `UPGRADE.md` before updating a production compose deployment.
+
+### ⚠️ Changed: action required on upgrade
+
+- **`docker-compose.prod.yml`** does not start until `POSTGRES_PASSWORD`, `DEFAULT_ADMIN_EMAIL` and `DEFAULT_ADMIN_PASSWORD` are set. An existing database keeps its old password until you change it in Postgres.
+- **`DEFAULT_ADMIN_PASSWORD`** only creates the first admin. Changing it later has no effect; use `scripts/reset_admin_password.py`.
+
+### 🐛 Fixed: agent stalls and lost pushes, double-counted batches, and crashed background loops
 
 - **GPU agent stalls (`agent/llm_gpu_agent/{inference/collector,workload}.py`):** Inference probes run in the background and in parallel, and a failing `docker ps` is cached, so a hung engine or container daemon no longer delays GPU samples.
 - **GPU agent push reliability (`push.py`, `app.py`):** SIGTERM shuts down cleanly and spools samples still in memory; HTTP 413 splits the batch instead of dropping it; a full disk loses one batch instead of all of them.
@@ -13,12 +22,17 @@
 - **Health probes:** Compose healthchecks and `k8s-manifest.yaml` use `/health/ready`, since `/health` returns 200 during a DB outage.
 - **`GET /readyz`:** The body says `"ok": false` when samples are stale, matching the 503 status.
 
-### 🔒 Security
+### 🔒 Security: no default passwords, and API keys stop at expiry
 
 - **No default passwords in `docker-compose.prod.yml`:** `POSTGRES_PASSWORD`, `DEFAULT_ADMIN_EMAIL` and `DEFAULT_ADMIN_PASSWORD` are required. The `replicator` role is created only when `REPLICATION_PASSWORD` is set. See `UPGRADE.md` before upgrading.
 - **Admin password (`main.py`):** Startup no longer overwrites the stored admin password with `DEFAULT_ADMIN_PASSWORD`, which undid changes made in the UI. Use `scripts/reset_admin_password.py` to reset it.
 - **API key expiry (`services/auth_service.py`):** A cached key stops working when it expires instead of up to 60 seconds later.
 - **GPU agent outbound HTTP (`loopback.py`, `push.py`):** Loopback probes ignore `http_proxy` and refuse redirects; the push client no longer replays its token to a redirect target.
+
+### ⚡ Improved: updated runtime dependencies
+
+- **Runtime:** OpenTelemetry 1.46.2/0.67b2, starlette 1.11.2, fastapi 0.168.5, redis 8.2.1, sqlmodel 0.0.53, python-multipart 0.0.37, asgiref 3.14.0, protobuf 7.37.1, python-dotenv 1.2.5 and aiosmtplib 5.1.5. `python-multipart` now rejects malformed multipart boundaries and headers.
+- **Dependabot:** Related and non-major Python updates are grouped, so packages that pin each other move together.
 
 ## [3.6.3] - 2026-12-30
 

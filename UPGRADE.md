@@ -1,6 +1,6 @@
 # Upgrade Guide
 
-## Unreleased: required production secrets & admin password handling
+## Upgrading to `3.7.0`: required production secrets & admin password handling
 
 No database migration required.
 
