@@ -491,12 +491,16 @@ class RuntimeProbe:
         with self._lock:
             hit = self._cache.get(key)
             if hit is not None and now - hit[0] < self.ttl:
-                return list(hit[1] or [])
+                return None if hit[1] is None else list(hit[1])
         runner = self._runners.get(runtime)
         if runner is None or not self._take_budget():
             return None
         lines = runner(list(self._PS_IDS))
         if lines is None:
+            # Remember the failure too: a wedged daemon costs a full timeout per call, and this
+            # runs on the GPU poll thread.
+            with self._lock:
+                self._cache[key] = (now, None)
             return None
         # only ids the CLI itself could have printed reach the next argument list
         ids = [c for c in (ln.strip() for ln in lines)

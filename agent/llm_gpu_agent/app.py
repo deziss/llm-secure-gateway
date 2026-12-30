@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 import threading
@@ -342,7 +343,9 @@ class AgentState:
         # Seed from wall-clock ms so seq keeps rising across agent restarts:
         # the gateway drops any batch whose seq is <= the last one it acked.
         self._seq = _seq_seed() if seq_start is None else int(seq_start)
-        self._queue: deque[dict] = deque(maxlen=max(1, int(max_queue)))
+        # Samples waiting for the push worker. main() passes 0 in pull-only mode: nothing would
+        # ever drain them, and each one is a deep copy of the whole snapshot.
+        self._queue: deque[dict] = deque(maxlen=max(0, int(max_queue)))
         self._doc: dict = {"host": host, "agent_version": __version__, "generated_at": None,
                            "engines": [], "engines_error": None, "gpus": [],
                            "containers": _empty_containers(),
@@ -356,6 +359,8 @@ class AgentState:
             self._last_sample = time.monotonic()
             self.samples += 1
             self._seq += 1
+            if not self._queue.maxlen:
+                return
             self._queue.append({
                 "seq": self._seq,
                 "ts": ts,
@@ -385,8 +390,8 @@ class AgentState:
         if last is None or samples == 0:
             return False, {"ok": False, "age_s": None, "samples": samples}
         age = max(0.0, time.monotonic() - last)
-        return age < READY_FACTOR * self.poll_interval, {"ok": True, "age_s": round(age, 3),
-                                                         "samples": samples}
+        ok = age < READY_FACTOR * self.poll_interval
+        return ok, {"ok": ok, "age_s": round(age, 3), "samples": samples}
 
 
 class _Poller(threading.Thread):
@@ -489,6 +494,22 @@ def build_collectors(enable_nvidia: bool = True, enable_amd: bool = True):
     return nvidia, amd
 
 
+def _stop_on_sigterm(srv: ThreadingHTTPServer) -> None:
+    """Make SIGTERM (docker stop, systemctl stop) run the same cleanup as Ctrl-C.
+
+    Without a handler the kernel ignores SIGTERM for pid 1, so a container is only ever killed
+    after the grace period, and samples waiting to be pushed are lost.
+    """
+    def handler(_signum: int, _frame: Any) -> None:
+        # shutdown() waits for serve_forever(), which runs on this very thread.
+        threading.Thread(target=srv.shutdown, name="shutdown", daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except ValueError:  # not the main thread (embedded or under test)
+        logger.debug("SIGTERM handler not installed outside the main thread")
+
+
 def _split_ports(value: Optional[str]) -> list[str]:
     """Split a CLI/env list value; keeps strings so callers decide how to parse them."""
     return (value or "").replace(",", " ").split()
@@ -547,7 +568,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.info("port watcher on: extra=%s trusted=%s",
                     watcher.extra_ports or "-",
                     [str(n) for n in watcher.trusted] or "none (all hits are unapproved)")
-    state = AgentState(token, args.host_label, poll_interval=args.interval)
+    push_enabled = bool(args.push_url and args.push_token)
+    state = AgentState(token, args.host_label, poll_interval=args.interval,
+                       max_queue=300 if push_enabled else 0)
     resolver = workload.get_resolver() if watcher is not None else None
     inf_collector = (
         inference.collector.CachedInferenceCollector().collect
@@ -559,13 +582,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                                           port_watcher=watcher, workload_resolver=resolver,
                                           docker=docker, inference_collector=inf_collector),
                      args.interval)
-    poller.state.set(poller.collect())
+    try:
+        poller.state.set(poller.collect())
+    except Exception:  # same contract as the poller loop: a bad sample must not stop startup
+        logger.exception("first gpu poll failed")
     poller.start()
     engines.start()  # keeps the engines cache warm off the poll path too
     docker.start()
 
     push_worker: Optional[_PushWorker] = None
-    if args.push_url and args.push_token:
+    if push_enabled:
         push_worker = _PushWorker(
             state,
             args.push_url,
@@ -584,6 +610,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     srv = make_server(args.host, args.port, state)
     logger.info("llm-gpu-agent %s on %s:%d (host=%s)", __version__, args.host, args.port, args.host_label)
+    _stop_on_sigterm(srv)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
