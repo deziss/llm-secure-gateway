@@ -9,3 +9,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      # These packages pin each other to exact versions, so they must move together.
+      opentelemetry:
+        patterns:
+          - "opentelemetry-*"
