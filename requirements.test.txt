@@ -23,7 +23,7 @@ argon2-cffi-bindings==26.2.0
     # via argon2-cffi
 arize-phoenix-otel==0.17.4
     # via llm-gateway (pyproject.toml)
-asgiref==3.13.0
+asgiref==3.14.0
     # via opentelemetry-instrumentation-asgi
 asyncpg==0.32.0
     # via llm-gateway (pyproject.toml)

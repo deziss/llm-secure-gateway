@@ -35,7 +35,7 @@ argon2-cffi==25.1.0
     # via pwdlib
 argon2-cffi-bindings==26.2.0
     # via argon2-cffi
-asgiref==3.13.0
+asgiref==3.14.0
     # via opentelemetry-instrumentation-asgi
 asyncpg==0.32.0
     # via llm-gateway (pyproject.toml)
