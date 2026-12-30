@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,17 @@ def _safe(fn, default=None):
         return default
 
 
+def _num(v: Any) -> Optional[float]:
+    """float(v), or None for anything that is not a number (amdsmi says "N/A" for unsupported)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        value = float(v)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _text(v: Any) -> Optional[str]:
     if isinstance(v, bytes):
         v = v.decode("utf-8", "replace")
@@ -36,7 +49,11 @@ def _text(v: Any) -> Optional[str]:
 class NvidiaCollector:
     """NVML via the `pynvml` module (nvidia-ml-py). Pass `nvml` to inject a fake in tests."""
 
-    def __init__(self, nvml: Any = None) -> None:
+    REINIT_SECONDS = 60.0  # how often to try a new NVML session while every GPU is failing
+
+    def __init__(self, nvml: Any = None, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._next_reinit = 0.0
         if nvml is None:
             import pynvml as nvml  # type: ignore[import-not-found]
         self._nvml = nvml
@@ -53,6 +70,23 @@ class NvidiaCollector:
         _safe(self._nvml.nvmlShutdown)
 
     def sample(self) -> list[dict]:
+        out = self._read()
+        if out or not self._count or self._clock() < self._next_reinit:
+            return out
+        # Every GPU failed: the driver was probably reloaded or upgraded under us, which
+        # invalidates this NVML session for good. Open a new one rather than report no GPUs forever.
+        self._next_reinit = self._clock() + self.REINIT_SECONDS
+        logger.warning("all %d NVIDIA GPUs unreadable; restarting NVML", self._count)
+        _safe(self._nvml.nvmlShutdown)
+        try:
+            self._nvml.nvmlInit()
+            self._count = self._nvml.nvmlDeviceGetCount()
+        except Exception as e:
+            logger.warning("NVML restart failed: %s", e)
+            return out
+        return self._read()
+
+    def _read(self) -> list[dict]:
         n = self._nvml
         out: list[dict] = []
         for i in range(self._count):
@@ -104,13 +138,33 @@ def _amd_pid(entry: dict) -> Optional[int]:
 
 def _amd_mib(entry: dict) -> Optional[float]:
     for key in _AMD_MEM_KEYS:
-        value = entry.get(key)
-        try:
-            if value is not None:
-                return float(value)  # amdsmi reports MB, same as its vram fields
-        except (TypeError, ValueError):
-            continue
+        value = _num(entry.get(key))
+        if value is not None:
+            return value  # amdsmi reports MB, same as its vram fields
+    usage = entry.get("memory_usage")  # current amdsmi: a nested dict, in bytes
+    vram = _num(usage.get("vram_mem")) if isinstance(usage, dict) else None
+    return vram / MIB if vram is not None else None
+
+
+def _amd_temp(a: Any, handle: Any) -> Optional[float]:
+    """Hotspot temperature in Celsius, else edge. MI300 has no edge sensor."""
+    metric = _safe(lambda: a.AmdSmiTemperatureMetric.CURRENT)
+    for sensor in ("HOTSPOT", "JUNCTION", "EDGE"):
+        value = _num(_safe(lambda: a.amdsmi_get_temp_metric(
+            handle, getattr(a.AmdSmiTemperatureType, sensor), metric)))
+        if value:
+            # Documented as millidegrees, but releases differ on it.
+            return value / 1000.0 if value > 1000 else value
     return None
+
+
+def _amd_power(power: dict) -> Optional[float]:
+    # MI300 and later fill current_socket_power; older cards fill average_socket_power.
+    for key in ("current_socket_power", "average_socket_power", "socket_power"):
+        value = _num(power.get(key))
+        if value:
+            return value
+    return _num(power.get("average_socket_power"))
 
 
 class AmdCollector:
@@ -172,18 +226,16 @@ class AmdCollector:
             act = _safe(lambda: a.amdsmi_get_gpu_activity(h), {}) or {}
             vram = _safe(lambda: a.amdsmi_get_gpu_vram_usage(h), {}) or {}
             power = _safe(lambda: a.amdsmi_get_power_info(h), {}) or {}
-            total = vram.get("vram_total")
-            used = vram.get("vram_used")
             out.append({
                 "index": i,
                 "uuid": _text(_safe(lambda: a.amdsmi_get_gpu_device_uuid(h))),
                 "name": _text(_safe(lambda: a.amdsmi_get_gpu_asic_info(h).get("market_name"))),
                 "vendor": "amd",
-                "util_pct": act.get("gfx_activity"),
-                "mem_used_mib": float(used) if used is not None else None,   # amdsmi reports MB
-                "mem_total_mib": float(total) if total is not None else None,
-                "temp_c": None,
-                "power_w": power.get("average_socket_power"),
+                "util_pct": _num(act.get("gfx_activity")),
+                "mem_used_mib": _num(vram.get("vram_used")),   # amdsmi reports MB
+                "mem_total_mib": _num(vram.get("vram_total")),
+                "temp_c": _amd_temp(a, h),
+                "power_w": _amd_power(power),
                 "power_limit_w": None,
                 "processes": _safe(lambda: self._processes(a, h), []) or [],
             })

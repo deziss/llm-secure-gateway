@@ -1,3 +1,17 @@
+## [Unreleased]
+
+### 🐛 Fixed
+
+- **GPU agent stalls (`agent/llm_gpu_agent/{inference/collector,workload}.py`):** Inference probes run in the background and in parallel, and a failing `docker ps` is cached, so a hung engine or container daemon no longer delays GPU samples.
+- **GPU agent push reliability (`push.py`, `app.py`):** SIGTERM shuts down cleanly and spools samples still in memory; HTTP 413 splits the batch instead of dropping it; a full disk loses one batch instead of all of them.
+- **AMD and NVIDIA collection (`collect.py`):** `"N/A"` values from `amdsmi` no longer break sampling; MI300 power, temperature, and per-process VRAM are reported; NVML restarts after a driver reload.
+- **Inference metrics (`inference/collector.py`):** Data-parallel vLLM engines are summed, `vllm:prompt_tokens_cached_total` is read, and all of an engine's ports are tried. Ollama no longer reports its VRAM share as KV-cache utilization.
+- **`GET /readyz`:** The body says `"ok": false` when samples are stale, matching the 503 status.
+
+### 🔒 Security
+
+- **GPU agent outbound HTTP (`loopback.py`, `push.py`):** Loopback probes ignore `http_proxy` and refuse redirects; the push client no longer replays its token to a redirect target.
+
 ## [3.6.3] - 2026-12-30
 
 Release Notes: **`v3.6.3`** is a security, reliability, and documentation-cleanup release. It fixes **16 HIGH/MEDIUM security and correctness issues** across the Python gateway, GPU agent, Rust proxy, and Python/TypeScript SDKs; removes deprecated functions, insecure endpoints, and legacy `deziss` code aliases/headers/env fallbacks; renames the Helm chart to `deployments/helm/llm-gateway/`; compacts 20 documentation files (−3,582 net lines) while fixing 24 stale references and 8 broken anchors; and fixes the 6 pre-existing test isolation failures blocking Dependabot PRs #51–#56 (`3,013 passed, 1 skipped, 0 failed`). No database migration is required.

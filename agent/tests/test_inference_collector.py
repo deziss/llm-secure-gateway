@@ -69,7 +69,9 @@ def test_ollama_ps_marked_inferred():
     assert len(snaps) == 1
     s = snaps[0]
     assert s["collection"]["confidence"] == "inferred"
-    assert s["cache"]["utilization"] == 0.75
+    # Share of the model in VRAM is not KV-cache fill: an idle, fully loaded model is not at 100%.
+    assert s["cache"]["utilization"] is None
+    assert s["cache"]["used_bytes"] == 6000
     assert s["cache"]["offload_bytes"] == 2000
 
 

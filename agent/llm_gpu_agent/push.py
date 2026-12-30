@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__
+from .loopback import NoRedirect
 
 logger = logging.getLogger("llm_gpu_agent.push")
 
@@ -32,6 +33,7 @@ DEFAULT_SPOOL_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 DEFAULT_BACKOFF_BASE = 2.0
 DEFAULT_BACKOFF_MAX = 60.0
 DEFAULT_PUSH_TIMEOUT = 10.0
+MAX_ACK_BYTES = 64 * 1024
 
 SenderFn = Callable[[str, bytes, dict[str, str]], tuple[int, bytes]]
 
@@ -70,6 +72,19 @@ class DiskSpool:
         self.max_bytes = max(0, int(max_bytes))
         self._lock = threading.Lock()
         self._counter = 0
+        self._remove_stale_tmp()
+
+    def _remove_stale_tmp(self) -> None:
+        """Drop half-written files left by a crash.
+
+        Their names repeat (a container's agent is always pid 1), so a leftover would make
+        the O_EXCL create in ``enqueue`` fail and lose that batch.
+        """
+        for path in self.directory.glob(".tmp_*.json"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     def _files_locked(self) -> list[Path]:
         if not self.directory.exists():
@@ -97,7 +112,10 @@ class DiskSpool:
             return 0
 
     def enqueue(self, payload: dict[str, Any]) -> bool:
-        """Serialize and write ``payload`` to spool, evicting oldest entries FIFO if needed."""
+        """Serialize and write ``payload`` to spool, evicting oldest entries FIFO if needed.
+
+        Returns False when the batch could not be stored (too large, or the disk refused it).
+        """
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         size = len(raw)
         if self.max_bytes <= 0 or size > self.max_bytes:
@@ -122,14 +140,22 @@ class DiskSpool:
             tmp_path = self.directory / f".tmp_{os.getpid()}_{self._counter}.json"
             final_path = self.directory / final_name
             # O_EXCL|O_NOFOLLOW: never write through a planted file or symlink.
-            fd = os.open(
-                tmp_path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw)
-            os.replace(tmp_path, final_path)
+            try:
+                fd = os.open(
+                    tmp_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                os.replace(tmp_path, final_path)
+            except OSError as exc:  # disk full, read-only fs: lose this batch, not the rest
+                logger.warning("cannot spool batch seq=%s: %s", seq, exc)
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+                return False
             return True
 
     def peek_oldest(self) -> tuple[Path, dict[str, Any]] | None:
@@ -158,14 +184,18 @@ class DiskSpool:
 
 
 def _default_http_sender(timeout: float = DEFAULT_PUSH_TIMEOUT) -> SenderFn:
+    # Proxies stay honoured (the gateway may sit behind one). Redirects are refused: urllib would
+    # turn the POST into a GET and replay the Authorization header to whatever host was named.
+    opener = urllib.request.build_opener(NoRedirect())
+
     def _send(url: str, body: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return int(resp.status), resp.read()
+            with opener.open(req, timeout=timeout) as resp:
+                return int(resp.status), resp.read(MAX_ACK_BYTES)
         except urllib.error.HTTPError as exc:
             try:
-                err_body = exc.read()
+                err_body = exc.read(MAX_ACK_BYTES)
             except Exception:
                 err_body = b""
             return int(exc.code), err_body
@@ -217,14 +247,18 @@ class _PushWorker(threading.Thread):
 
     def build_payload(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
         """Wrap a batch of samples into the push envelope."""
-        highest_seq = max((int(s.get("seq") or 0) for s in samples), default=0)
         return {
             "host": self.host,
             "agent_version": __version__,
-            "seq": highest_seq,
             "sent_at": datetime.now(timezone.utc).isoformat(),
-            "samples": samples,
+            **self._batch_fields(samples),
         }
+
+    @staticmethod
+    def _batch_fields(samples: list[dict[str, Any]]) -> dict[str, Any]:
+        """The envelope fields that depend on which samples the batch holds."""
+        return {"seq": max((int(s.get("seq") or 0) for s in samples), default=0),
+                "samples": samples}
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -254,12 +288,31 @@ class _PushWorker(threading.Thread):
                     parsed = None
             return "ok", parsed
 
+        if status == 413 and len(payload.get("samples") or []) > 1:
+            return self._post_halves(payload)
+
         if status in (400, 413, 422):
             logger.warning("push rejected permanently with HTTP %d; dropping batch seq=%s", status, payload.get("seq"))
             return "drop", None
 
         logger.warning("push returned HTTP %d; will retry with backoff", status)
         return "retry", None
+
+    def _post_halves(self, payload: dict[str, Any]) -> tuple[str, Optional[dict[str, Any]]]:
+        """Resend a batch the gateway called too large as two smaller ones, oldest first.
+
+        If the second half has to be retried, the caller keeps the whole batch and the gateway
+        ignores the first half by its already acknowledged ``seq``.
+        """
+        samples = payload["samples"]
+        middle = len(samples) // 2
+        first, ack = self._post_payload({**payload, **self._batch_fields(samples[:middle])})
+        if first == "retry":
+            return first, ack
+        second, second_ack = self._post_payload({**payload, **self._batch_fields(samples[middle:])})
+        if second == "retry":
+            return second, second_ack
+        return ("ok" if "ok" in (first, second) else "drop"), second_ack or ack
 
     def _apply_ack(self, ack: Optional[dict[str, Any]]) -> None:
         if not ack:
@@ -349,6 +402,10 @@ class _PushWorker(threading.Thread):
             if self._next_attempt_at > now:
                 wait_s = max(0.05, self._next_attempt_at - now)
             self._stop_evt.wait(wait_s)
+        try:
+            self.flush_once()  # stopping: nothing is sent, samples still in memory go to the spool
+        except Exception:
+            logger.exception("could not spool pending samples on shutdown")
 
     def stop(self) -> None:
         self._stop_evt.set()

@@ -15,21 +15,27 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
+import threading
 import time
-import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
+
+from .. import loopback
 
 logger = logging.getLogger("llm_gpu_agent.inference")
 
 PROBE_TIMEOUT_S = 1.5
 MAX_PORTS_PER_REFRESH = 16
+MAX_PORTS_PER_ENGINE = 4
+MAX_BODY_BYTES = 8 * 1024 * 1024
 CACHE_TTL_S = 5.0
 
 _PROM_LINE_RE = re.compile(
-    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[+-]?Inf|NaN)"
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{((?:[^"}]|"(?:[^"\\]|\\.)*")*)\})?\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[+-]?Inf|NaN)'
 )
 _LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
 
@@ -56,7 +62,7 @@ def parse_prom_text(text: str) -> list[tuple[str, dict[str, str], float]]:
             value = float(val_str)
         except ValueError:
             continue
-        if value != value:  # skip NaN
+        if not math.isfinite(value):  # NaN and Inf carry no reading, and int(inf) raises
             continue
         labels = {lm.group(1): lm.group(2) for lm in _LABEL_RE.finditer(label_str)} if label_str else {}
         samples.append((name, labels, value))
@@ -72,14 +78,23 @@ def _first_val(samples: list[tuple[str, dict[str, str], float]], names: tuple[st
 
 
 def _sum_val(samples: list[tuple[str, dict[str, str], float]], names: tuple[str, ...]) -> Optional[float]:
-    found = False
-    total = 0.0
+    """Sum over the label sets of the first name present.
+
+    ``names`` are spellings of one metric, so adding two of them would count it twice.
+    """
     for target in names:
-        for name, _labels, val in samples:
-            if name == target:
-                total += val
-                found = True
-    return total if found else None
+        values = [val for name, _labels, val in samples if name == target]
+        if values:
+            return sum(values)
+    return None
+
+
+def _mean_val(samples: list[tuple[str, dict[str, str], float]], names: tuple[str, ...]) -> Optional[float]:
+    for target in names:
+        values = [val for name, _labels, val in samples if name == target]
+        if values:
+            return sum(values) / len(values)
+    return None
 
 
 def _model_from_labels(samples: list[tuple[str, dict[str, str], float]], fallback: str) -> str:
@@ -99,8 +114,8 @@ def _safe_ratio(num: Optional[float], den: Optional[float]) -> Optional[float]:
 
 def _hist_mean_s(samples: list[tuple[str, dict[str, str], float]], base_names: tuple[str, ...]) -> Optional[float]:
     for base in base_names:
-        s_val = _first_val(samples, (f"{base}_sum",))
-        c_val = _first_val(samples, (f"{base}_count",))
+        s_val = _sum_val(samples, (f"{base}_sum",))
+        c_val = _sum_val(samples, (f"{base}_count",))
         if s_val is not None and c_val is not None and c_val > 0:
             return round(s_val / c_val, 6)
     return None
@@ -194,17 +209,18 @@ def _parse_vllm(samples: list[tuple[str, dict[str, str], float]], **meta: Any) -
         method="prometheus_scrape",
         confidence="direct",
     )
-    kv_util = _first_val(samples, ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"))
+    kv_util = _mean_val(samples, ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"))
     preemptions = _sum_val(samples, ("vllm:num_preemptions_total", "vllm:num_preemptions"))
     queries = _sum_val(samples, ("vllm:prefix_cache_queries_total", "vllm:prefix_cache_queries"))
     hits = _sum_val(samples, ("vllm:prefix_cache_hits_total", "vllm:prefix_cache_hits"))
     prompt_tokens = _sum_val(samples, ("vllm:prompt_tokens_total", "vllm:prompt_tokens"))
     cached_tokens = _sum_val(
         samples,
-        ("vllm:prefix_cache_hit_tokens_total", "vllm:cached_prompt_tokens_total"),
+        ("vllm:prompt_tokens_cached_total", "vllm:prompt_tokens_cached",
+         "vllm:prefix_cache_hit_tokens_total", "vllm:cached_prompt_tokens_total"),
     )
-    running = _first_val(samples, ("vllm:num_requests_running",))
-    waiting = _first_val(samples, ("vllm:num_requests_waiting",))
+    running = _sum_val(samples, ("vllm:num_requests_running",))
+    waiting = _sum_val(samples, ("vllm:num_requests_waiting",))
     residency_ok = any("kv_block_lifetime" in n or "kv_block_idle" in n or "kv_block_reuse" in n for n, _, _ in samples)
 
     c = snap["cache"]
@@ -229,7 +245,7 @@ def _parse_vllm(samples: list[tuple[str, dict[str, str], float]], **meta: Any) -
     sc["waiting_requests"] = int(waiting) if waiting is not None else None
     sc["preemption_count"] = int(preemptions) if preemptions is not None else None
     ttft_s = _hist_mean_s(samples, ("vllm:time_to_first_token_seconds",))
-    itl_s = _hist_mean_s(samples, ("vllm:time_per_output_token_seconds", "vllm:inter_token_latency_seconds"))
+    itl_s = _hist_mean_s(samples, ("vllm:inter_token_latency_seconds", "vllm:time_per_output_token_seconds"))
     if ttft_s is not None:
         sc["ttft_ms"] = round(ttft_s * 1000.0, 3)
     if itl_s is not None:
@@ -310,7 +326,8 @@ def _parse_ollama_ps(data: dict[str, Any], **meta: Any) -> list[dict[str, Any]]:
         c = snap["cache"]
         c["capacity_bytes"] = size or None
         c["used_bytes"] = size_vram or None
-        c["utilization"] = _safe_ratio(float(size_vram), float(size)) if size > 0 else None
+        # `utilization` stays None: size_vram/size says how much of the model is on the GPU, not
+        # how full its KV cache is. A fully offloaded, idle model would read as 100% pressure.
         if size > size_vram and size_vram >= 0:
             c["offload_bytes"] = size - size_vram
             c["tier"] = "cpu" if size_vram == 0 else "gpu"
@@ -385,9 +402,32 @@ def parse_engine_metrics(
 
 
 def _default_fetch(url: str, timeout: float = PROBE_TIMEOUT_S) -> str:
-    req = urllib.request.Request(url, headers={"Accept": "text/plain, application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (loopback only)
-        return resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    body = loopback.get(url, timeout, MAX_BODY_BYTES, {"Accept": "text/plain, application/json"})
+    return body.decode("utf-8", errors="replace")
+
+
+def _collect_engine(eng: dict[str, Any], ports: list[int], host: str,
+                    fetch: Callable[[str, float], str], timeout: float) -> list[dict[str, Any]]:
+    """Snapshots from the first of the engine's ports that serves metrics; [] when none does.
+
+    An engine often listens on more than its API port (vLLM's distributed master and ZMQ
+    sockets, Triton's separate metrics port), and the API port is not always the lowest.
+    """
+    kind = str(eng.get("kind") or "custom").lower()
+    models = [str(m) for m in (eng.get("models") or []) if m]
+    path = "/api/ps" if kind == "ollama" else "/metrics"
+    for port in ports:
+        url = f"http://127.0.0.1:{port}{path}"
+        try:
+            raw = fetch(url, timeout)
+            found = parse_engine_metrics(kind, json.loads(raw) if kind == "ollama" else raw,
+                                         host_id=host, model=models[0] if models else "unknown")
+        except Exception as exc:
+            logger.debug("inference probe skipped %s (%s): %s", url, kind, type(exc).__name__)
+            continue
+        if found:
+            return found
+    return []
 
 
 def collect_inference_snapshots(
@@ -405,47 +445,54 @@ def collect_inference_snapshots(
     if not engines:
         return []
     fetch = fetcher or _default_fetch
-    snapshots: list[dict[str, Any]] = []
-    probed = 0
+    jobs: list[tuple[dict[str, Any], list[int]]] = []
+    left = MAX_PORTS_PER_REFRESH
     for eng in engines:
-        if probed >= MAX_PORTS_PER_REFRESH:
-            break
-        if not isinstance(eng, dict):
+        if not isinstance(eng, dict) or left <= 0:
             continue
-        kind = str(eng.get("kind") or "custom").lower()
         ports = [int(p) for p in (eng.get("ports") or []) if isinstance(p, (int, str)) and str(p).isdigit()]
-        model_list = [str(m) for m in (eng.get("models") or []) if m]
-        fallback_model = model_list[0] if model_list else "unknown"
-        if not ports:
-            continue
-        port = ports[0]
-        probed += 1
-        path = "/api/ps" if kind == "ollama" else "/metrics"
-        url = f"http://127.0.0.1:{port}{path}"
-        try:
-            raw = fetch(url, timeout)
-            if kind == "ollama":
-                parsed = json.loads(raw)
-                snapshots.extend(parse_engine_metrics("ollama", parsed, host_id=host, model=fallback_model))
-            else:
-                snapshots.extend(parse_engine_metrics(kind, raw, host_id=host, model=fallback_model))
-        except Exception as exc:
-            logger.debug("inference probe skipped %s (%s): %s", url, kind, type(exc).__name__)
-    return snapshots
+        ports = ports[:min(MAX_PORTS_PER_ENGINE, left)]
+        if ports:
+            jobs.append((eng, ports))
+            left -= len(ports)
+    if not jobs:
+        return []
+    # In parallel, so one hung engine does not hold up the readings of the others.
+    with ThreadPoolExecutor(max_workers=min(8, len(jobs)), thread_name_prefix="inference") as pool:
+        results = pool.map(lambda job: _collect_engine(job[0], job[1], host, fetch, timeout), jobs)
+        return [snap for snaps in results for snap in snaps]
 
 
 class CachedInferenceCollector:
-    """TTL-cached wrapper around ``collect_inference_snapshots`` for the poller loop."""
+    """Serves the last result at once and refreshes it in the background.
 
-    def __init__(self, ttl: float = CACHE_TTL_S) -> None:
+    The caller is the GPU poll loop. Probing there would let a hung engine delay every GPU
+    sample, and /readyz would report the host as down.
+    """
+
+    def __init__(self, ttl: float = CACHE_TTL_S,
+                 collect: Callable[..., list[dict[str, Any]]] = collect_inference_snapshots) -> None:
         self.ttl = max(1.0, float(ttl))
-        self._last_ts = 0.0
+        self._collect = collect
+        self._lock = threading.Lock()
+        self._refreshing = False
+        self._last_ts = float("-inf")
         self._last: list[dict[str, Any]] = []
 
     def collect(self, engines: list[dict[str, Any]], host: str) -> list[dict[str, Any]]:
-        now = time.monotonic()
-        if (now - self._last_ts) < self.ttl and self._last:
+        with self._lock:
+            if not self._refreshing and time.monotonic() - self._last_ts >= self.ttl:
+                self._refreshing = True
+                threading.Thread(target=self._refresh, args=(list(engines), host),
+                                 name="inference-refresh", daemon=True).start()
             return self._last
-        self._last = collect_inference_snapshots(engines, host)
-        self._last_ts = now
-        return self._last
+
+    def _refresh(self, engines: list[dict[str, Any]], host: str) -> None:
+        result: list[dict[str, Any]] = []
+        try:
+            result = self._collect(engines, host)
+        except Exception:
+            logger.debug("inference refresh failed", exc_info=True)
+        finally:
+            with self._lock:
+                self._last, self._last_ts, self._refreshing = result, time.monotonic(), False

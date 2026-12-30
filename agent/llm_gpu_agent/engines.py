@@ -21,19 +21,18 @@ slows one refresh instead of every /v1/gpu request.
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import os
 import re
 import threading
 import time
-import urllib.request
 from typing import Any, Callable, Iterable, Optional
-from urllib.parse import urlsplit
 
 import psutil
 
+from . import loopback
+from .loopback import is_loopback
 from .procs import MAX_PARENT_DEPTH, Memo, deploy_flags, model_hints, process_identity
 
 logger = logging.getLogger(__name__)
@@ -326,19 +325,6 @@ def listening(pid: int, lookup: Callable[..., Any] = psutil.Process) -> list[int
 
 
 # --------------------------------------------------------- model probes ---
-def is_loopback(url: str) -> bool:
-    try:
-        host = urlsplit(url).hostname or ""
-    except ValueError:
-        return False
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _decode(raw: Any) -> Any:
     if isinstance(raw, (dict, list)):
         return raw
@@ -444,9 +430,7 @@ class Prober:
 
 
 def _real_urlopen(url: str, timeout: float) -> Any:
-    request = urllib.request.Request(url, headers={"User-Agent": "llm-gpu-agent"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-        return response.read()
+    return loopback.get(url, timeout)
 
 
 # ------------------------------------------------------------ discovery ---
@@ -632,7 +616,7 @@ class Discovery:
         self._thread: Optional[threading.Thread] = None
         self._engines: list[dict] = []
         self._error: Optional[str] = None
-        self._last = 0.0
+        self._last = float("-inf")  # monotonic() can be below the interval just after boot
         self._started = False
 
     # ----------------------------------------------------------- thread --

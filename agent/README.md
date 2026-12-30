@@ -14,7 +14,9 @@ instead. Those sources do not report per-process data.
 |---|---|---|
 | `GET /v1/gpu` | `Authorization: Bearer $GPU_AGENT_TOKEN` | JSON snapshot the gateway reads |
 | `GET /metrics` | same | Prometheus text, `llm_gpu_*` with a `host` label |
+| `GET /v1/inference` | same | Per-engine KV-cache, prefix-cache, and scheduler metrics |
 | `GET /healthz` | none | liveness only |
+| `GET /readyz` | none | 200 while GPU samples are fresh, else 503 |
 
 Engine records in the snapshot carry `deploy_flags` for engines whose command line
 exposes deployment settings (vLLM: `enable_prefix_caching` from
@@ -84,7 +86,7 @@ engine on its own.
 Its models come from `GET /v1/models` on the Serve proxy port, so a Serve app that exposes no
 OpenAI-style model list reports no models. Triton model names are not read yet.
 
-**Docker-deployed models (opt-in).** `GPU_AGENT_DOCKER=auto|on|off` (default `auto`) enables a
+**Docker-deployed models.** `GPU_AGENT_DOCKER=auto|on|off` (default `auto`) enables a
 read-only query of the Docker Engine API over the socket (`/var/run/docker.sock`, or
 `DOCKER_HOST=unix://...`; TCP only for a loopback address). Only `GET` requests are sent. The
 agent lists containers, inspects at most 64 inference containers per refresh, and caches the
@@ -98,7 +100,8 @@ The snapshot's `containers` block carries one record per container:
 the model name) and `NVIDIA_VISIBLE_DEVICES` (for `gpus`) are read. Command lines are used for
 classification and the model name only.
 
-To enable it, mount the socket in `docker-compose.yml`. The mount is commented out by default:
+`docker-compose.yml` mounts the socket **by default**. Remove this mount if you do not want
+container discovery:
 
 ```yaml
 volumes:
@@ -107,7 +110,7 @@ volumes:
 
 **Security:** the Docker socket is root-equivalent on the host. The `:ro` flag does not restrict
 the Docker API, so anyone who can reach this agent's container can take over the host through
-that socket. The agent only issues GETs, but the mount itself grants full control. Mount it only
+that socket. The agent only issues GETs, but the mount itself grants full control. Keep it only
 on hosts where you accept that.
 
 The image runs as uid 10001. The socket is normally `root:docker` with mode 0660, so the container
@@ -168,6 +171,6 @@ error. Prometheus: `llm_gpu_port_info|hits|hits_unapproved|peer_hits`.
   name. Use `gpu_indices` for those servers.
 - The vLLM v1 EngineCore child holds the VRAM. The agent walks up to 4 parent processes to
   find the model name.
-- AMD per-process lists are not collected yet. Only `rocm-smi` and `amdsmi` device totals are reported.
+- AMD per-process lists need `amdsmi`. With `rocm-smi` only device totals are reported.
 - AMD metric names in the gateway's exporter reader are unverified. See `AMD_METRICS` in
   `src/llm_gateway/observability/collect/gpu.py`. The agent path does not depend on them.
