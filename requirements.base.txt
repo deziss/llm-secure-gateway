@@ -218,7 +218,7 @@ sqlalchemy==2.1.10
     #   sqlmodel
 sqlmodel==0.0.50
     # via llm-gateway (pyproject.toml)
-starlette==1.10.0
+starlette==1.11.2
     # via fastapi
 typing-extensions==4.16.0
     # via
