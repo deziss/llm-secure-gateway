@@ -1,12 +1,13 @@
 import secrets
 import hashlib
 import logging
-from typing import Optional
+from typing import Any, Awaitable, Callable, Optional
 from datetime import datetime, timezone, timedelta
 from sqlmodel import select
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..background import spawn
 from ..models import APIKey, APIKeyCreate
 from ..cache import TTLCache
 from .. import cache_bus
@@ -18,6 +19,46 @@ logger = logging.getLogger(__name__)
 # deployments; set TTL lower if instant revocation matters.
 _key_cache = TTLCache(ttl_seconds=60.0, max_size=2048)
 cache_bus.register("auth.key", _key_cache)
+
+# Expiry webhooks: at most one per key and kind per day. Validation misses the
+# cache about once a minute for a busy key, and must not notify each time.
+_NOTICE_TTL_S = 86400
+_notice_cache = TTLCache(ttl_seconds=_NOTICE_TTL_S, max_size=8192)
+
+
+def _is_expired(key: APIKey) -> bool:
+    return bool(key.expires_at) and datetime.now(timezone.utc).replace(tzinfo=None) > key.expires_at
+
+
+def _notify_once(kind: str, key_hash: str, send: Callable[[], Awaitable[Any]]) -> None:
+    """Send an expiry webhook in the background unless it already went out today."""
+    notice = f"{kind}:{key_hash}"
+    if _notice_cache.get(notice)[0]:
+        return
+    _notice_cache.set(notice, True)
+    spawn(_send_notice(notice, send), name=f"webhook:key_{kind}")
+
+
+async def _send_notice(notice: str, send: Callable[[], Awaitable[Any]]) -> None:
+    """Claim the notice cluster-wide when Redis is configured, then send it."""
+    try:
+        from .dataplane_sync import get_redis_client
+
+        client = await get_redis_client()
+        if client is not None and not await client.set(
+            f"gw:key-notice:{notice}", "1", nx=True, ex=_NOTICE_TTL_S
+        ):
+            return  # another replica already sent it
+    except Exception as exc:
+        logger.debug("key notice claim skipped, sending anyway: %s", exc)
+    await send()
+
+
+def _notify_expired(key_hash: str, key: APIKey) -> None:
+    from ..webhooks import notify_key_expired
+
+    prefix, owner = key.prefix, key.owner_id
+    _notify_once("expired", key_hash, lambda: notify_key_expired(prefix, owner))
 
 
 class AuthService:
@@ -67,6 +108,11 @@ class AuthService:
         # Fast path: return cached result
         hit, cached = _key_cache.get(key_hash)
         if hit:
+            # The key may have expired since it was cached.
+            if cached is not None and _is_expired(cached):
+                _key_cache.set(key_hash, None)
+                _notify_expired(key_hash, cached)
+                return None
             return cached  # may be None (negative cache)
 
         # Slow path: DB lookup
@@ -77,31 +123,19 @@ class AuthService:
             _key_cache.set(key_hash, None)
             return None
 
+        if _is_expired(key):
+            _key_cache.set(key_hash, None)
+            _notify_expired(key_hash, key)
+            return None
+
         if key.expires_at:
-            now = datetime.now(timezone.utc).replace(tzinfo=None)
-            if now > key.expires_at:
-                _key_cache.set(key_hash, None)
-                # Fire expired webhook (non-blocking)
-                try:
-                    import asyncio
-                    from ..webhooks import notify_key_expired
-                    asyncio.get_running_loop().create_task(
-                        notify_key_expired(key.prefix, key.owner_id)
-                    )
-                except (RuntimeError, Exception):
-                    pass
-                return None
             # Warn if expiring within 7 days
-            days_left = (key.expires_at - now).days
+            days_left = (key.expires_at - datetime.now(timezone.utc).replace(tzinfo=None)).days
             if 0 < days_left <= 7:
-                try:
-                    import asyncio
-                    from ..webhooks import notify_key_expiring
-                    asyncio.get_running_loop().create_task(
-                        notify_key_expiring(key.prefix, key.owner_id, days_left)
-                    )
-                except (RuntimeError, Exception):
-                    pass
+                from ..webhooks import notify_key_expiring
+
+                prefix, owner = key.prefix, key.owner_id
+                _notify_once("expiring", key_hash, lambda: notify_key_expiring(prefix, owner, days_left))
 
         _key_cache.set(key_hash, key)
         return key
@@ -202,14 +236,12 @@ class AuthService:
         _key_cache.invalidate(old_key_hash)
         cache_bus.publish_invalidation("auth.key", old_key_hash)
 
-        try:
-            import asyncio
-            from ..webhooks import notify_key_rotated
-            asyncio.get_running_loop().create_task(
-                notify_key_rotated(old_prefix, new.prefix, old_owner, grace, auto=False)
-            )
-        except (RuntimeError, Exception):
-            pass
+        from ..webhooks import notify_key_rotated
+
+        spawn(
+            notify_key_rotated(old_prefix, new.prefix, old_owner, grace, auto=False),
+            name="webhook:key_rotated",
+        )
 
         return raw_new, new, old
 

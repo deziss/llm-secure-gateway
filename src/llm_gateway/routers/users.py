@@ -262,14 +262,10 @@ async def revoke_user_sessions(
     session: AsyncSession = Depends(get_session),
     user=Depends(require_admin),
 ) -> dict:
-    import json
-    import time
     from sqlalchemy import select
     from .. import cache_bus
     from ..audit import get_audit_logger
-    from ..auth.models import _utcnow
-    from ..auth.users import USER_SESSION_REVOKED_AT_KEY
-    from ..models import SystemSetting
+    from ..auth.users import USER_SESSION_REVOKED_AT_KEY, mark_user_sessions_revoked
     from ..services.config_service import _settings_cache
 
     try:
@@ -281,29 +277,7 @@ async def revoke_user_sessions(
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    stmt = select(SystemSetting).where(SystemSetting.key == USER_SESSION_REVOKED_AT_KEY)
-    bind = session.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
-    row = (await session.execute(stmt)).scalar_one_or_none()
-    revoked_map: dict = {}
-    if row is not None and row.value:
-        try:
-            parsed = json.loads(row.value)
-            if isinstance(parsed, dict):
-                revoked_map = parsed
-        except ValueError:
-            revoked_map = {}
-
-    revoked_at = int(time.time())
-    revoked_map[str(user_uuid)] = revoked_at
-    serialized = json.dumps(revoked_map)
-    if row is None:
-        session.add(SystemSetting(key=USER_SESSION_REVOKED_AT_KEY, value=serialized))
-    else:
-        row.value = serialized
-        row.updated_at = _utcnow()
-        session.add(row)
+    revoked_at = await mark_user_sessions_revoked(session, user_uuid)
     await session.commit()
     _settings_cache.invalidate(USER_SESSION_REVOKED_AT_KEY)
     cache_bus.publish_invalidation("config.settings", USER_SESSION_REVOKED_AT_KEY)

@@ -1,5 +1,16 @@
 # Upgrade Guide
 
+## Unreleased: required production secrets & admin password handling
+
+No database migration required.
+
+- **`docker-compose.prod.yml` has no default passwords.** It refuses to start until `.env` sets `POSTGRES_PASSWORD`, `DEFAULT_ADMIN_EMAIL` and `DEFAULT_ADMIN_PASSWORD`. If you relied on the old defaults, your existing database still uses them:
+  - Postgres reads `POSTGRES_PASSWORD` only when it creates the volume. Run `ALTER USER gateway PASSWORD '<new>';` in the `postgres` container first, then set the same value in `.env`.
+  - If the admin password was `admin123`, change it in the UI or with the script below.
+- **`REPLICATION_PASSWORD` has no default.** Set it to use `--profile replica`. If your `replicator` role still has the password `replicator`, run `ALTER ROLE replicator PASSWORD '<new>';`. With an existing replica, update the password in its `primary_conninfo` too.
+- **`DEFAULT_ADMIN_PASSWORD` only creates the account.** Changing it in `.env` no longer changes the stored password at startup. To apply it: `docker compose -f docker-compose.prod.yml run --rm gateway-1 python scripts/reset_admin_password.py` (also signs out that user's sessions).
+- **Compose healthchecks use `/health/ready`**, so a gateway shows `unhealthy` while Postgres, or Redis when `REDIS_URL` is set, is down.
+
 ## Upgrading to `3.6.0`: Inference Intelligence Agent, Context Integrity Engine & Transfer Lineage
 
 No database migration required (`alembic_version` remains at `037_context_2_hierarchy`). Rebuild/restart `gateway` and `llm-gpu-agent` (optional).

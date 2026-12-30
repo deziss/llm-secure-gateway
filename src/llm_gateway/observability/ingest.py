@@ -116,6 +116,72 @@ def reset_ingest_state() -> None:
         _last_ack_seq.clear()
 
 
+# Claim a seq cluster-wide: returns the stored seq when it is already covered,
+# else stores the new one and returns nil.
+_CLAIM_LUA = """
+local cur = redis.call('GET', KEYS[1])
+if cur and tonumber(ARGV[1]) <= tonumber(cur) then return cur end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return false
+"""
+_RELEASE_LUA = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
+_ACK_KEY_PREFIX = "gw:obs:ingest:seq:"
+# Seqs are wall-clock milliseconds. A short TTL covers retries, yet lets a host
+# whose clock was set back recover instead of being ignored until it catches up.
+_ACK_TTL_S = 3600
+
+
+def _remember_seq(ack_key: str, seq: int) -> None:
+    """Store ``seq`` locally, evicting the oldest hosts. Caller holds ``_ack_lock``."""
+    _last_ack_seq[ack_key] = seq
+    _last_ack_seq.move_to_end(ack_key)
+    while len(_last_ack_seq) > MAX_TRACKED_HOSTS:
+        _last_ack_seq.popitem(last=False)
+
+
+async def _ack_redis(script: str, ack_key: str, *args: Any) -> Any:
+    """Run an ack script, or return None when Redis is absent or failing."""
+    try:
+        client = await poller._get_redis()
+        if client is None:
+            return None
+        return await asyncio.wait_for(
+            client.eval(script, 1, f"{_ACK_KEY_PREFIX}{ack_key}", *args), timeout=1.0
+        )
+    except Exception:
+        logger.debug("ingest: shared seq check unavailable, using local state", exc_info=True)
+        return None
+
+
+async def _claim_seq(ack_key: str, seq: int) -> Optional[int]:
+    """Claim a batch before processing it. Returns the acknowledged seq for a duplicate.
+
+    The claim is taken up front, so two concurrent deliveries of one batch cannot
+    both be processed. Redis extends this across replicas and restarts; without it
+    the check is per process.
+    """
+    with _ack_lock:
+        prev = _last_ack_seq.get(ack_key)
+        if prev is not None and seq <= prev:
+            _last_ack_seq.move_to_end(ack_key)
+            return prev
+        _remember_seq(ack_key, seq)
+    held = await _ack_redis(_CLAIM_LUA, ack_key, seq, _ACK_TTL_S)
+    if held is None:
+        return None
+    with _ack_lock:
+        _remember_seq(ack_key, max(int(held), _last_ack_seq.get(ack_key, 0)))
+    return int(held)
+
+
+async def _release_seq(ack_key: str, seq: int) -> None:
+    """Undo a claim whose batch failed, so the agent's retry is processed."""
+    with _ack_lock:
+        if _last_ack_seq.get(ack_key) == seq:
+            del _last_ack_seq[ack_key]
+    await _ack_redis(_RELEASE_LUA, ack_key, seq)
+
+
 # --------------------------------------------------------------------------- #
 # Payload schemas
 # --------------------------------------------------------------------------- #
@@ -363,6 +429,72 @@ async def _over_gpu_quota(session: AsyncSession, name: str) -> bool:
     return name not in allowed
 
 
+async def _apply_batch(host_record: dict[str, Any], payload: IngestPayload) -> None:
+    """Update live state, metrics and the shared host snapshot from one batch."""
+    host_name = host_record["name"]
+    samples_dicts = [s.model_dump() for s in payload.samples]
+    samples_with_gpus = [
+        (sample, gpu_mod.parse_agent(sample, host_name))
+        for sample in samples_dicts
+    ]
+    latest_sample, latest_gpus = samples_with_gpus[-1]
+    fetched_at = _iso_now()
+
+    if host_record["kind"] == "node":
+        # Sample fields first: the gateway-owned identity/status keys below must
+        # win, so a pushed sample cannot rename itself or fake its status.
+        node_state = {
+            **{k: v for k, v in latest_sample.items() if k not in ("seq", "ts")},
+            "name": host_name,
+            "source": host_record.get("source") or "linux_agent",
+            "url": host_record.get("url") or "",
+            "enabled": True,
+            "status": "ok",
+            "error": None,
+            "mode": "push",
+            "agent_version": payload.agent_version,
+            "fetched_at": fetched_at,
+        }
+        poller._nodes[host_name] = node_state
+        poller._revision += 1
+        _record_node_sample(host_name, latest_sample)
+        await _publish_push_host(host_name, node_state, kind="node")
+    else:
+        host_state = {
+            "name": host_name,
+            "source": host_record.get("source") or "agent",
+            "url": host_record.get("url") or "",
+            "enabled": True,
+            "status": "ok",
+            "error": None,
+            "mode": "push",
+            "agent_version": payload.agent_version,
+            "fetched_at": fetched_at,
+            "gpus": latest_gpus,
+            "engines": latest_sample.get("engines") or [],
+            "engines_error": latest_sample.get("engines_error"),
+            "port_access": latest_sample.get("port_access"),
+            "containers": latest_sample.get("containers"),
+        }
+        poller._hosts[host_name] = host_state
+        if poller._targets:
+            gpu_mod.attribute_processes(poller._targets, list(poller._hosts.values()))
+            if poller._servers:
+                gpu_mod.publish_deploy_flags(poller._targets, list(poller._servers.values()))
+        poller._revision += 1
+        _record_hw_samples(host_name, samples_with_gpus)
+        try:
+            from ..services import port_access_service
+
+            port_access_service.record_background_snapshot(
+                list(poller._hosts.values()),
+                list(poller._servers.values()),
+            )
+        except Exception:
+            logger.debug("ingest: port_access background trace recording skipped", exc_info=True)
+        await _publish_push_host(host_name, host_state)
+
+
 # --------------------------------------------------------------------------- #
 # Route
 # --------------------------------------------------------------------------- #
@@ -427,85 +559,21 @@ async def ingest_agent_push(
         raise HTTPException(status_code=403, detail="Token does not match payload host")
 
     recommended_interval = _recommended_interval()
-    with _ack_lock:
-        # Keyed by kind too: a GPU host and a node host may share a name.
-        ack_key = f"{host_record['kind']}:{host_name}"
-        prev_seq = _last_ack_seq.get(ack_key)
-        if prev_seq is not None and payload.seq <= prev_seq:
-            _last_ack_seq.move_to_end(ack_key)
-            return {
-                "ack_seq": prev_seq,
-                "next_interval_s": recommended_interval,
-                "deduplicated": True,
-            }
-
-    samples_dicts = [s.model_dump() for s in payload.samples]
-    samples_with_gpus = [
-        (sample, gpu_mod.parse_agent(sample, host_name))
-        for sample in samples_dicts
-    ]
-    latest_sample, latest_gpus = samples_with_gpus[-1]
-    fetched_at = _iso_now()
-
-    if host_record["kind"] == "node":
-        # Sample fields first: the gateway-owned identity/status keys below must
-        # win, so a pushed sample cannot rename itself or fake its status.
-        node_state = {
-            **{k: v for k, v in latest_sample.items() if k not in ("seq", "ts")},
-            "name": host_name,
-            "source": host_record.get("source") or "linux_agent",
-            "url": host_record.get("url") or "",
-            "enabled": True,
-            "status": "ok",
-            "error": None,
-            "mode": "push",
-            "agent_version": payload.agent_version,
-            "fetched_at": fetched_at,
+    # Keyed by kind too: a GPU host and a node host may share a name.
+    ack_key = f"{host_record['kind']}:{host_name}"
+    acked = await _claim_seq(ack_key, payload.seq)
+    if acked is not None:
+        return {
+            "ack_seq": acked,
+            "next_interval_s": recommended_interval,
+            "deduplicated": True,
         }
-        poller._nodes[host_name] = node_state
-        poller._revision += 1
-        _record_node_sample(host_name, latest_sample)
-        await _publish_push_host(host_name, node_state, kind="node")
-    else:
-        host_state = {
-            "name": host_name,
-            "source": host_record.get("source") or "agent",
-            "url": host_record.get("url") or "",
-            "enabled": True,
-            "status": "ok",
-            "error": None,
-            "mode": "push",
-            "agent_version": payload.agent_version,
-            "fetched_at": fetched_at,
-            "gpus": latest_gpus,
-            "engines": latest_sample.get("engines") or [],
-            "engines_error": latest_sample.get("engines_error"),
-            "port_access": latest_sample.get("port_access"),
-            "containers": latest_sample.get("containers"),
-        }
-        poller._hosts[host_name] = host_state
-        if poller._targets:
-            gpu_mod.attribute_processes(poller._targets, list(poller._hosts.values()))
-            if poller._servers:
-                gpu_mod.publish_deploy_flags(poller._targets, list(poller._servers.values()))
-        poller._revision += 1
-        _record_hw_samples(host_name, samples_with_gpus)
-        try:
-            from ..services import port_access_service
 
-            port_access_service.record_background_snapshot(
-                list(poller._hosts.values()),
-                list(poller._servers.values()),
-            )
-        except Exception:
-            logger.debug("ingest: port_access background trace recording skipped", exc_info=True)
-        await _publish_push_host(host_name, host_state)
-
-    with _ack_lock:
-        _last_ack_seq[ack_key] = payload.seq
-        _last_ack_seq.move_to_end(ack_key)
-        while len(_last_ack_seq) > MAX_TRACKED_HOSTS:
-            _last_ack_seq.popitem(last=False)
+    try:
+        await _apply_batch(host_record, payload)
+    except BaseException:
+        await _release_seq(ack_key, payload.seq)
+        raise
 
     return {
         "ack_seq": payload.seq,

@@ -98,7 +98,7 @@ services:
     environment:
       # Migrations always run against the primary. Safe to run from several
       # hosts at once: alembic takes a Postgres advisory lock.
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/gateway_db}
     depends_on:
       postgres:
         condition: service_healthy
@@ -178,7 +178,7 @@ services:
     # take effect, and UPGRADE.md's high-throughput path assumes uvloop.
     # Database (docs/SCALING.md). DATABASE_URL may list several hosts for HA:
     #   postgresql+asyncpg://gateway:pw@/gateway_db?host=pg-a:5432&host=pg-b:5432
-    - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db}
+    - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://gateway:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/gateway_db}
     - PGBOUNCER_URL=${PGBOUNCER_URL:-}
     # Read replica for dashboards/history/lists (profile "replica"):
     #   DATABASE_READ_URL=postgresql+asyncpg://gateway:pw@postgres-replica:5432/gateway_db
@@ -213,8 +213,8 @@ services:
     - AUTH_SECRET=${AUTH_SECRET}
     - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     - BASE_URL=${BASE_URL:-}
-    - DEFAULT_ADMIN_EMAIL=${DEFAULT_ADMIN_EMAIL:-admin@example.com}
-    - DEFAULT_ADMIN_PASSWORD=${DEFAULT_ADMIN_PASSWORD:-admin123}
+    - DEFAULT_ADMIN_EMAIL=${DEFAULT_ADMIN_EMAIL:?set DEFAULT_ADMIN_EMAIL in .env}
+    - DEFAULT_ADMIN_PASSWORD=${DEFAULT_ADMIN_PASSWORD:?set DEFAULT_ADMIN_PASSWORD in .env}
     - SMTP_HOST=${SMTP_HOST:-localhost}
     - SMTP_PORT=${SMTP_PORT:-587}
     - SMTP_USER=${SMTP_USER:-}
@@ -228,12 +228,12 @@ services:
         condition: service_completed_successfully
     extra_hosts:
     - "host.docker.internal:host-gateway"
-    # The runtime image is Debian slim: no curl/wget. Probe /health (which runs
-    # `SELECT 1`, so it also proves DB connectivity) with the stdlib.
+    # The runtime image is Debian slim: no curl/wget. Probe
+    # /health/ready, which returns 503 when the DB (or a configured Redis) is down.
     healthcheck: &gw-health
-      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"]
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5).status == 200 else 1)"]
       interval: 10s
-      timeout: 5s
+      timeout: 6s
       retries: 3
       start_period: 20s
     # Give in-flight requests (LLM streams can be long) time to finish; nginx
@@ -258,8 +258,8 @@ services:
         condition: service_completed_successfully
     extra_hosts:
     - "host.docker.internal:host-gateway"
-    # The runtime image is Debian slim: no curl/wget. Probe /health (which runs
-    # `SELECT 1`, so it also proves DB connectivity) with the stdlib.
+    # The runtime image is Debian slim: no curl/wget. Probe
+    # /health/ready, which returns 503 when the DB (or a configured Redis) is down.
     healthcheck: *gw-health
     stop_grace_period: 120s
     restart: unless-stopped
@@ -272,11 +272,11 @@ services:
     container_name: llm-gateway-postgres
     environment:
       POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: gateway_db
       # Used by deploy/postgres/10-replication.sh on a fresh volume to create
-      # the `replicator` role for the optional read replica.
-      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+      # the `replicator` role for the optional read replica. Empty = no role.
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-}
     # Keep enough WAL for a replica that restarts or falls behind briefly.
     command: ["postgres", "-c", "wal_keep_size=512MB"]
     volumes:
@@ -305,7 +305,7 @@ services:
     environment:
       PRIMARY_HOST: postgres
       PRIMARY_PORT: "5432"
-      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-}
     volumes:
     - postgres19_replica_data:/var/lib/postgresql
     - ./deploy/postgres/replica-entrypoint.sh:/replica-entrypoint.sh:ro
@@ -364,7 +364,7 @@ services:
     container_name: llm-gateway-pgbouncer
     profiles: ["pgbouncer"]
     environment:
-      DATABASE_URL: postgres://gateway:${POSTGRES_PASSWORD:-password}@postgres:5432/gateway_db
+      DATABASE_URL: postgres://gateway:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/gateway_db
       # Transaction pooling: the gateway disables asyncpg statement caching
       # and keeps session-level locks on a direct DATABASE_URL connection.
       POOL_MODE: transaction
