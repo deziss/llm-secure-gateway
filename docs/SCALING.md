@@ -51,7 +51,7 @@ Since 2.2.1, a follower that cannot read the leader's snapshot (no Redis, Redis 
 | `DB_POOL_TIMEOUT` | `5` | Wait seconds before pool timeout (`1–300`). |
 | `DB_POOL_RECYCLE` | `1800` | Recycle seconds (`30–86400`). |
 | `DB_CREATE_ALL` | `false` | Force `create_all` at startup (leave `false` on migrated DBs). |
-| `REPLICATION_PASSWORD` | `replicator` | Replication role password (**change it**). |
+| `REPLICATION_PASSWORD` | empty | Replication role password. Required for `--profile replica`; the role is not created without it. |
 | `LICENCIA_HARDWARE_ID` | unset | Pin license seat ID (recommended for multi-replica). |
 
 Compose-only pass-through in `docker-compose.prod.yml`: `POSTGRES_PASSWORD`, `REDIS_URL`, `DATABASE_URL`, `DATABASE_READ_URL`, `DB_POOL_*`, `GATEWAY_REPLICAS`, `REPLICATION_PASSWORD`. `docker-compose.yml` passes `DATABASE_READ_URL`, `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`.

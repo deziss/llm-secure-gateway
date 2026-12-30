@@ -6,7 +6,7 @@ set -eu
 
 : "${PRIMARY_HOST:=postgres}"
 : "${PRIMARY_PORT:=5432}"
-: "${REPLICATION_PASSWORD:=replicator}"
+: "${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD to the replicator role password}"
 PGDATA="${PGDATA:-/var/lib/postgresql/19/docker}"
 
 mkdir -p "$PGDATA"

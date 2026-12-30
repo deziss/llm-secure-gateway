@@ -149,12 +149,9 @@ class CircuitBreaker:
             c["state"] = "open"
             logger.warning("Circuit OPEN for %s after %d failures", url, c["failures"])
             # Fire webhook (non-blocking)
-            try:
-                loop = asyncio.get_running_loop()
-                from .webhooks import notify_backend_down
-                loop.create_task(notify_backend_down(backend_name or url, url))
-            except RuntimeError:
-                pass
+            from .background import spawn
+            from .webhooks import notify_backend_down
+            spawn(notify_backend_down(backend_name or url, url), name="webhook:backend_down")
 
     def get_status(self) -> dict[str, str]:
         """Return {url: state} for monitoring."""

@@ -49,6 +49,7 @@ docker compose up -d
 For production (with GPU agent, Redis, and context Redis):
 
 ```bash
+# Also set POSTGRES_PASSWORD in .env; the production file has no default passwords.
 docker compose -f docker-compose.prod.yml --profile gpu --profile redis --profile context-redis up -d --build
 ```
 
@@ -93,7 +94,7 @@ curl -X POST http://localhost:6130/v1/chat/completions \
 | `DATABASE_URL` | Yes | `postgresql+asyncpg://...` | PostgreSQL connection string |
 | `ENCRYPTION_KEY` | Yes | — | Fernet key for secrets at rest (`GATEWAY_SECRET_KEY` overrides) |
 | `AUTH_SECRET` | Yes | — | JWT session signing secret |
-| `DEFAULT_ADMIN_EMAIL` / `DEFAULT_ADMIN_PASSWORD` | Yes | — | Initial admin account |
+| `DEFAULT_ADMIN_EMAIL` / `DEFAULT_ADMIN_PASSWORD` | Yes | — | Initial admin account. Used only to create it; later changes need `python scripts/reset_admin_password.py` |
 | `REDIS_URL` | No | — | Distributed rate limits, cache, invalidation, leader lease (required for >1 replica) |
 | `ROUTING_STRATEGY` | No | — | `prefix_aware`, `gpu_aware`, `least_busy`, `cost_aware`, `weighted_random` |
 | `ENABLE_TELEMETRY` | No | `false` | Opt-in OTLP/telemetry export ([TELEMETRY_GUIDE.md](TELEMETRY_GUIDE.md)) |

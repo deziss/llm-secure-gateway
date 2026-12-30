@@ -29,7 +29,6 @@ distinguish two legitimate callers behind one address.
 """
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import json
 import logging
@@ -42,6 +41,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
+from ..background import spawn
 from ..cache import TTLCache
 from .url_ledger import (
     DEFAULT_WINDOW_SECONDS,
@@ -1655,14 +1655,7 @@ async def _push_trace_to_redis(entries: list[dict[str, Any]]) -> None:
 def _schedule_trace_redis_push(entries: list[dict[str, Any]]) -> None:
     if not (os.getenv("REDIS_URL") or "").strip() or not entries:
         return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    try:
-        loop.create_task(_push_trace_to_redis(entries))
-    except Exception:
-        logger.debug("port_access: schedule redis trace push failed", exc_info=True)
+    spawn(_push_trace_to_redis(entries), name="port_access:redis_push")
 
 
 def _is_gateway_self_trace(item: dict[str, Any]) -> bool:

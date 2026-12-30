@@ -6,10 +6,18 @@
 - **GPU agent push reliability (`push.py`, `app.py`):** SIGTERM shuts down cleanly and spools samples still in memory; HTTP 413 splits the batch instead of dropping it; a full disk loses one batch instead of all of them.
 - **AMD and NVIDIA collection (`collect.py`):** `"N/A"` values from `amdsmi` no longer break sampling; MI300 power, temperature, and per-process VRAM are reported; NVML restarts after a driver reload.
 - **Inference metrics (`inference/collector.py`):** Data-parallel vLLM engines are summed, `vllm:prompt_tokens_cached_total` is read, and all of an engine's ports are tried. Ollama no longer reports its VRAM share as KV-cache utilization.
+- **Agent ingest (`observability/ingest.py`):** Batches are claimed atomically before processing, and across replicas and restarts when `REDIS_URL` is set, so a retried batch is not counted twice.
+- **Background loops (`background.py`, `main.py`):** A crashed loop restarts with backoff and shows on `/health/ready`. Shutdown waits for loops, emails and webhooks to finish before the final flushes.
+- **Fire-and-forget tasks:** Emails, webhooks and MCP connection cleanup keep a task reference, so they can no longer be garbage collected mid-run.
+- **Key expiry webhooks:** `key_expiring` and `key_expired` are sent at most once per key per day instead of on every cache miss.
+- **Health probes:** Compose healthchecks and `k8s-manifest.yaml` use `/health/ready`, since `/health` returns 200 during a DB outage.
 - **`GET /readyz`:** The body says `"ok": false` when samples are stale, matching the 503 status.
 
 ### 🔒 Security
 
+- **No default passwords in `docker-compose.prod.yml`:** `POSTGRES_PASSWORD`, `DEFAULT_ADMIN_EMAIL` and `DEFAULT_ADMIN_PASSWORD` are required. The `replicator` role is created only when `REPLICATION_PASSWORD` is set. See `UPGRADE.md` before upgrading.
+- **Admin password (`main.py`):** Startup no longer overwrites the stored admin password with `DEFAULT_ADMIN_PASSWORD`, which undid changes made in the UI. Use `scripts/reset_admin_password.py` to reset it.
+- **API key expiry (`services/auth_service.py`):** A cached key stops working when it expires instead of up to 60 seconds later.
 - **GPU agent outbound HTTP (`loopback.py`, `push.py`):** Loopback probes ignore `http_proxy` and refuse redirects; the push client no longer replays its token to a redirect target.
 
 ## [3.6.3] - 2026-12-30

@@ -42,6 +42,43 @@ def _parse_int(raw, default: int = 0) -> int:
         return default
 
 
+async def mark_user_sessions_revoked(session, user_id) -> int:
+    """Revoke every token issued to ``user_id`` so far. The caller commits.
+
+    Returns the revocation time (epoch seconds). A running gateway caches the
+    setting, so the caller should also invalidate ``config.settings``.
+    """
+    from sqlalchemy import select
+
+    from ..models import SystemSetting
+    from .models import _utcnow
+
+    stmt = select(SystemSetting).where(SystemSetting.key == USER_SESSION_REVOKED_AT_KEY)
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    revoked_map: dict = {}
+    if row is not None and row.value:
+        try:
+            parsed = json.loads(row.value)
+            if isinstance(parsed, dict):
+                revoked_map = parsed
+        except ValueError:
+            pass
+
+    revoked_at = int(time.time())
+    revoked_map[str(user_id)] = revoked_at
+    serialized = json.dumps(revoked_map)
+    if row is None:
+        session.add(SystemSetting(key=USER_SESSION_REVOKED_AT_KEY, value=serialized))
+    else:
+        row.value = serialized
+        row.updated_at = _utcnow()
+        session.add(row)
+    return revoked_at
+
+
 async def _is_token_revoked(data: dict, user: User, user_manager) -> bool:
     """Return True if the JWT is revoked by SSO-only activation or per-user revocation."""
     session = getattr(getattr(user_manager, "user_db", None), "session", None)

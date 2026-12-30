@@ -26,6 +26,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from . import protocol as p
+from ..background import spawn
 from .ssrf import PinnedTransport, SSRFError, effective_allow_private, read_capped, validate_url
 from .upstream_auth import AUTH_MODES_OAUTH
 
@@ -600,10 +601,7 @@ class McpSseTransport:
         """Close and drop all SSE sessions for ``server_id``."""
         for key in [k for k in self._sessions if k[0] == server_id]:
             session = self._sessions.pop(key)
-            try:
-                asyncio.get_running_loop().create_task(session.close())
-            except RuntimeError:
-                pass
+            spawn(session.close(), name="mcp:close_sse")
 
     async def aclose(self) -> None:
         """Close all active SSE sessions."""

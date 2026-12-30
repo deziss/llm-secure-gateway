@@ -56,13 +56,15 @@ async def create_default_admin() -> None:
             await session.commit()
             logging.getLogger(__name__).info(f"Created default admin user: {admin_email}")
         else:
-            # Sync password if DEFAULT_ADMIN_PASSWORD was updated in .env
+            # DEFAULT_ADMIN_PASSWORD only seeds a new account. Re-applying it on
+            # every boot would undo a password changed in the UI, bringing back
+            # a leaked one. Use scripts/reset_admin_password.py to reset it.
             verified, _ = helper.verify_and_update(admin_password, admin_user.hashed_password)
             if not verified:
-                admin_user.hashed_password = helper.hash(admin_password)
-                session.add(admin_user)
-                await session.commit()
-                logging.getLogger(__name__).info("Updated default admin password to match environment config.")
+                logging.getLogger(__name__).info(
+                    "Default admin password differs from DEFAULT_ADMIN_PASSWORD; keeping the stored one. "
+                    "To apply the environment value run: python scripts/reset_admin_password.py"
+                )
 
 async def flush_all_buffers() -> None:
     """Flush every pending in-memory observability buffer to Postgres.
@@ -158,67 +160,59 @@ async def lifespan(app: FastAPI):
 
     # Cross-replica cache invalidation (no-op without REDIS_URL).
     from . import cache_bus
-    cache_bus_task = cache_bus.start_subscriber()
+    from .background import drain, supervisor
+    supervisor.adopt("cache_bus", cache_bus.start_subscriber())
 
     # Start the background model federation polling loop
-    import asyncio
     from .services.federation_service import federation_loop
-    fed_task = asyncio.create_task(federation_loop())
+    supervisor.start("federation", federation_loop)
 
     # Live model-server / GPU poller (observability). Optional: the app boots without it.
-    poll_task = None
-    h1s_task = None
     try:
         from .observability.collect.poller import history_1s_publisher_loop, poller_loop
-        poll_task = asyncio.create_task(poller_loop())
-        h1s_task = asyncio.create_task(history_1s_publisher_loop())
+        supervisor.start("poller", poller_loop)
+        supervisor.start("history_1s", history_1s_publisher_loop)
     except ImportError as exc:
         logging.getLogger(__name__).warning("observability poller unavailable: %s", exc)
     # Kubernetes clusters registered for read-only inference-workload tracking.
-    k8s_task = None
     try:
         from .observability.collect.k8s import k8s_loop
-        k8s_task = asyncio.create_task(k8s_loop())
+        supervisor.start("k8s", k8s_loop)
     except ImportError as exc:
         logging.getLogger(__name__).warning("k8s workload watcher unavailable: %s", exc)
     # Integrations configured in the admin UI: apply at startup, then follow changes.
-    integ_task = None
     try:
         from .observability.export.manager import integrations_loop
-        integ_task = asyncio.create_task(integrations_loop())
+        supervisor.start("integrations", integrations_loop)
     except ImportError as exc:
         logging.getLogger(__name__).warning("integrations manager unavailable: %s", exc)
 
     # Licencia licensing initialization & periodic check-in loop
-    lic_task = None
     try:
         from .licensing.manager import start_licensing, licencia_checkin_loop
         await start_licensing()
-        lic_task = asyncio.create_task(licencia_checkin_loop())
+        supervisor.start("licencia", licencia_checkin_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("Licencia manager startup error: %s", exc)
 
     # Governance retention cleanup (audit / traces / spend metrics)
-    ret_task = None
     try:
         from .services.retention_service import retention_loop
-        ret_task = asyncio.create_task(retention_loop())
+        supervisor.start("retention", retention_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("retention service unavailable: %s", exc)
 
     # API key rotation-due sweep (keys with rotate_interval_days set)
-    rot_task = None
     try:
         from .services.rotation_service import rotation_loop
-        rot_task = asyncio.create_task(rotation_loop())
+        supervisor.start("rotation", rotation_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("rotation service unavailable: %s", exc)
 
     # Semantic prompt-validation exemplar cache refresh
-    pv_task = None
     try:
         from .services.prompt_validation_service import exemplar_refresh_loop
-        pv_task = asyncio.create_task(exemplar_refresh_loop())
+        supervisor.start("prompt_exemplars", exemplar_refresh_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("prompt validation service unavailable: %s", exc)
 
@@ -238,15 +232,13 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).debug("conman DB config load skipped: %s", exc)
 
-    ctx_task = None
     try:
         from .context.compactor import compaction_loop
-        ctx_task = asyncio.create_task(compaction_loop())
+        supervisor.start("context_compaction", compaction_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("context compaction worker unavailable: %s", exc)
 
     # Predictive GPU-aware throttling: leader-only seasonal baseline refresh every 15 min
-    throttle_task = None
     try:
         async def _seasonal_baseline_loop() -> None:
             log = logging.getLogger(__name__)
@@ -265,34 +257,36 @@ async def lifespan(app: FastAPI):
                     log.warning("throttle seasonal baseline refresh skipped: %s", _exc)
                 await asyncio.sleep(900)
 
-        throttle_task = asyncio.create_task(_seasonal_baseline_loop())
+        supervisor.start("throttle_baseline", _seasonal_baseline_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("throttle baseline loop unavailable: %s", exc)
 
     # Async batched spend queue flush loop (drains when SPEND_ASYNC_FLUSH=true)
-    spend_task = None
     try:
         from .services.spend_service import spend_flush_loop
-        spend_task = asyncio.create_task(spend_flush_loop())
+        supervisor.start("spend_flush", spend_flush_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("spend flush loop unavailable: %s", exc)
 
     # Control-plane -> Rust data-plane Redis snapshot sync & usage stream consumer
-    dp_task = None
     try:
         from .services.dataplane_sync import dataplane_sync_loop
-        dp_task = asyncio.create_task(dataplane_sync_loop())
+        supervisor.start("dataplane_sync", dataplane_sync_loop)
     except Exception as exc:
         logging.getLogger(__name__).warning("dataplane sync loop unavailable: %s", exc)
 
     try:
         yield
     finally:
-        fed_task.cancel()
-        for t in (poll_task, h1s_task, k8s_task, integ_task, ret_task, rot_task, pv_task, ctx_task, throttle_task, spend_task, dp_task, cache_bus_task):
-            if t is not None:
-                t.cancel()
-        await flush_all_buffers()
+        # Wait for the loops to unwind first: one cancelled mid-flush hands its
+        # rows back to the buffer, and the final flushes below then persist them.
+        await supervisor.stop()
+        # Let pending one-off work (emails, webhooks) finish while clients are open.
+        await drain()
+        try:
+            await flush_all_buffers()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("observability shutdown flush skipped: %s", exc)
         # Batched spend writer: persist any queued billing rows before exit.
         try:
             from .services.spend_service import flush_spend_queue
@@ -310,8 +304,6 @@ async def lifespan(app: FastAPI):
             await close_upstream_client()
         except Exception as exc:
             logging.getLogger(__name__).debug("MCP upstream client close error: %s", exc)
-        if lic_task is not None:
-            lic_task.cancel()
         try:
             from .licensing.manager import stop_licensing
             await stop_licensing()
@@ -527,14 +519,17 @@ app.mount("/static", StaticFiles(directory=str(pathlib.Path(__file__).resolve().
 # Health and favicon MUST be registered before the proxy catch-all /{path:path}
 @app.get("/health")
 async def health_check() -> dict:
-    """Liveness + basic readiness check: verifies DB is reachable."""
+    """Informational status. Always 200, with ``database: down`` when the DB is unreachable.
+
+    Probes that must fail on a DB outage belong on ``/health/ready``.
+    """
     from sqlalchemy import text
     from .database import _async_session
 
     db_ok = True
     try:
         async with _async_session() as session:
-            await session.execute(text("SELECT 1"))
+            await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=_HEALTH_CHECK_TIMEOUT_S)
     except Exception:
         db_ok = False
 
@@ -607,6 +602,14 @@ async def health_ready() -> Response:
                     pass
     else:
         checks["redis"] = {"status": "skipped"}
+
+    # Informational: a crashed loop is restarted in-process, so it must not pull
+    # the replica out of rotation.
+    from .background import supervisor
+
+    failing = supervisor.failing()
+    if failing:
+        checks["background_loops"] = {"status": "restarting", "loops": ", ".join(failing)}
 
     ready = db_ok and redis_ok
     return JSONResponse(

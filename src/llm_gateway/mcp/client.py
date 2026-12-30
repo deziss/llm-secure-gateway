@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from . import protocol as p
+from ..background import spawn
 from .sse_client import McpSseTransport, SseUpstreamError
 from .ssrf import PinnedTransport, SSRFError, effective_allow_private, read_capped, validate_url
 from .stdio import McpStdioTransport, StdioUpstreamError
@@ -167,10 +168,7 @@ class McpUpstreamClient:
             return client
         for old in [k for k in self._clients if k[0] == server.id]:
             stale = self._clients.pop(old)
-            try:
-                asyncio.get_running_loop().create_task(stale.aclose())
-            except RuntimeError:
-                pass
+            spawn(stale.aclose(), name="mcp:close_client")
         allow_private = effective_allow_private(server.allow_private)
         transport = (
             self.transport_factory(server)
@@ -204,10 +202,7 @@ class McpUpstreamClient:
             pass
         for old in [k for k in self._clients if k[0] == server_id]:
             stale = self._clients.pop(old)
-            try:
-                asyncio.get_running_loop().create_task(stale.aclose())
-            except RuntimeError:
-                pass
+            spawn(stale.aclose(), name="mcp:close_client")
 
     async def aclose(self) -> None:
         await self._stdio.aclose()

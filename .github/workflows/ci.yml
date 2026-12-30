@@ -126,7 +126,13 @@ jobs:
           # `config --quiet` resolves and type-checks without dumping interpolated
           # env_file values into the job log (plain `config` does).
           docker compose -f docker-compose.yml config --quiet
-          docker compose -f docker-compose.prod.yml config --quiet
+          # Production secrets have no defaults: it must refuse to start without them.
+          if docker compose -f docker-compose.prod.yml config --quiet 2>/dev/null; then
+            echo "::error::docker-compose.prod.yml resolved without required secrets"
+            exit 1
+          fi
+          POSTGRES_PASSWORD=ci-dummy DEFAULT_ADMIN_EMAIL=ci@example.com DEFAULT_ADMIN_PASSWORD=ci-dummy \
+            docker compose -f docker-compose.prod.yml config --quiet
           docker compose -f docker-compose.test.yml config --quiet
           docker compose -f docker-compose.fresh-test.yml config --quiet
           ( cd deploy && cp .env.example .env \

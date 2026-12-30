@@ -1,10 +1,10 @@
 import logging
-import asyncio
 import aiosmtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pathlib import Path
+from ..background import spawn
 from ..config import (
     SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_TLS,
     EMAILS_FROM_EMAIL, EMAILS_FROM_NAME, ADMIN_EMAIL, APP_BASE_URL,
@@ -58,7 +58,7 @@ class EmailService:
         await self._send(user_email, subject, html)
 
     def send_welcome_email_background(self, user_email: str) -> None:
-        asyncio.create_task(self.send_welcome_email(user_email))
+        spawn(self.send_welcome_email(user_email), name="email:welcome")
 
     async def send_reset_password_email(self, user_email: str, token: str, base_url: str) -> None:
         subject = "Reset Your Password 🔑"
@@ -68,7 +68,7 @@ class EmailService:
         await self._send(user_email, subject, html)
 
     def send_reset_password_email_background(self, user_email: str, token: str, base_url: str) -> None:
-        asyncio.create_task(self.send_reset_password_email(user_email, token, base_url))
+        spawn(self.send_reset_password_email(user_email, token, base_url), name="email:reset_password")
 
     async def send_admin_alert(self, title: str, details: str) -> None:
         subject = f"🚨 Admin Alert: {title}"
@@ -77,7 +77,7 @@ class EmailService:
         await self._send(self.admin_email, subject, html)
 
     def send_admin_alert_background(self, title: str, details: str) -> None:
-        asyncio.create_task(self.send_admin_alert(title, details))
+        spawn(self.send_admin_alert(title, details), name="email:admin_alert")
 
 email_service = EmailService()
 

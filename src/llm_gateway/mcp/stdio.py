@@ -21,6 +21,7 @@ import os
 from typing import Any, Optional
 
 from . import protocol as p
+from ..background import spawn
 from .upstream_auth import decrypt_secrets
 
 logger = logging.getLogger(__name__)
@@ -563,10 +564,7 @@ class McpStdioTransport:
         proc = self._procs.pop(server_id, None)
         if proc is None:
             return
-        try:
-            asyncio.get_running_loop().create_task(proc.close())
-        except RuntimeError:
-            pass
+        spawn(proc.close(), name="mcp:close_stdio")
 
     async def aclose(self) -> None:
         """Terminate all running stdio subprocesses."""
