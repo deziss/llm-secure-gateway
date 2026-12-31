@@ -475,12 +475,14 @@ async def _apply_batch(host_record: dict[str, Any], payload: IngestPayload) -> N
             "engines_error": latest_sample.get("engines_error"),
             "port_access": latest_sample.get("port_access"),
             "containers": latest_sample.get("containers"),
+            "inference": gpu_mod.parse_inference(latest_sample),
         }
         poller._hosts[host_name] = host_state
         if poller._targets:
             gpu_mod.attribute_processes(poller._targets, list(poller._hosts.values()))
             if poller._servers:
                 gpu_mod.publish_deploy_flags(poller._targets, list(poller._servers.values()))
+                gpu_mod.apply_agent_kv(list(poller._servers.values()), list(poller._hosts.values()))
         poller._revision += 1
         _record_hw_samples(host_name, samples_with_gpus)
         try:

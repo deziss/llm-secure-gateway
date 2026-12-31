@@ -322,6 +322,14 @@ async def create_owner(
     from sqlalchemy import func, select as sa_select
     from ..licensing.entitlements import check_project_quota
 
+    # Table models are not validated by SQLModel: an unknown type would be stored and then
+    # break every later read of the projects list.
+    try:
+        owner.type = OwnerType(owner.type) if owner.type else OwnerType.USER
+    except ValueError:
+        allowed = ", ".join(t.value for t in OwnerType)
+        raise HTTPException(status_code=422, detail=f"type must be one of: {allowed}") from None
+
     active_count_res = await session.execute(
         sa_select(func.count()).select_from(Owner).where(Owner.is_active == True)
     )

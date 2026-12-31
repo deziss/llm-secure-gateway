@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -142,6 +143,32 @@ def parse_agent(obj: dict, host: str) -> list[dict]:
             xid_error=(None if g.get("xid_error") is None else (1 if g.get("xid_error") else 0)),
             processes=procs,
         ))
+    return out
+
+
+def parse_inference(obj: dict) -> list[dict]:
+    """KV-cache readings from the agent's `inference` block, one row per engine.
+
+    The agent scrapes each engine over loopback, so these exist even when the gateway cannot
+    reach the engine's /metrics. Only direct measurements in 0..1 count; estimates are dropped.
+    """
+    out = []
+    rows = (obj or {}).get("inference")
+    for snap in rows if isinstance(rows, list) else []:
+        if not isinstance(snap, dict):
+            continue
+        cache = snap.get("cache") if isinstance(snap.get("cache"), dict) else {}
+        meta = snap.get("collection") if isinstance(snap.get("collection"), dict) else {}
+        util = _num(cache.get("utilization"))
+        if util is None or not 0.0 <= util <= 1.0 or meta.get("confidence") != "direct":
+            continue
+        port = snap.get("port")
+        out.append({
+            "engine": str(snap.get("engine") or "") or None,
+            "model": str(snap.get("model") or "") or None,
+            "port": port if isinstance(port, int) else None,
+            "kv_cache_pct": round(util * 100.0, 1),
+        })
     return out
 
 
@@ -336,6 +363,98 @@ def attribute_processes(targets: list[dict], hosts: list[dict]) -> None:
                     if match:
                         p["server"] = match
                         break
+
+
+# A push host keeps its last state when it goes silent; older KV readings are not shown as live.
+INFERENCE_MAX_AGE_S = 120.0
+
+
+def _inference_rows(host: dict) -> list[dict]:
+    """The host's KV readings, or [] when the host is down or its state is stale."""
+    if host.get("status") != "ok" or not host.get("inference"):
+        return []
+    try:
+        fetched = datetime.fromisoformat(str(host.get("fetched_at")))
+        if fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return []
+    if (datetime.now(timezone.utc) - fetched).total_seconds() > INFERENCE_MAX_AGE_S:
+        return []
+    return host["inference"]
+
+
+def _url_port(url: str | None) -> int | None:
+    try:
+        return urlparse(url or "").port
+    except ValueError:
+        return None
+
+
+def _server_models(server: dict) -> list[str]:
+    names = [*(server.get("models") or []), *(server.get("model_stats") or {})]
+    for lm in server.get("loaded_models") or []:
+        names.append(lm.get("name") if isinstance(lm, dict) else lm)
+    return [n for n in names if isinstance(n, str) and n]
+
+
+def _kv_rows_for(server: dict, host: dict, neighbours: list[dict]) -> list[dict]:
+    """The readings that belong to one server: by port, else by model, else the only pair."""
+    rows = _inference_rows(host)
+    url = server.get("url") or server.get("base_url")
+    # Compare ports only when the server is addressed on this host, not through a proxy.
+    if _hostname(url) and _hostname(url) == _hostname(host.get("url")):
+        by_port = [r for r in rows if r.get("port") and r["port"] == _url_port(url)]
+        if by_port:
+            return by_port
+
+    def claims(srv: dict, row: dict) -> bool:
+        return any(_same_model(row.get("model") or "", m) for m in _server_models(srv))
+
+    mine = [r for r in rows if claims(server, r)]
+    if mine:
+        # Two servers with the same model: without a port match, whose reading is it?
+        shared = any(claims(other, r) for other in neighbours for r in mine)
+        return [] if shared else mine
+    return rows if len(rows) == 1 and not neighbours else []
+
+
+def apply_agent_kv(servers: list[dict], hosts: list[dict]) -> None:
+    """Fill kv_cache_pct from the GPU agent where the gateway's own scrape has none.
+
+    The gateway's scrape always wins. A value filled here is marked kv_cache_source="agent"
+    and is recomputed on every call, so it disappears when the agent stops reporting it.
+    """
+    by_name = {h.get("name"): h for h in hosts}
+    placed = [(s, effective_host(s, hosts)) for s in servers]
+    for srv, host_name in placed:
+        stats = srv.get("model_stats") or {}
+        if srv.get("kv_cache_source") == "agent":
+            srv["kv_cache_pct"] = None
+            srv["kv_cache_source"] = None
+            stats = {m: {**st, "kv_cache_pct": None, "kv_cache_source": None}
+                     if st.get("kv_cache_source") == "agent" else st for m, st in stats.items()}
+            srv["model_stats"] = stats
+        host = by_name.get(host_name) if host_name else None
+        if host is None or srv.get("kv_cache_pct") is not None:
+            continue
+        neighbours = [s for s, name in placed if name == host_name and s is not srv]
+        rows = _kv_rows_for(srv, host, neighbours)
+        if not rows:
+            continue
+
+        def mean(found: list[dict]) -> float | None:
+            return round(sum(r["kv_cache_pct"] for r in found) / len(found), 1) if found else None
+
+        srv["kv_cache_pct"] = mean(rows)
+        srv["kv_cache_source"] = "agent"
+        filled = {}
+        for m, st in stats.items():
+            own = [r for r in rows if _same_model(r.get("model") or "", m)]
+            value = mean(own or (rows if len(stats) == 1 else []))
+            filled[m] = st if st.get("kv_cache_pct") is not None or value is None else \
+                {**st, "kv_cache_pct": value, "kv_cache_source": "agent"}
+        srv["model_stats"] = filled
 
 
 def server_gpus(server: dict, hosts: list[dict]) -> tuple[list[dict], str]:

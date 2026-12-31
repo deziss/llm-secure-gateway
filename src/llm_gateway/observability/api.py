@@ -168,7 +168,9 @@ def _notes_with_deploy(srv: dict) -> dict:
     they hedge about the engine version. Once the agent answers, the efficiency notes are
     recomputed with the real launch settings; every other note is left exactly as scraped.
     """
-    notes = srv.get("metric_notes") or {}
+    notes = dict(srv.get("metric_notes") or {})
+    if srv.get("kv_cache_pct") is not None:
+        notes.pop("kv_cache_pct", None)
     if srv.get("deploy_prefix_caching") is None and srv.get("deploy_spec_decode") is None:
         return notes
     recomputed = servers_mod.metric_notes(srv.get("server_type") or srv.get("kind"), srv, srv)
@@ -425,6 +427,8 @@ async def build_payload(overrides: dict[str, list[str]]) -> dict:
     if pushed is not None:
         hosts = _merge_fresher(hosts, pushed[0])
         nodes = _merge_fresher(nodes, pushed[1])
+    # Again after the merge: the agent may have pushed to another replica.
+    gpu_mod.apply_agent_kv(servers, hosts)
     instance = _instance()
     local_models = _local_models()
     process = _local_process()

@@ -11,6 +11,7 @@ successful scrape of the same server, so the first scrape reports None.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from typing import Any, Awaitable, Callable
@@ -38,7 +39,7 @@ NOTES = {
         "eff_spec_accept_pct": "Ollama publishes no speculative-decoding counters",
     },
     "llamacpp": {
-        "kv_cache_pct": "llama.cpp exposes no KV-cache metric (use the llama-server cache stats)",
+        "kv_cache_pct": "This llama.cpp build exposes no llamacpp:kv_cache_usage_ratio (newer builds removed it)",
         "itl_ms": "Inter-token latency needs vLLM, or gateway SSE deltas on streaming responses",
         "server_tok_s": "Instantaneous rate needs --metrics on llama-server",
         "eff_prefix_hit_pct": "llama.cpp publishes its prompt-cache hits only on /slots, not as a measurable ratio",
@@ -121,6 +122,8 @@ def metric_notes(server_type: str | None, stat: dict | None = None,
             notes["eff_spec_accept_pct"] = NOTE_SPEC_ON_NO_COUNTERS
         else:
             notes["eff_spec_accept_pct"] = NOTE_SPEC_OFF
+    if stat.get("kv_cache_pct") is not None:
+        notes.pop("kv_cache_pct", None)
     return notes
 
 # name -> (previous scrape time, generation counter, prompt counter)
@@ -327,6 +330,16 @@ def _by_label(samples: list, name: str, label: str) -> dict[str, float]:
     return out
 
 
+def _kv_pct(samples: list, **match: str) -> float | None:
+    """vLLM KV-cache usage in percent. The gauge has one 0..1 series per engine core, so
+    data-parallel deployments are averaged; a sum would pass 100%."""
+    for name in ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"):
+        vals = [s.value for s in promtext.select(samples, name, **match) if math.isfinite(s.value)]
+        if vals:
+            return 100.0 * sum(vals) / len(vals)
+    return None
+
+
 def _by_label_names(samples: list, names: tuple[str, ...], label: str) -> dict[str, float]:
     """_by_label for renamed metric families: first name with any sample wins."""
     for name in names:
@@ -523,7 +536,6 @@ def parse_vllm_samples(target: dict, samples: list, now: float) -> dict[str, Any
     """
     if _is_router(samples):
         return _scrape_router(target, samples, now)
-    kv = promtext.total(samples, "vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")  # 0..1 ratio
     gen = promtext.total(samples, "vllm:generation_tokens_total")
     prompt = promtext.total(samples, "vllm:prompt_tokens_total")
     gen_s, prompt_s = _rate(target["name"], now, gen, prompt)
@@ -532,8 +544,6 @@ def parse_vllm_samples(target: dict, samples: list, now: float) -> dict[str, Any
     model_stats: dict[str, dict[str, Any]] = {}
     gen_by = _by_label(samples, "vllm:generation_tokens_total", "model_name")
     req_by = _by_label(samples, "vllm:request_success_total", "model_name")
-    kv_by = _by_label(samples, "vllm:kv_cache_usage_perc", "model_name") or \
-        _by_label(samples, "vllm:gpu_cache_usage_perc", "model_name")
     run_by = _by_label(samples, "vllm:num_requests_running", "model_name")
     wait_by = _by_label(samples, "vllm:num_requests_waiting", "model_name")
     for m in sorted(set(run_by) | set(gen_by)):
@@ -544,7 +554,7 @@ def parse_vllm_samples(target: dict, samples: list, now: float) -> dict[str, Any
             "waiting": _int(wait_by.get(m)),
             "out_tok_s": _series_rate(target["name"], "gen", m, now, gen_by.get(m)),
             "itl_ms": None,
-            "kv_cache_pct": kv_by[m] * 100.0 if kv_by.get(m) is not None else None,
+            "kv_cache_pct": _kv_pct(samples, model_name=m),
             "engines": 1,
             **estats,
         }
@@ -552,7 +562,7 @@ def parse_vllm_samples(target: dict, samples: list, now: float) -> dict[str, Any
         "kind": "vllm",
         "running": _int(promtext.total(samples, "vllm:num_requests_running")),
         "waiting": _int(promtext.total(samples, "vllm:num_requests_waiting")),
-        "kv_cache_pct": kv * 100.0 if kv is not None else None,
+        "kv_cache_pct": _kv_pct(samples),
         "gen_tok_s": gen_s,
         "prompt_tok_s": prompt_s,
         "loaded_models": [{"name": m} for m in sorted(model_stats)],
@@ -568,10 +578,11 @@ async def scrape_llamacpp(client: httpx.AsyncClient, target: dict, now: float) -
     try:
         samples = promtext.parse((await _get(client, f"{root}/metrics", key)).text)
         if any(s.name.startswith("llamacpp:") for s in samples):
+            ratio = promtext.total(samples, "llamacpp:kv_cache_usage_ratio")
             return {
                 "running": _int(promtext.total(samples, "llamacpp:requests_processing")),
                 "waiting": _int(promtext.total(samples, "llamacpp:requests_deferred")),
-                "kv_cache_pct": None,
+                "kv_cache_pct": round(ratio * 100.0, 1) if ratio is not None and 0 <= ratio <= 1 else None,
                 "gen_tok_s": promtext.total(samples, "llamacpp:predicted_tokens_seconds"),
                 "prompt_tok_s": None,
                 "loaded_models": [],
@@ -710,7 +721,13 @@ async def scrape_server(client: httpx.AsyncClient, target: dict, now: float | No
     except httpx.TimeoutException:
         stat["error"] = "timeout"
     except httpx.HTTPStatusError as e:
-        stat["error"] = f"HTTP {e.response.status_code}"
+        code = e.response.status_code
+        if code in (404, 405, 501):
+            # It answered: the server is up, it just publishes no metrics at this URL.
+            stat["status"] = "unsupported"
+            stat["error"] = f"no metrics endpoint (HTTP {code}); set the server's metrics URL"
+        else:
+            stat["error"] = f"HTTP {code}"
     except httpx.HTTPError as e:
         stat["error"] = str(e)[:200] or type(e).__name__
     except (ValueError, TypeError, AttributeError) as e:

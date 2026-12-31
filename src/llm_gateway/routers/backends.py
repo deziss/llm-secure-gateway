@@ -369,6 +369,9 @@ async def update_backend(
             if "provider_id" in updates and "backend_type" not in updates:
                 updates["backend_type"] = BackendType(spec.backend_type)
         else:
+            # Removing the preset removes its credentials too, unless new ones came with it.
+            if existing.provider_id and "provider_secrets" not in updates:
+                secrets_raw = None
             updates.update(provider_id=None, provider_secrets=secrets_raw,
                            provider_config=updates.get("provider_config") or {})
     old_type = getattr(existing.backend_type, "value", str(existing.backend_type))
