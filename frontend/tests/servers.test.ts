@@ -247,3 +247,12 @@ test("deployment map round-trips and stored secret names are read from the maske
   expect(form.providerConfig).toEqual({ region: "eu-west-1" });
   expect(form.deployments).toEqual([{ model: "m", deployment: "d" }]);
 });
+
+test("removing the provider preset is sent; a server without one is left alone", () => {
+  const form = { ...EMPTY_FORM, name: "a", baseUrl: "a:1" };
+  expect(toUpdatePayload(form, undefined, true)).toMatchObject({
+    provider_id: null,
+    provider_config: {},
+  });
+  expect(toUpdatePayload(form)).not.toHaveProperty("provider_id");
+});

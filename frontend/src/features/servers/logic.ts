@@ -391,7 +391,7 @@ export function toCreatePayload(v: ServerFormValues, spec?: ProviderSpec) {
  * Edit body. A blank key is omitted (keeps the stored key). Blank engine URLs are
  * sent as null so the server clears them.
  */
-export function toUpdatePayload(v: ServerFormValues, spec?: ProviderSpec) {
+export function toUpdatePayload(v: ServerFormValues, spec?: ProviderSpec, hadProvider = false) {
   const body: Record<string, unknown> = {
     backend_type: v.backendType,
     base_url: normalizeBaseUrl(v.baseUrl),
@@ -410,6 +410,10 @@ export function toUpdatePayload(v: ServerFormValues, spec?: ProviderSpec) {
     body.provider_config = config;
     // Only typed secrets are sent; the gateway keeps every other stored value.
     if (Object.keys(secrets).length) body.provider_secrets = secrets;
+  } else if (hadProvider) {
+    // Absent keys mean "unchanged", so removing the preset has to be said.
+    body.provider_id = null;
+    body.provider_config = {};
   }
   return body;
 }

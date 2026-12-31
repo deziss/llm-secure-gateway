@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { NAV } from "@/app/shell/nav";
 import type { UIContext } from "@/features/session/api";
@@ -121,5 +121,54 @@ describe("Navigation IA & AppShell", () => {
     );
     expect(screen.queryByRole("link", { name: "Models" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Data sources" })).not.toBeInTheDocument();
+  });
+
+  describe("mobile drawer", () => {
+    beforeEach(() => {
+      mockCtx = makeCtx("viewer");
+      mockPath = "/";
+      vi.stubGlobal("matchMedia", () => ({
+        matches: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }));
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    });
+    const renderShell = () =>
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <AppShell>
+            <div>body</div>
+          </AppShell>
+        </QueryClientProvider>,
+      );
+
+    it("lists Docs & guides, with labels even when the desktop rail is collapsed", () => {
+      localStorage.setItem("nav.collapsed", "1");
+      renderShell();
+      fireEvent.click(screen.getByRole("button", { name: "Open menu" }));
+      const nav = screen.getByRole("navigation", { name: "Main" });
+      const docs = nav.querySelector('a[href="/guides"]');
+      expect(docs).toHaveTextContent("Docs & guides");
+      expect(docs?.closest(".hidden")).toBeNull();
+      expect(screen.getByText("Resources")).toBeInTheDocument();
+    });
+
+    it("is inert while closed, and Escape closes it and returns focus", () => {
+      renderShell();
+      const aside = document.querySelector("aside");
+      const open = screen.getByRole("button", { name: "Open menu" });
+      expect(aside).toHaveAttribute("inert");
+      fireEvent.click(open);
+      expect(aside).not.toHaveAttribute("inert");
+      expect(document.body.style.overflow).toBe("hidden");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(aside).toHaveAttribute("inert");
+      expect(document.body.style.overflow).toBe("");
+      expect(open).toHaveFocus();
+    });
   });
 });

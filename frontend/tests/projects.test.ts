@@ -1,3 +1,4 @@
+import { fillSnippetKey, snippetsQuery } from "@/features/projects/api";
 import {
   activeKeys,
   EMPTY_PROJECT,
@@ -158,5 +159,23 @@ describe("project rate limits", () => {
     expect(
       keyLimitSummary({ rate_limit_rpm: null, rate_limit_tpm: null, max_concurrency: null }, {}),
     ).toBeNull();
+  });
+});
+
+describe("client snippets", () => {
+  it("never puts the API key in the request, and fills it in locally", async () => {
+    const fetchMock = vi.fn(
+      async (_url: RequestInfo | URL) =>
+        new Response(JSON.stringify({ curl_openai: "Bearer __LLM_GATEWAY_KEY__" }), {
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { queryFn } = snippetsQuery("m");
+    const data = await (queryFn as unknown as () => Promise<{ curl_openai: string }>)();
+    vi.unstubAllGlobals();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("key=__LLM_GATEWAY_KEY__");
+    expect(fillSnippetKey(data, "llm-$&x").curl_openai).toBe("Bearer llm-$&x");
+    expect(fillSnippetKey(data, "").curl_openai).toBe("Bearer YOUR_API_KEY");
   });
 });

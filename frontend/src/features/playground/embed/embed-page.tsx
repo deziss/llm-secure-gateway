@@ -1156,8 +1156,9 @@ export function EmbedPage() {
   };
 
   // ── Search ───────────────────────────────────────────────────────────────
-  const runSearch = async () => {
-    const q = searchQuery.trim();
+  // The arguments let a caller search for text it has only just put into state.
+  const runSearch = async (query = searchQuery, mode = searchMode) => {
+    const q = query.trim();
     const s = settingsRef.current;
     if (!q) {
       toast.warning("Type a query first.");
@@ -1177,7 +1178,7 @@ export function EmbedPage() {
     try {
       let raw: Float32Array;
       const exclude = new Set<string>();
-      if (searchMode === "math") {
+      if (mode === "math") {
         const terms = parseMathQuery(q);
         if (terms.length < 2)
           throw new Error(
@@ -1946,7 +1947,7 @@ export function EmbedPage() {
                         setSearchQuery(pinnedPoint.text);
                         setSearchMode("meaning");
                         setView("search");
-                        void runSearch();
+                        void runSearch(pinnedPoint.text, "meaning");
                       }}
                     >
                       Search with this text

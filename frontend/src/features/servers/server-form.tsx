@@ -105,7 +105,11 @@ export function ServerFormDialog({
           })
         : api<ModelServer>(`/admin/servers/${enc(values.name)}`, {
             method: "PATCH",
-            body: toUpdatePayload(values, spec),
+            body: toUpdatePayload(
+              values,
+              spec,
+              !!(server as (ModelServer & ServerProviderFields) | undefined)?.provider_id,
+            ),
           }),
     {
       success:

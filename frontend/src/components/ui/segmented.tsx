@@ -19,7 +19,7 @@ export function Segmented<T extends string>({
   return (
     <fieldset
       className={cn(
-        "rounded-control border border-hairline bg-inset p-0.5",
+        "min-w-0 max-w-full flex-wrap rounded-control border border-hairline bg-inset p-0.5",
         fullWidth ? "flex w-full" : "inline-flex w-fit",
         className,
       )}

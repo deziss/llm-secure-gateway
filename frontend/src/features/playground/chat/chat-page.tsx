@@ -35,6 +35,7 @@ import {
   newAccumulator,
   parseContextWindow,
   saveContextWindow,
+  streamError,
   type TurnStats,
   takeChunk,
   turnStats,
@@ -246,6 +247,28 @@ export function ChatPage() {
     saveStoredChat(projectId, model, turns, historyRef.current);
   }, [historyEnabled, projectId, model, turns, busy]);
 
+  // Leaving mid-reply: stop the request and keep what was said so far.
+  const leaveRef = useRef(() => {});
+  useEffect(() => {
+    leaveRef.current = () => {
+      if (!busy) return;
+      abortRef.current?.abort();
+      if (!historyEnabled || !model) return;
+      const partial = turns.findLast((t) => t.pending)?.text ?? "";
+      saveStoredChat(
+        projectId,
+        model,
+        turns
+          .filter((t) => !t.pending || t.text)
+          .map((t) => (t.pending ? { ...t, pending: false, stopped: true } : t)),
+        partial
+          ? [...historyRef.current, { role: "assistant", content: partial }]
+          : historyRef.current,
+      );
+    };
+  });
+  useEffect(() => () => leaveRef.current(), []);
+
   // The context window is remembered per model.
   useEffect(() => {
     setContextWindow(loadContextWindow(model));
@@ -335,15 +358,23 @@ export function ChatPage() {
           const trimmed = line.trim();
           if (!trimmed || trimmed === "data: [DONE]") continue;
           const payload = trimmed.startsWith("data: ") ? trimmed.slice(6) : trimmed;
+          let data: Record<string, unknown>;
           try {
-            acc = takeChunk(acc, JSON.parse(payload), performance.now());
+            data = JSON.parse(payload);
           } catch {
             continue;
           }
+          if (!data || typeof data !== "object") continue;
+          const failed = streamError(data);
+          if (failed) throw new Error(acc.content ? `${failed} (the reply was cut off)` : failed);
+          acc = takeChunk(acc, data, performance.now());
           progress();
         }
       } else {
-        acc = takeChunk(acc, (await res.json()) as Record<string, unknown>, performance.now());
+        const data = (await res.json()) as Record<string, unknown>;
+        const failed = streamError(data);
+        if (failed) throw new Error(failed);
+        acc = takeChunk(acc, data, performance.now());
       }
 
       let answer = acc.content;

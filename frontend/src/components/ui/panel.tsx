@@ -18,15 +18,16 @@ export function PanelHeader({
   actions?: ReactNode;
 }) {
   return (
-    <header className="flex items-start justify-between gap-4 border-b border-hairline px-4 py-3">
-      <div className="min-w-0">
+    <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b border-hairline px-4 py-3">
+      {/* A small basis: actions move to their own line only when they do not fit. */}
+      <div className="min-w-0 flex-1 basis-48">
         <h2 className="flex items-center gap-2 text-[1rem] leading-6 font-semibold text-ink [&_svg]:size-4 [&_svg]:text-accent-fg">
           {icon}
           {title}
         </h2>
         {description && <p className="mt-0.5 text-caption text-ink-muted">{description}</p>}
       </div>
-      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+      {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
     </header>
   );
 }

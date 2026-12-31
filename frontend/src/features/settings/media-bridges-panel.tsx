@@ -82,9 +82,9 @@ export function MediaBridgesPanel({ values }: { values: SettingValues }) {
         title="Media bridges"
         description="Pair a text model with helper models for images and audio. The client keeps talking to the model it chose."
       />
-      <div className="grid gap-5 p-4">
+      <div className="grid grid-cols-1 gap-5 p-4">
         {BRIDGES.map((b, i) => (
-          <div key={b.prefix} className="grid gap-5">
+          <div key={b.prefix} className="grid grid-cols-1 gap-5">
             {i > 0 && <Divider />}
             <BridgeRow bridge={b} values={values} names={names} />
           </div>
@@ -116,7 +116,7 @@ function BridgeRow({
   const options = model && !names.includes(model) ? [model, ...names] : names;
 
   return (
-    <div className="grid gap-4">
+    <div className="grid grid-cols-1 gap-4">
       <SettingSwitch
         settingKey={enabledKey}
         values={values}

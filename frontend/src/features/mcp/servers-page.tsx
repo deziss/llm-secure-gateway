@@ -222,14 +222,16 @@ export function McpServersPage() {
           description="Point any MCP client at the gateway with a gateway API key. Tools appear as <server>__<tool>; use /mcp/<server> for one server with its original tool names."
         />
         <div className="grid gap-2 p-4 text-sm">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-ink-muted">Endpoint</span>
-            <code className="readout">{cfg.url}</code>
+          <div className="flex flex-wrap items-center gap-x-2">
+            <span className="w-full text-ink-muted sm:w-auto">Endpoint</span>
+            <code className="readout min-w-0 flex-1 break-all sm:flex-none">{cfg.url}</code>
             <CopyButton value={cfg.url} label="Copy endpoint" />
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-ink-muted">Claude Code</span>
-            <code className="readout break-all">{cfg.claudeCode}</code>
+          <div className="flex flex-wrap items-center gap-x-2">
+            <span className="w-full text-ink-muted sm:w-auto">Claude Code</span>
+            <code className="readout min-w-0 flex-1 break-all sm:flex-initial">
+              {cfg.claudeCode}
+            </code>
             <CopyButton value={cfg.claudeCode} label="Copy command" />
           </div>
         </div>
