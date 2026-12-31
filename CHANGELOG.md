@@ -1,3 +1,20 @@
+## [3.7.1] - 2026-12-31
+
+Release Notes: KV-cache data from the GPU agent, mobile layout fixes, and frontend bug fixes.
+
+No database migration and no new settings are required. Update the GPU agent together with the gateway so KV-cache readings can be matched to the right model server by port. If you opened the client snippets dialog with a real API key on an earlier version, that key may be in your proxy or access logs; rotate it.
+
+### 🐛 Fixed: missing KV-cache data, mobile layout, and frontend bugs
+
+- **KV cache (`observability/collect/`, `ingest.py`, `api.py`):** Readings reported by the GPU agent are now used when the gateway cannot scrape the engine itself. Data-parallel vLLM ranks are averaged instead of summed.
+- **Engines without `/metrics`:** A 404, 405 or 501 no longer marks a healthy model server as down.
+- **Projects API:** An unknown project `type` returns 422 instead of being stored and breaking the projects list.
+- **Model servers:** Removing a provider preset now takes effect and deletes its stored credentials.
+- **Mobile:** Docs & guides appears in the sidebar, which now closes with Escape and keeps focus inside. Panels, tables, tabs and toolbars fit narrow screens.
+- **Client snippets:** The API key is filled in by the browser and is no longer sent in the request URL.
+- **Playground:** The API tester sends the right body for each endpoint; chat shows errors sent mid-stream, applies max tokens to Ollama, and keeps the conversation when you leave during a reply.
+- **Forms and dashboard:** Key limits and node or Kubernetes names show validation errors, and dashboard polling stops when you leave the page.
+
 ## [3.7.0] - 2026-12-30
 
 Release Notes: Gateway and GPU agent hardening, with required production secrets.
