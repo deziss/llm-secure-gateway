@@ -14,6 +14,7 @@ No database migration and no new settings are required. Update the GPU agent tog
 - **Client snippets:** The API key is filled in by the browser and is no longer sent in the request URL.
 - **Playground:** The API tester sends the right body for each endpoint; chat shows errors sent mid-stream, applies max tokens to Ollama, and keeps the conversation when you leave during a reply.
 - **Forms and dashboard:** Key limits and node or Kubernetes names show validation errors, and dashboard polling stops when you leave the page.
+- **Image builds (`Dockerfile`, `docker-publish.yml`):** The admin UI is built natively instead of under arm64 emulation, which could hang the build. Image builds have a time limit and are tried up to 3 times.
 
 ## [3.7.0] - 2026-12-30
 

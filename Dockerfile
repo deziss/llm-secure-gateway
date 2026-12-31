@@ -41,7 +41,9 @@ FROM ${UV_IMAGE} AS uv
 # frontend — build the React admin UI (frontend/) to static files
 # Node never reaches the final image: only the built bundle is copied out.
 # ─────────────────────────────────────────────────────────────────────────────
-FROM ${NODE_IMAGE} AS frontend
+# Static files are the same on every platform, so build them natively: Node under
+# arm64 emulation is slow and can crash and hang the whole image build.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS frontend
 RUN corepack enable
 WORKDIR /build/frontend
 # Manifest + lock first: the install layer is cached until a dependency changes.

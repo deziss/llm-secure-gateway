@@ -5,7 +5,9 @@
 ARG NODE_IMAGE=node:24-alpine
 ARG NGINX_IMAGE=nginx:1.29-alpine
 
-FROM ${NODE_IMAGE} AS build
+# Static files are the same on every platform, so build them natively: Node under
+# arm64 emulation is slow and can crash and hang the whole image build.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS build
 RUN corepack enable
 WORKDIR /build
 # Manifest + lock first: the install layer is cached until a dependency changes.

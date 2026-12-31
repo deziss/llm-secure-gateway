@@ -93,9 +93,14 @@ jobs:
             type=sha,format=short,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and Push Docker Image
+      # Up to 3 attempts. The time limit matters as much as the retry: a hung emulated
+      # arm64 build never fails by itself. A retry reuses the layers already built.
+      - name: Build and Push Docker Image (attempt 1 of 3)
+        id: build1
+        continue-on-error: true
+        timeout-minutes: 20
         uses: docker/build-push-action@v7
-        with:
+        with: &build-gateway
           context: .
           file: ./Dockerfile
           # REQUIRED: the Dockerfile's last stage is `ci` (pytest + tests/), so
@@ -112,6 +117,25 @@ jobs:
           # GHCR/Docker Hub.
           provenance: mode=max
           sbom: true
+      - name: Reset the builder before attempt 2
+        if: ${{ steps.build1.outcome == 'failure' }}
+        run: docker restart $(docker ps -aq --filter name=buildx_buildkit_)
+      - name: Build and Push Docker Image (attempt 2 of 3)
+        id: build2
+        if: ${{ steps.build1.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        uses: docker/build-push-action@v7
+        with: *build-gateway
+      - name: Reset the builder before attempt 3
+        if: ${{ steps.build2.outcome == 'failure' }}
+        run: docker restart $(docker ps -aq --filter name=buildx_buildkit_)
+      - name: Build and Push Docker Image (attempt 3 of 3)
+        id: build3
+        if: ${{ steps.build2.outcome == 'failure' }}
+        timeout-minutes: 20
+        uses: docker/build-push-action@v7
+        with: *build-gateway
 
   # Standalone GPU host agent (agent/) -> ghcr.io/<owner>/<repo>-gpu-agent
   build-and-push-gpu-agent:
@@ -154,9 +178,14 @@ jobs:
             type=sha,format=short,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and Push GPU Agent Image
+      # Up to 3 attempts. The time limit matters as much as the retry: a hung emulated
+      # arm64 build never fails by itself. A retry reuses the layers already built.
+      - name: Build and Push GPU Agent Image (attempt 1 of 3)
+        id: build1
+        continue-on-error: true
+        timeout-minutes: 20
         uses: docker/build-push-action@v7
-        with:
+        with: &build-gpu-agent
           context: ./agent
           file: ./agent/Dockerfile
           platforms: linux/amd64,linux/arm64
@@ -167,6 +196,25 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=gpu-agent
           cache-to: type=gha,mode=max,scope=gpu-agent
+      - name: Reset the builder before attempt 2
+        if: ${{ steps.build1.outcome == 'failure' }}
+        run: docker restart $(docker ps -aq --filter name=buildx_buildkit_)
+      - name: Build and Push GPU Agent Image (attempt 2 of 3)
+        id: build2
+        if: ${{ steps.build1.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        uses: docker/build-push-action@v7
+        with: *build-gpu-agent
+      - name: Reset the builder before attempt 3
+        if: ${{ steps.build2.outcome == 'failure' }}
+        run: docker restart $(docker ps -aq --filter name=buildx_buildkit_)
+      - name: Build and Push GPU Agent Image (attempt 3 of 3)
+        id: build3
+        if: ${{ steps.build2.outcome == 'failure' }}
+        timeout-minutes: 20
+        uses: docker/build-push-action@v7
+        with: *build-gpu-agent
 
   # Admin UI on nginx (frontend/) -> ghcr.io/<owner>/<repo>-frontend
   build-and-push-frontend:
@@ -209,9 +257,14 @@ jobs:
             type=sha,format=short,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and Push Frontend Image
+      # Up to 3 attempts. The time limit matters as much as the retry: a hung emulated
+      # arm64 build never fails by itself. A retry reuses the layers already built.
+      - name: Build and Push Frontend Image (attempt 1 of 3)
+        id: build1
+        continue-on-error: true
+        timeout-minutes: 20
         uses: docker/build-push-action@v7
-        with:
+        with: &build-frontend
           context: ./frontend
           file: ./frontend/Dockerfile
           platforms: linux/amd64,linux/arm64
@@ -222,3 +275,22 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
+      - name: Reset the builder before attempt 2
+        if: ${{ steps.build1.outcome == 'failure' }}
+        run: docker restart $(docker ps -aq --filter name=buildx_buildkit_)
+      - name: Build and Push Frontend Image (attempt 2 of 3)
+        id: build2
+        if: ${{ steps.build1.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        uses: docker/build-push-action@v7
+        with: *build-frontend
+      - name: Reset the builder before attempt 3
+        if: ${{ steps.build2.outcome == 'failure' }}
+        run: docker restart $(docker ps -aq --filter name=buildx_buildkit_)
+      - name: Build and Push Frontend Image (attempt 3 of 3)
+        id: build3
+        if: ${{ steps.build2.outcome == 'failure' }}
+        timeout-minutes: 20
+        uses: docker/build-push-action@v7
+        with: *build-frontend
