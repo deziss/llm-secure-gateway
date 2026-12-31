@@ -108,8 +108,8 @@ export function AliasesTab() {
           title="Creating aliases & fallback chains"
           description="Use POST /admin/aliases and POST /admin/fallback-chains to configure stable names with automatic failover."
         />
-        <div className="grid gap-4 p-4 lg:grid-cols-2">
-          <div className="space-y-2">
+        <div className="grid grid-cols-1 gap-4 p-4 lg:grid-cols-2">
+          <div className="min-w-0 space-y-2">
             <p className="text-caption font-semibold text-ink">
               POST <code className="font-mono">/admin/aliases</code>
             </p>

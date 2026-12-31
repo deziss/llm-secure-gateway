@@ -29,7 +29,7 @@ import {
   updateKey,
 } from "./api";
 import { ContextConfigDialog } from "./context-config-dialog";
-import { activeKeys, keyLimitSummary, limitToText, parseLimit } from "./projects-logic";
+import { activeKeys, keyLimitSummary, limitError, limitToText, parseLimit } from "./projects-logic";
 
 /** Keys for one project: list, issue, rotate, revoke. The one-time key goes to onIssued. */
 export function KeysDialog({
@@ -257,6 +257,17 @@ function IssueKeyForm({
       setError("Monthly budget must be 0 or more.");
       return;
     }
+    for (const [label, text] of [
+      ["Requests per minute", rpm],
+      ["Tokens per minute", tpm],
+      ["Max concurrent requests", conc],
+    ] as const) {
+      const bad = limitError(text);
+      if (bad) {
+        setError(`${label}: ${bad}`);
+        return;
+      }
+    }
     setError(undefined);
     const ok = await confirm({
       title: "Issue a new API key?",
@@ -266,7 +277,7 @@ function IssueKeyForm({
       confirmLabel: "Issue key",
     });
     if (!ok) return;
-    const num = (s: string) => (s.trim() === "" ? undefined : Number(s));
+    const num = (s: string) => parseLimit(s) ?? undefined;
     issue.mutate({
       owner: owner.id,
       scopes: selected,

@@ -122,6 +122,16 @@
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* iOS zooms the page when a focused field's text is under 16px. Unlayered on purpose:
+   it must beat the text-size utilities. */
+@media (pointer: coarse) and (max-width: 40rem) {
+  input:not([type="checkbox"], [type="radio"], [type="range"]),
+  textarea,
+  select {
+    font-size: 1rem;
+  }
+}
+
 @layer base {
   html {
     background: var(--color-base);

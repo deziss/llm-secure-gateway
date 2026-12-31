@@ -83,14 +83,20 @@ export function buildPath(form: ApiForm): string {
 
 export function buildBody(form: ApiForm): Record<string, unknown> | null {
   if (isBodyless(form.endpoint)) return null;
+  if (form.endpoint === "v1/embeddings") return { model: form.model, input: form.message };
+  const takesPrompt = form.endpoint === "api/generate" || form.endpoint === "v1/completions";
   const body: Record<string, unknown> = {
     model: form.model,
-    messages: [{ role: "user", content: form.message }],
+    ...(takesPrompt
+      ? { prompt: form.message }
+      : { messages: [{ role: "user", content: form.message }] }),
     stream: form.stream,
   };
   // Ask OpenAI-compatible servers to append usage to the stream so the timing bar has token counts.
-  if (form.stream && form.endpoint === "v1/chat/completions")
+  if (form.stream && ["v1/chat/completions", "v1/completions"].includes(form.endpoint))
     body.stream_options = { include_usage: true };
+  // Required by the Anthropic Messages API.
+  if (form.endpoint === "v1/messages") body.max_tokens = 1024;
   return body;
 }
 
@@ -171,7 +177,9 @@ export function pythonSnippet({ method, url, endpoint, body }: SnippetInput): st
           .join("\n")
       : "";
     if (stream) {
-      c += `stream = ${call}(\n${args}\n)\nfor chunk in stream:\n    if chunk.choices and chunk.choices[0].delta.content:\n        print(chunk.choices[0].delta.content, end="", flush=True)\n`;
+      const piece =
+        endpoint === "v1/completions" ? "chunk.choices[0].text" : "chunk.choices[0].delta.content";
+      c += `stream = ${call}(\n${args}\n)\nfor chunk in stream:\n    if chunk.choices and ${piece}:\n        print(${piece}, end="", flush=True)\n`;
     } else {
       c += `resp = ${call}(\n${args}\n)\nprint(resp)\n`;
     }

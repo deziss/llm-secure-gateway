@@ -159,7 +159,7 @@ export function DataTable<T>({
           )}
         >
           {searchText && (
-            <div className="relative w-full max-w-xs">
+            <div className="relative w-full sm:max-w-xs">
               <Search
                 aria-hidden
                 className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-ink-faint"
@@ -177,7 +177,7 @@ export function DataTable<T>({
               />
             </div>
           )}
-          {toolbar && <div className="ml-auto flex flex-wrap items-center gap-2">{toolbar}</div>}
+          {toolbar && <div className="flex flex-wrap items-center gap-2 sm:ml-auto">{toolbar}</div>}
         </div>
       )}
       <div className="relative overflow-x-auto">
@@ -273,7 +273,7 @@ export function Pager({
   onPage: (p: number) => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-2 border-t border-hairline px-4 py-2 text-caption text-ink-muted">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-4 py-2 text-caption text-ink-muted">
       <span>
         Page <span className="readout">{page + 1}</span> of <span className="readout">{pages}</span>
         {total !== undefined && (

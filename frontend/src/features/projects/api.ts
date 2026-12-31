@@ -168,12 +168,23 @@ export const keyExpiryDaysQuery = queryOptions({
   retry: false,
 });
 
-export const snippetsQuery = (key: string, model: string) =>
+/** Stands in for the API key in the snippets request; a real key in a URL ends up in access logs. */
+const KEY_SENTINEL = "__LLM_GATEWAY_KEY__";
+
+/** Puts the key into snippets built with the stand-in. Runs in the browser only. */
+export const fillSnippetKey = (snippets: Snippets, key: string): Snippets =>
+  Object.fromEntries(
+    Object.entries(snippets).map(([k, v]) => [
+      k,
+      typeof v === "string" ? v.replaceAll(KEY_SENTINEL, () => key || "YOUR_API_KEY") : v,
+    ]),
+  ) as unknown as Snippets;
+
+export const snippetsQuery = (model: string) =>
   queryOptions({
-    queryKey: ["projects", "snippets", key, model],
+    queryKey: ["projects", "snippets", model],
     queryFn: () => {
-      const params = new URLSearchParams();
-      if (key) params.set("key", key);
+      const params = new URLSearchParams({ key: KEY_SENTINEL });
       if (model) params.set("model", model);
       return api<Snippets>(`/api/client-snippets?${params.toString()}`);
     },

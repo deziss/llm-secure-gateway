@@ -366,7 +366,7 @@ function GpuHostDialog({ target, onClose }: { target?: GpuHostRow; onClose: () =
     const urlBad =
       mode === "pull"
         ? !/^https?:\/\//.test(trimmedUrl)
-        : trimmedUrl !== "" && !/^https?:\/\//.test(trimmedUrl);
+        : trimmedUrl !== "" && !/^(https?|push):\/\//.test(trimmedUrl);
     setNameErr(nameBad ? "Use 1 to 64 letters, digits, dots, dashes or underscores." : undefined);
     setUrlErr(urlBad ? "The URL must start with http:// or https://." : undefined);
     if (nameBad || urlBad) return;
@@ -731,6 +731,8 @@ export function NodeHostAdmin({ readOnly = false }: { readOnly?: boolean }) {
 }
 
 function NodeHostDialog({ target, onClose }: { target?: NodeHostRow; onClose: () => void }) {
+  const [nameErr, setNameErr] = useState<string>();
+  const [urlErr, setUrlErr] = useState<string>();
   const [name, setName] = useState(target?.name ?? "");
   const [mode, setMode] = useState<"pull" | "push">(target?.mode ?? "pull");
   const [url, setUrl] = useState(target?.url ?? "");
@@ -765,14 +767,23 @@ function NodeHostDialog({ target, onClose }: { target?: NodeHostRow; onClose: ()
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (!target && !NAME.test(name)) return;
-          if (mode === "pull" && !/^https?:\/\//.test(url.trim())) return;
+          const nameBad = !target && !NAME.test(name);
+          const trimmedUrl = url.trim();
+          const urlBad =
+            mode === "pull"
+              ? !/^https?:\/\//.test(trimmedUrl)
+              : trimmedUrl !== "" && !/^(https?|push):\/\//.test(trimmedUrl);
+          setNameErr(
+            nameBad ? "Use 1 to 64 letters, digits, dots, dashes or underscores." : undefined,
+          );
+          setUrlErr(urlBad ? "The URL must start with http:// or https://." : undefined);
+          if (nameBad || urlBad) return;
           save.mutate(undefined);
         }}
         className="grid gap-4"
       >
         {!target && (
-          <Field label="Name">
+          <Field label="Name" error={nameErr}>
             {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
           </Field>
         )}
@@ -804,6 +815,7 @@ function NodeHostDialog({ target, onClose }: { target?: NodeHostRow; onClose: ()
               ? "Optional in push mode; the agent pushes directly to the gateway."
               : undefined
           }
+          error={urlErr}
         >
           {(p) => (
             <Input
@@ -984,6 +996,7 @@ export function K8sAdmin({ readOnly = false }: { readOnly?: boolean }) {
 }
 
 function K8sDialog({ target, onClose }: { target?: K8sCluster; onClose: () => void }) {
+  const [nameErr, setNameErr] = useState<string>();
   const [name, setName] = useState(target?.name ?? "");
   const [apiUrl, setApiUrl] = useState(target?.api_url ?? "");
   const [token, setToken] = useState("");
@@ -1030,13 +1043,17 @@ function K8sDialog({ target, onClose }: { target?: K8sCluster; onClose: () => vo
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (!target && !NAME.test(name)) return;
+          const nameBad = !target && !NAME.test(name);
+          setNameErr(
+            nameBad ? "Use 1 to 64 letters, digits, dots, dashes or underscores." : undefined,
+          );
+          if (nameBad) return;
           save.mutate(undefined);
         }}
         className="grid gap-4 md:grid-cols-2"
       >
         {!target && (
-          <Field label="Name" hint="Letters, digits, dots, dashes, underscores.">
+          <Field label="Name" hint="Letters, digits, dots, dashes, underscores." error={nameErr}>
             {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
           </Field>
         )}

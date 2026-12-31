@@ -7,7 +7,7 @@ import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
 import { Tabs } from "@/components/ui/tabs";
-import { type Snippets, snippetsQuery } from "./api";
+import { fillSnippetKey, type Snippets, snippetsQuery } from "./api";
 
 type Tab = "claude_code" | "cursor" | "python_sdk" | "continue_dev" | "curl";
 type Variant = "openai" | "anthropic";
@@ -59,16 +59,19 @@ function SnippetsBody({ initialKey }: { initialKey: string }) {
   const [tab, setTab] = useState<Tab>("claude_code");
   const [pyVariant, setPyVariant] = useState<Variant>("openai");
   const [curlVariant, setCurlVariant] = useState<Variant>("openai");
-  const debouncedKey = useDebounced(key.trim(), 200);
   const debouncedModel = useDebounced(model.trim(), 200);
-  const snippets = useQuery(snippetsQuery(debouncedKey, debouncedModel || "default"));
+  const snippets = useQuery(snippetsQuery(debouncedModel || "default"));
 
-  const { title, code, variant } = pick(tab, snippets.data, {
-    py: pyVariant,
-    curl: curlVariant,
-    setPy: setPyVariant,
-    setCurl: setCurlVariant,
-  });
+  const { title, code, variant } = pick(
+    tab,
+    snippets.data && fillSnippetKey(snippets.data, key.trim()),
+    {
+      py: pyVariant,
+      curl: curlVariant,
+      setPy: setPyVariant,
+      setCurl: setCurlVariant,
+    },
+  );
 
   return (
     <div className="grid gap-4">

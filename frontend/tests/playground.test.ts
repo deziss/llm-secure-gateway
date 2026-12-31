@@ -1,11 +1,17 @@
 import {
+  buildBody,
   buildPath,
   curlSnippet,
   extractDelta,
   jsonTokens,
   loadHistory,
 } from "@/features/playground/api-tester/request";
-import { newAccumulator, takeChunk } from "@/features/playground/chat/chat-logic";
+import {
+  buildChatRequest,
+  newAccumulator,
+  streamError,
+  takeChunk,
+} from "@/features/playground/chat/chat-logic";
 import { arenaHint, arenaReply, groupByBackend } from "@/features/playground/compare/compare-logic";
 import { renderMarkdownHtml } from "@/features/playground/markdown";
 
@@ -88,4 +94,47 @@ test("compare reply falls back to reasoning, then to a placeholder", () => {
     arenaReply({ choices: [{ message: { content: null, reasoning: "Thinking out loud" } }] }),
   ).toBe("Thinking out loud");
   expect(arenaReply({})).toBe("(empty response)");
+});
+
+test("the API tester sends the body each endpoint expects", () => {
+  const form = {
+    mode: "standard" as const,
+    provider: "openai",
+    backend: "",
+    method: "POST",
+    model: "m",
+    message: "hi",
+    stream: true,
+    customBody: null,
+  };
+  expect(buildBody({ ...form, endpoint: "v1/embeddings" })).toEqual({ model: "m", input: "hi" });
+  expect(buildBody({ ...form, endpoint: "api/generate" })).toEqual({
+    model: "m",
+    prompt: "hi",
+    stream: true,
+  });
+  const completions = buildBody({ ...form, endpoint: "v1/completions" });
+  expect(completions).toMatchObject({ prompt: "hi", stream_options: { include_usage: true } });
+  expect(completions).not.toHaveProperty("messages");
+  expect(buildBody({ ...form, endpoint: "v1/messages" })).toHaveProperty("max_tokens");
+});
+
+test("errors inside a started stream are read in both shapes", () => {
+  expect(streamError({ error: "out of memory" })).toBe("out of memory");
+  expect(streamError({ error: { message: "context too long" } })).toBe("context too long");
+  expect(streamError({ error: {} })).toBeTruthy();
+  expect(streamError({ choices: [] })).toBeNull();
+});
+
+test("Ollama gets the max tokens setting", () => {
+  const { body } = buildChatRequest({
+    provider: "ollama",
+    model: "m",
+    system: "",
+    history: [{ role: "user", content: "hi" }],
+    streaming: true,
+    temperature: 0.2,
+    maxTokens: 77,
+  });
+  expect(body.options).toEqual({ temperature: 0.2, num_predict: 77 });
 });

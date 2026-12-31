@@ -40,6 +40,14 @@ export const newAccumulator = (): Accumulator => ({
 // biome-ignore lint/suspicious/noExplicitAny: loose provider stream payloads
 type Chunk = Record<string, any>;
 
+/** The message of an error sent inside a stream that had already started with HTTP 200. */
+export function streamError(data: Chunk): string | null {
+  const e = data?.error;
+  if (!e) return null;
+  if (typeof e === "string") return e;
+  return typeof e.message === "string" && e.message ? e.message : "The model server failed.";
+}
+
 /** Folds one parsed chunk (stream event or whole reply) into the accumulator. */
 export function takeChunk(acc: Accumulator, data: Chunk, now: number): Accumulator {
   const choice = Array.isArray(data.choices) ? data.choices[0] : undefined;
@@ -97,7 +105,7 @@ export function buildChatRequest(opts: {
           ...(m.images?.length ? { images: m.images.map((u) => u.split(",")[1] ?? "") } : {}),
         })),
         stream: opts.streaming,
-        options: { temperature: opts.temperature },
+        options: { temperature: opts.temperature, num_predict: opts.maxTokens },
       },
     };
   }

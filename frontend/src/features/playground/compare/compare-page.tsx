@@ -165,7 +165,7 @@ export function ComparePage() {
         ))}
       </div>
 
-      <Panel className="sticky bottom-2 border border-hairline p-3 shadow-overlay sm:static sm:shadow-none md:p-4">
+      <Panel className="border border-hairline p-3 md:p-4">
         <div className="mb-3 flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
           <label
             htmlFor="arena-key"

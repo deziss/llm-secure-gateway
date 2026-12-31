@@ -1,6 +1,6 @@
 import { Link, useMatchRoute } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ProBadge } from "@/features/observability/pro-gate";
 import { atLeast, hasCap, useUIContext } from "@/features/session/api";
 import { cn } from "@/lib/cn";
@@ -15,6 +15,23 @@ const activeItemClass =
   "bg-accent font-semibold text-accent-ink [&_svg]:text-accent-ink hover:bg-accent-hover hover:text-accent-ink";
 
 const COLLAPSE_KEY = "nav.collapsed";
+/** Tailwind's `lg`: from here the sidebar is part of the page, below it is a drawer. */
+const DESKTOP_QUERY = "(min-width: 64rem)";
+
+function useIsDesktop(): boolean {
+  const [desktop, setDesktop] = useState(
+    () => typeof window.matchMedia !== "function" || window.matchMedia(DESKTOP_QUERY).matches,
+  );
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(DESKTOP_QUERY);
+    const update = () => setDesktop(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  return desktop;
+}
 
 function readCollapsed(): boolean {
   try {
@@ -134,7 +151,31 @@ function CollapsibleNavGroup({
 export function AppShell({ children }: { children: ReactNode }) {
   const ctx = useUIContext();
   const [open, setOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [railCollapsed, setCollapsed] = useState(readCollapsed);
+  const desktop = useIsDesktop();
+  // The icon-only rail is a desktop layout; the drawer always shows labels.
+  const collapsed = desktop && railCollapsed;
+  const drawerOpen = open && !desktop;
+  const menuRef = useRef<HTMLButtonElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const menuButton = menuRef.current;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = overflow;
+      window.removeEventListener("keydown", onKey);
+      menuButton?.focus();
+    };
+  }, [drawerOpen]);
+
   const toggleCollapsed = () =>
     setCollapsed((c) => {
       try {
@@ -163,8 +204,10 @@ export function AppShell({ children }: { children: ReactNode }) {
         Skip to content
       </a>
       <aside
+        // Off-screen links must not take keyboard focus.
+        inert={!desktop && !open}
         className={cn(
-          "fixed inset-y-0 left-0 z-40 flex flex-col border-r border-hairline bg-rail transition-transform duration-200 ease-out-expo lg:sticky lg:top-0 lg:h-dvh lg:translate-x-0",
+          "fixed inset-y-0 left-0 z-40 flex max-w-[85vw] flex-col border-r border-hairline bg-rail transition-transform duration-200 ease-out-expo lg:sticky lg:top-0 lg:h-dvh lg:translate-x-0",
           collapsed ? "lg:w-sidebar-rail" : "lg:w-sidebar",
           "w-sidebar",
           open ? "translate-x-0" : "-translate-x-full",
@@ -173,7 +216,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div
           className={cn(
             "flex h-14 items-center border-b border-hairline px-4",
-            collapsed ? "justify-center lg:px-2" : "justify-between",
+            collapsed ? "justify-center px-2" : "justify-between",
           )}
         >
           <Link
@@ -188,7 +231,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           </Link>
           <button
             type="button"
-            className="grid size-9 shrink-0 place-items-center rounded-control text-ink-muted hover:bg-inset lg:hidden"
+            ref={closeRef}
+            className="grid size-10 shrink-0 place-items-center rounded-control text-ink-muted hover:bg-inset lg:hidden"
             onClick={() => setOpen(false)}
             aria-label="Close menu"
           >
@@ -198,8 +242,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         <nav
           aria-label="Main"
           className={cn(
-            "flex-1 space-y-4 overflow-y-auto",
-            collapsed ? "lg:space-y-2 lg:p-2" : "p-3",
+            "min-h-0 flex-1 overflow-y-auto overscroll-contain",
+            collapsed ? "space-y-2 p-2" : "space-y-4 p-3",
           )}
         >
           {NAV.map((group) => {
@@ -217,10 +261,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               );
             }
             return (
-              <div
-                key={group.label ?? "main"}
-                className={cn(group.desktopOnly && "hidden lg:block")}
-              >
+              <div key={group.label ?? "main"}>
                 {!collapsed && group.label && (
                   <p className="px-3 pb-1 text-micro font-medium text-ink-faint">{group.label}</p>
                 )}
@@ -251,10 +292,11 @@ export function AppShell({ children }: { children: ReactNode }) {
           <span className={cn("hidden", collapsed && "lg:inline")}>v{ctx.version}</span>
         </p>
       </aside>
-      {open && (
+      {drawerOpen && (
         <button
           type="button"
           aria-label="Close menu"
+          tabIndex={-1}
           className="fixed inset-0 z-30 bg-black/40 lg:hidden"
           onClick={() => setOpen(false)}
         />
@@ -265,10 +307,11 @@ export function AppShell({ children }: { children: ReactNode }) {
             <>
               <button
                 type="button"
+                ref={menuRef}
                 className="grid size-10 place-items-center rounded-control text-ink-muted hover:bg-inset lg:hidden"
                 onClick={() => setOpen(true)}
                 aria-label="Open menu"
-                aria-expanded={open}
+                aria-expanded={drawerOpen}
               >
                 <Menu className="size-5" />
               </button>

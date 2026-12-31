@@ -16,18 +16,21 @@ export function useLiveMetrics() {
     let stop = () => {};
     let errors = 0;
     let pollTimer: number | undefined;
+    // Bumped whenever polling must end, so a request still in flight cannot restart the loop.
+    let run = 0;
 
     const accept = (d: LiveMetrics) => {
       setData(d);
       setUpdatedAt(Date.now());
     };
-    const poll = async () => {
+    const poll = async (mine: number) => {
       try {
-        accept(await api<LiveMetrics>("/admin/metrics/live"));
+        const frame = await api<LiveMetrics>("/admin/metrics/live");
+        if (mine === run) accept(frame);
       } catch {
         /* keep the last frame; next tick retries */
       }
-      pollTimer = window.setTimeout(poll, 5000);
+      if (mine === run) pollTimer = window.setTimeout(() => void poll(mine), 5000);
     };
     const start = () => {
       if (document.hidden) {
@@ -48,13 +51,15 @@ export function useLiveMetrics() {
           if (errors >= 2) {
             stop();
             setTransport("polling");
-            void poll();
+            void poll(run);
           }
         },
       );
     };
     const onVisibility = () => {
       stop();
+      run += 1;
+      errors = 0;
       window.clearTimeout(pollTimer);
       start();
     };
@@ -63,6 +68,7 @@ export function useLiveMetrics() {
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
       stop();
+      run += 1;
       window.clearTimeout(pollTimer);
     };
   }, []);
