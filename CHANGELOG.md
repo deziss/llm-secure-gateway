@@ -1,3 +1,14 @@
+## [3.7.2] - 2026-12-31
+
+Release Notes: KV-cache data for vLLM engines behind a router.
+
+No database migration and no new settings are required. The fix is in the GPU agent: update the agent on every GPU host.
+
+### 🐛 Fixed: no KV-cache data for vLLM engines behind a router
+
+- **GPU agent (`agent/llm_gpu_agent/`):** Inference containers that publish no port, such as vLLM engines behind a production-stack router, are now read on their private Docker address. Before, the agent only tried `127.0.0.1` and found nothing. Needs Docker discovery (`GPU_AGENT_DOCKER`, on by default when the socket is mounted).
+- **Models page:** The note on an empty KV-cache chart for a router now says how to get the data.
+
 ## [3.7.1] - 2026-12-31
 
 Release Notes: KV-cache data from the GPU agent, mobile layout fixes, and frontend bug fixes.
