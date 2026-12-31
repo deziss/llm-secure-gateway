@@ -41,6 +41,7 @@ from urllib.parse import urlsplit
 
 from .engines import (LMDEPLOY, LLAMACPP, LOCALAI, OLLAMA, OPENAI_COMPATIBLE, RAY, SGLANG, TGI,
                       TRITON, VLLM, XINFERENCE, classify)
+from .loopback import is_container_address
 from .procs import model_hints
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,11 @@ ENV_KEEP = frozenset(("MODEL_ID", "NVIDIA_VISIBLE_DEVICES"))
 MODEL_FLAGS = ("--model", "--model-path", "--model-id")
 COMPOSE_PROJECT = "com.docker.compose.project"
 COMPOSE_SERVICE = "com.docker.compose.service"
+
+# Where an engine listens when neither its command line nor its image says.
+_DEFAULT_PORTS = {VLLM: 8000, SGLANG: 30000, TGI: 80, LLAMACPP: 8080, OLLAMA: 11434}
+MAX_PROBE_PORTS = 3
+MAX_PROBE_IPS = 3
 
 # Image repository prefixes (without tag). Checked after argv: a command line that names an
 # engine is more specific than the image it runs in.
@@ -372,6 +378,44 @@ def item_from_inspect(doc: dict, kind: str, list_labels: Optional[dict] = None) 
     }
 
 
+def probe_target(doc: dict, item: dict) -> Optional[dict]:
+    """Where the agent can read this container's metrics, or None when it is not running.
+
+    An engine behind a router usually publishes no port, so loopback never reaches it, but the
+    host can reach the container's own address on a Docker bridge network. Internal to the
+    agent: none of this is part of the payload.
+    """
+    state = doc.get("State") if isinstance(doc.get("State"), dict) else {}
+    if not state.get("Running"):
+        return None
+    config = doc.get("Config") if isinstance(doc.get("Config"), dict) else {}
+    host_config = doc.get("HostConfig") if isinstance(doc.get("HostConfig"), dict) else {}
+    net = doc.get("NetworkSettings") if isinstance(doc.get("NetworkSettings"), dict) else {}
+    argv = [str(a) for a in (config.get("Entrypoint") or []) + (config.get("Cmd") or [])
+            if isinstance(a, (str, int))]
+    exposed = [*(net.get("Ports") or {}), *(config.get("ExposedPorts") or {})]
+    ports: list[int] = []
+    for raw in [_flag_value(argv, "--port"), _DEFAULT_PORTS.get(item["engine"]),
+                *(str(p).split("/", 1)[0] for p in exposed if not str(p).endswith("/udp"))]:
+        port = _int(raw)
+        if port and 0 < port < 65536 and port not in ports:
+            ports.append(port)
+    host_network = host_config.get("NetworkMode") == "host"
+    if host_network:
+        ips = ["127.0.0.1"]
+    else:
+        networks = net.get("Networks") if isinstance(net.get("Networks"), dict) else {}
+        found = [str(n.get("IPAddress") or "") for n in networks.values() if isinstance(n, dict)]
+        ips = [ip for ip in dict.fromkeys(found) if is_container_address(ip)][:MAX_PROBE_IPS]
+    if not ips or not ports:
+        return None
+    published = {_int(str(p["container_port"]).split("/", 1)[0]): p["host_port"] for p in item["ports"]}
+    return {"id": item["id"], "engine": item["engine"], "model": item["model"], "ips": ips,
+            "ports": ports[:MAX_PROBE_PORTS],
+            # container port -> the port it has on the host, when it has one
+            "host_ports": {p: p if host_network else published.get(p) for p in ports[:MAX_PROBE_PORTS]}}
+
+
 # ----------------------------------------------------------- discovery ----
 class DockerDiscovery:
     """Container snapshot served from cache; refreshes are budgeted and never raise.
@@ -405,6 +449,7 @@ class DockerDiscovery:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._block: Optional[dict] = None
+        self._targets: list[dict] = []
         self._last = 0.0
 
     # ----------------------------------------------------------- thread --
@@ -440,6 +485,11 @@ class DockerDiscovery:
                 block = self._block
         return json.loads(json.dumps(block))  # a private copy; callers may annotate freely
 
+    def probe_targets(self) -> list[dict]:
+        """Metrics addresses of the running inference containers (see :func:`probe_target`)."""
+        with self._lock:
+            return list(self._targets)
+
     def refresh(self) -> dict:
         try:
             block = self.discover()
@@ -448,11 +498,13 @@ class DockerDiscovery:
             block = {"enabled": self.mode == "on", "error": type(exc).__name__, "items": []}
         with self._lock:
             self._block, self._last = block, self._clock()
+            self._targets = self._found if block["items"] else []
         return block
 
     # ------------------------------------------------------- internals ---
     def discover(self) -> dict:
         """One pass. Returns the payload block; never raises for an expected failure."""
+        self._found: list[dict] = []
         if self.mode == "off":
             return {"enabled": False, "error": None, "items": []}
         try:
@@ -480,7 +532,11 @@ class DockerDiscovery:
                 argv = [str(a) for a in (config.get("Entrypoint") or []) + (config.get("Cmd") or [])
                         if isinstance(a, (str, int))]
                 kind = classify_container(config.get("Image") or doc.get("Image"), argv) or list_kind
-                items.append(item_from_inspect(doc, kind, labels))
+                item = item_from_inspect(doc, kind, labels)
+                items.append(item)
+                target = probe_target(doc, item)
+                if target:
+                    self._found.append(target)
             else:
                 if len(candidates) > MAX_INSPECT:
                     logger.info("%d inference containers; inspected the first %d", len(candidates), MAX_INSPECT)

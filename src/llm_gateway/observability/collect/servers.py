@@ -53,7 +53,9 @@ NOTES = {
     # router itself, so those cells would otherwise stay blank with no reason.
     "vllm-router": {
         "server_waiting": "The production-stack router exposes no queue-depth samples; waiting shows only when engines report it",
-        "kv_cache_pct": "The production-stack router exposes no KV-cache utilisation series",
+        "kv_cache_pct": ("The production-stack router exposes no KV-cache utilisation series. Run the GPU agent "
+                         "(3.7.2 or later) on the engines' host with Docker discovery on, and link that host "
+                         "to this server"),
         "itl_ms": "Router avg_itl is a placeholder until engines push timings; needs gateway SSE deltas",
     },
 }

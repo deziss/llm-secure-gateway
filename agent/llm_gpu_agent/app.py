@@ -181,7 +181,9 @@ def collect_once(nvidia: Optional[NvidiaCollector], amd: Optional[AmdCollector],
         doc["port_access"] = port_access
     if inference_collector is not None:
         try:
-            doc["inference"] = inference_collector(engine_list, host)
+            targets = docker.probe_targets() if isinstance(docker, containers.DockerDiscovery) else []
+            doc["inference"] = (inference_collector(engine_list, host, targets) if targets
+                                else inference_collector(engine_list, host))
         except Exception:  # never cost the agent its GPU sample
             logger.debug("inference snapshot failed", exc_info=True)
             doc["inference"] = []

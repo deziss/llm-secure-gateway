@@ -1,7 +1,8 @@
-"""Loopback-only, zero-dependency inference-engine & KV/prefix-cache collector.
+"""Host-local, zero-dependency inference-engine & KV/prefix-cache collector.
 
 Follows the same safety contract as ``llm_gpu_agent.engines``:
-- Probes ONLY ``http://127.0.0.1:<port>`` for ports discovered on local engines.
+- Probes ``http://127.0.0.1:<port>`` for ports discovered on local engines, and the private
+  Docker address of local inference containers that publish no port. Nothing else.
 - Bounded timeout (``INFERENCE_PROBE_TIMEOUT_S``, default ``1.5`` s) and max ports.
 - Pure stdlib (no Pydantic, FastAPI, or third-party dependencies).
 - Honest provenance: direct Prometheus scrapes report ``confidence="direct"``;
@@ -31,6 +32,7 @@ logger = logging.getLogger("llm_gpu_agent.inference")
 PROBE_TIMEOUT_S = 1.5
 MAX_PORTS_PER_REFRESH = 16
 MAX_PORTS_PER_ENGINE = 4
+MAX_CONTAINERS_PER_REFRESH = 32
 MAX_BODY_BYTES = 8 * 1024 * 1024
 CACHE_TTL_S = 5.0
 
@@ -406,9 +408,17 @@ def _default_fetch(url: str, timeout: float = PROBE_TIMEOUT_S) -> str:
     return body.decode("utf-8", errors="replace")
 
 
-def _collect_engine(eng: dict[str, Any], ports: list[int], host: str,
+def _container_fetch(url: str, timeout: float = PROBE_TIMEOUT_S) -> str:
+    body = loopback.get(url, timeout, MAX_BODY_BYTES, {"Accept": "text/plain, application/json"},
+                        container=True)
+    return body.decode("utf-8", errors="replace")
+
+
+def _collect_engine(eng: dict[str, Any], endpoints: list[tuple[str, Optional[int]]], host: str,
                     fetch: Callable[[str, float], str], timeout: float) -> list[dict[str, Any]]:
-    """Snapshots from the first of the engine's ports that serves metrics; [] when none does.
+    """Snapshots from the first of the engine's endpoints that serves metrics; [] when none does.
+
+    An endpoint is (``ip:port`` to probe, the port it has on this host or None).
 
     An engine often listens on more than its API port (vLLM's distributed master and ZMQ
     sockets, Triton's separate metrics port), and the API port is not always the lowest.
@@ -416,12 +426,13 @@ def _collect_engine(eng: dict[str, Any], ports: list[int], host: str,
     kind = str(eng.get("kind") or "custom").lower()
     models = [str(m) for m in (eng.get("models") or []) if m]
     path = "/api/ps" if kind == "ollama" else "/metrics"
-    for port in ports:
-        url = f"http://127.0.0.1:{port}{path}"
+    for address, port in endpoints:
+        url = f"http://{address}{path}"
         try:
             raw = fetch(url, timeout)
             found = parse_engine_metrics(kind, json.loads(raw) if kind == "ollama" else raw,
-                                         host_id=host, model=models[0] if models else "unknown")
+                                         host_id=host, model=models[0] if models else "unknown",
+                                         container_id=eng.get("container_id"))
         except Exception as exc:
             logger.debug("inference probe skipped %s (%s): %s", url, kind, type(exc).__name__)
             continue
@@ -431,22 +442,36 @@ def _collect_engine(eng: dict[str, Any], ports: list[int], host: str,
     return []
 
 
+def _container_jobs(containers: list[dict[str, Any]], seen_ports: set[int]) -> list[tuple[dict, list]]:
+    """Probe jobs for containers whose engine was not already found on a loopback port."""
+    jobs = []
+    for c in containers[:MAX_CONTAINERS_PER_REFRESH]:
+        if seen_ports & {p for p in c["host_ports"].values() if p}:
+            continue
+        endpoints = [(f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}", c["host_ports"].get(port))
+                     for port in c["ports"] for ip in c["ips"]]
+        eng = {"kind": c["engine"], "models": [c["model"]] if c["model"] else [], "container_id": c["id"]}
+        jobs.append((eng, endpoints[:MAX_PORTS_PER_ENGINE]))
+    return jobs
+
+
 def collect_inference_snapshots(
     engines: list[dict[str, Any]],
     host: str,
+    containers: Optional[list[dict[str, Any]]] = None,
     *,
     fetcher: Optional[Callable[[str, float], str]] = None,
     timeout: float = PROBE_TIMEOUT_S,
 ) -> list[dict[str, Any]]:
-    """Probe loopback endpoints of discovered local engines and return normalized snapshots.
+    """Probe discovered local engines and return normalized snapshots.
 
-    Always probes ``http://127.0.0.1:<port>`` only; never uses external URLs.
+    Engines are probed on ``http://127.0.0.1:<port>``; ``containers``
+    (``DockerDiscovery.probe_targets()``) on their private Docker address. Never external URLs.
     Never raises — unreachable engines are skipped silently.
     """
-    if not engines:
-        return []
     fetch = fetcher or _default_fetch
-    jobs: list[tuple[dict[str, Any], list[int]]] = []
+    jobs: list[tuple[dict[str, Any], list, Callable[[str, float], str]]] = []
+    seen_ports: set[int] = set()
     left = MAX_PORTS_PER_REFRESH
     for eng in engines:
         if not isinstance(eng, dict) or left <= 0:
@@ -454,13 +479,16 @@ def collect_inference_snapshots(
         ports = [int(p) for p in (eng.get("ports") or []) if isinstance(p, (int, str)) and str(p).isdigit()]
         ports = ports[:min(MAX_PORTS_PER_ENGINE, left)]
         if ports:
-            jobs.append((eng, ports))
+            jobs.append((eng, [(f"127.0.0.1:{p}", p) for p in ports], fetch))
+            seen_ports.update(ports)
             left -= len(ports)
+    jobs += [(eng, endpoints, fetcher or _container_fetch)
+             for eng, endpoints in _container_jobs(containers or [], seen_ports)]
     if not jobs:
         return []
     # In parallel, so one hung engine does not hold up the readings of the others.
     with ThreadPoolExecutor(max_workers=min(8, len(jobs)), thread_name_prefix="inference") as pool:
-        results = pool.map(lambda job: _collect_engine(job[0], job[1], host, fetch, timeout), jobs)
+        results = pool.map(lambda job: _collect_engine(job[0], job[1], host, job[2], timeout), jobs)
         return [snap for snaps in results for snap in snaps]
 
 
@@ -480,18 +508,20 @@ class CachedInferenceCollector:
         self._last_ts = float("-inf")
         self._last: list[dict[str, Any]] = []
 
-    def collect(self, engines: list[dict[str, Any]], host: str) -> list[dict[str, Any]]:
+    def collect(self, engines: list[dict[str, Any]], host: str,
+                containers: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
         with self._lock:
             if not self._refreshing and time.monotonic() - self._last_ts >= self.ttl:
                 self._refreshing = True
-                threading.Thread(target=self._refresh, args=(list(engines), host),
+                threading.Thread(target=self._refresh, args=(list(engines), host, list(containers or [])),
                                  name="inference-refresh", daemon=True).start()
             return self._last
 
-    def _refresh(self, engines: list[dict[str, Any]], host: str) -> None:
+    def _refresh(self, engines: list[dict[str, Any]], host: str,
+                 containers: list[dict[str, Any]]) -> None:
         result: list[dict[str, Any]] = []
         try:
-            result = self._collect(engines, host)
+            result = self._collect(engines, host, containers) if containers else self._collect(engines, host)
         except Exception:
             logger.debug("inference refresh failed", exc_info=True)
         finally:

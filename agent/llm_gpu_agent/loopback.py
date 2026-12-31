@@ -1,4 +1,4 @@
-"""HTTP GET that can only ever talk to this host.
+"""HTTP GET that can only ever talk to this host, or to a container running on it.
 
 Checking that a URL is loopback is not enough on its own, because ``urllib``'s default opener:
 
@@ -40,10 +40,23 @@ def is_loopback(url: str) -> bool:
         return False
 
 
+def is_container_address(host: str) -> bool:
+    """A literal private IP, as Docker hands out on its networks. Names and public IPs are refused."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private and not (ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
 def get(url: str, timeout: float, max_bytes: int = MAX_BODY_BYTES,
-        headers: Optional[dict[str, str]] = None) -> bytes:
-    """Body of a loopback GET. Raises ValueError for a non-loopback URL or an oversized body."""
-    if not is_loopback(url):
+        headers: Optional[dict[str, str]] = None, container: bool = False) -> bytes:
+    """Body of a loopback GET. Raises ValueError for a non-loopback URL or an oversized body.
+
+    ``container=True`` also allows a private literal IP. Pass it only for an address the local
+    Docker daemon reported for one of its own containers.
+    """
+    if not is_loopback(url) and not (container and is_container_address(urlsplit(url).hostname or "")):
         raise ValueError("refusing a non-loopback URL")
     request = urllib.request.Request(url, headers={"User-Agent": "llm-gpu-agent", **(headers or {})})
     with _OPENER.open(request, timeout=timeout) as response:

@@ -5,7 +5,10 @@ import json
 import threading
 import urllib.request
 
+import pytest
+
 from llm_gpu_agent import app as agent_app
+from llm_gpu_agent import containers, loopback
 from llm_gpu_agent.inference import collect_inference_snapshots, parse_engine_metrics
 
 
@@ -125,3 +128,68 @@ def test_agent_http_v1_inference_endpoint_requires_auth():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _container(**kw):
+    doc = {
+        "Id": "94f6a781bc50" + "0" * 52, "Name": "/vllm-qwen",
+        "State": {"Status": "running", "Running": True, "Pid": 1},
+        "Config": {"Image": "vllm/vllm-openai:v0.34.0", "Cmd": ["--model", "/m/qwen", "--port", "8000"]},
+        "HostConfig": {"NetworkMode": "vllm_default"},
+        "NetworkSettings": {"Ports": {}, "Networks": {"vllm_default": {"IPAddress": "172.18.0.5"}}},
+    }
+    for key, value in kw.items():
+        doc[key] = {**doc[key], **value}
+    return containers.probe_target(doc, containers.item_from_inspect(doc, "vllm"))
+
+
+def test_engine_in_a_container_without_published_ports_is_probed_on_its_docker_address():
+    seen: list[str] = []
+
+    def fake_fetch(url: str, _timeout: float) -> str:
+        seen.append(url)
+        return VLLM_PROM
+
+    snaps = collect_inference_snapshots([], "gpu-01", [_container()], fetcher=fake_fetch)
+    assert seen == ["http://172.18.0.5:8000/metrics"]
+    assert snaps[0]["cache"]["utilization"] == 0.87 and snaps[0]["model"] == "Qwen/Qwen3-32B"
+    assert snaps[0]["container_id"] == "94f6a781bc50"
+    # 8000 is not a port of this host, so the gateway must not match a server by it.
+    assert snaps[0]["port"] is None
+
+
+def test_a_container_already_found_on_loopback_is_not_counted_twice():
+    target = _container(NetworkSettings={"Ports": {"8000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "13313"}]}})
+    engines = [{"kind": "vllm", "ports": [13313], "models": ["m"]}]
+    snaps = collect_inference_snapshots(engines, "h", [target], fetcher=lambda _u, _t: VLLM_PROM)
+    assert [s["port"] for s in snaps] == [13313]
+
+
+def test_probe_target_skips_stopped_and_public_addresses_and_uses_loopback_for_host_network():
+    assert _container(State={"Running": False}) is None
+    assert _container(NetworkSettings={"Networks": {"x": {"IPAddress": "8.8.8.8"}}}) is None
+    host = _container(HostConfig={"NetworkMode": "host"}, NetworkSettings={"Networks": {"host": {"IPAddress": ""}}})
+    assert host["ips"] == ["127.0.0.1"] and host["host_ports"][8000] == 8000
+
+
+@pytest.mark.parametrize("url", ["http://172.18.0.5:8000/", "http://evil.example/", "http://8.8.8.8/",
+                                 "http://169.254.169.254/"])
+def test_only_private_literal_addresses_pass_and_only_for_containers(url):
+    with pytest.raises(ValueError, match="non-loopback"):
+        loopback.get(url, 0.01)
+    if "172.18" not in url:
+        with pytest.raises(ValueError, match="non-loopback"):
+            loopback.get(url, 0.01, container=True)
+
+
+def test_discovery_keeps_probe_addresses_out_of_the_payload():
+    doc = {"Id": "a" * 64, "Name": "/v", "State": {"Running": True, "Status": "running", "Pid": 1},
+           "Config": {"Image": "vllm/vllm-openai:v1"}, "HostConfig": {},
+           "NetworkSettings": {"Networks": {"n": {"IPAddress": "172.18.0.9"}}}}
+    routes = {"/containers/json?all=1": [{"Id": "a" * 64, "Image": "vllm/vllm-openai:v1"}],
+              f"/containers/{'a' * 64}/json": doc}
+    d = containers.DockerDiscovery(mode="on", env={}, exists=lambda _p: True,
+                                   transport=lambda _e, path, _t, _m: (200, json.dumps(routes[path]).encode()))
+    d.refresh()
+    assert d.probe_targets()[0]["ips"] == ["172.18.0.9"] and d.probe_targets()[0]["ports"] == [8000]
+    assert "172.18.0.9" not in json.dumps(d.snapshot())

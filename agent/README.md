@@ -38,7 +38,8 @@ GPU_AGENT_TOKEN=... docker compose up -d --build
 ```
 
 The compose service runs with `network_mode: host`, so it has no `ports:` mapping and listens on
-the host's `GPU_AGENT_PORT` (9835) directly. Engine probes are loopback-only (`127.0.0.1`) and
+the host's `GPU_AGENT_PORT` (9835) directly. Engine probes use `127.0.0.1` (and, for
+inference containers that publish no port, their private Docker address) and
 read the host's listen ports, which only works in the host network namespace. From the gateway
 container, reach the agent at `http://host.docker.internal:9835` (the gateway services map
 `host-gateway`) or at the host's LAN address.
@@ -88,7 +89,9 @@ OpenAI-style model list reports no models. Triton model names are not read yet.
 
 **Docker-deployed models.** `GPU_AGENT_DOCKER=auto|on|off` (default `auto`) enables a
 read-only query of the Docker Engine API over the socket (`/var/run/docker.sock`, or
-`DOCKER_HOST=unix://...`; TCP only for a loopback address). Only `GET` requests are sent. The
+`DOCKER_HOST=unix://...`; TCP only for a loopback address). Only `GET` requests are sent. It also
+lets the agent read `/metrics` (KV cache, prefix cache, queue) from engines that publish no port, such
+as vLLM containers behind a production-stack router. The
 agent lists containers, inspects at most 64 inference containers per refresh, and caches the
 result (about 20 s). `auto` stays silent when no socket exists. `on` reports `socket_absent`. The agent runs as
 uid 10001 and reaches the socket through `group_add: ${DOCKER_GID:-999}`; when the socket's
