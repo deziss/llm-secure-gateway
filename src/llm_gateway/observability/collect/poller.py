@@ -280,7 +280,9 @@ async def _fetch_host(client: httpx.AsyncClient, host: dict, token: str | None) 
                 "engines_error": payload.get("engines_error"),
                 "port_access": payload.get("port_access"),
                 # Docker-deployed inference containers (agent 1.2+, opt-in on the agent).
-                "containers": payload.get("containers")}
+                "containers": payload.get("containers"),
+                # KV-cache readings the agent took from its local engines (see apply_agent_kv).
+                "inference": gpu_mod.parse_inference(payload)}
     if src in gpu_mod.PARSERS:
         try:
             r = await client.get(_metrics_url(host["url"]))
@@ -569,6 +571,7 @@ async def poll_once(
     # Attribution is pure (no I/O). It mutates the process dicts shared with _hosts.
     gpu_mod.attribute_processes(targets, list(_hosts.values()))
     gpu_mod.publish_deploy_flags(targets, list(_servers.values()))
+    gpu_mod.apply_agent_kv(list(_servers.values()), list(_hosts.values()))
     if "gpu" in want:
         try:
             from ...services import port_access_service

@@ -233,6 +233,10 @@ async def test_owner_and_apikey_budgets_and_patch(db_sess: AsyncSession):
         assert r_own.status_code == 200
         assert r_own.json()["monthly_budget_usd"] == 120.5
 
+        # An unknown type is refused: stored, it would break every read of the list
+        r_bad = await ac.post("/admin/owners", json={"id": "bad", "type": "team", "name": "Bad"})
+        assert r_bad.status_code == 422
+
         # OwnerResponse in list includes monthly_budget_usd
         r_list = await ac.get("/admin/owners")
         assert r_list.status_code == 200

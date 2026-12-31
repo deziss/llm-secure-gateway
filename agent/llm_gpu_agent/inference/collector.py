@@ -426,7 +426,8 @@ def _collect_engine(eng: dict[str, Any], ports: list[int], host: str,
             logger.debug("inference probe skipped %s (%s): %s", url, kind, type(exc).__name__)
             continue
         if found:
-            return found
+            # Lets the gateway tell apart two engines serving the same model.
+            return [{**snap, "port": port} for snap in found]
     return []
 
 
